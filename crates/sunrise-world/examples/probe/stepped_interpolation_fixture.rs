@@ -4,23 +4,22 @@
 use std::fmt::Write as _;
 use sunrise_world::stepped_interpolation::{Path, PosRot, Start, SteppedInterpolation};
 
-/// `Entity.setRot`: yaw and pitch wrapped, pitch clamped (`setXRot`).
-fn set_rot(entity: &mut PosRot, yaw: f32, pitch: f32) {
-    entity.yaw = yaw % 360.0;
-    entity.pitch = (pitch % 360.0 % 360.0).clamp(-90.0, 90.0);
-}
-
 pub fn main() {
     let args: Vec<String> = crate::args().collect();
     let input = std::fs::read_to_string(&args[1]).expect("input");
     let mut out = String::new();
     let mut handler = SteppedInterpolation::new(0);
     let mut entity = PosRot::default();
+    // A shulker's `createInterpolationHandler` is `NO_OP`: its moves fall
+    // through `moveOrInterpolateTo` to `setRot`, and only a packet snap is a
+    // `snapTo`.
+    let mut shulker = false;
     for line in input.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| f[i].parse::<f64>().expect("number");
         let what = match f[0] {
             "case" => {
+                shulker = f.get(7).is_some_and(|kind| *kind == "shulker");
                 handler = SteppedInterpolation::new(f[1].parse().expect("steps"));
                 entity = PosRot {
                     position: [num(2), num(3), num(4)],
@@ -57,20 +56,43 @@ pub fn main() {
                         f[i + 2].parse().expect("pitch"),
                     )
                 });
-                match handler.interpolate_to(entity, path, rotation) {
-                    Start::Snap(at) => {
-                        entity.position = at.position;
-                        set_rot(&mut entity, at.yaw, at.pitch);
-                        "s"
+                if shulker {
+                    // moveOrInterpolateTo with NO_OP: setPos, then setRot.
+                    if let Some(path) = &path {
+                        entity.position = path.end();
                     }
-                    Start::Unchanged => "k",
-                    Start::Interpolating => "i",
+                    if let Some((yaw, pitch)) = rotation {
+                        entity.set_rot(yaw, pitch);
+                    }
+                    "s"
+                } else {
+                    match handler.interpolate_to(entity, path, rotation) {
+                        Start::Snap(at) => {
+                            // A handler with no steps calls snapTo: setYRot and
+                            // setXRot, no turn taken off.
+                            entity.position = at.position;
+                            entity.set_y_rot(at.yaw);
+                            entity.set_x_rot(at.pitch);
+                            "s"
+                        }
+                        Start::Unchanged => "k",
+                        Start::Interpolating => "i",
+                    }
                 }
+            }
+            "sync" => {
+                // `stepped_move`'s snapTo: setPosRaw, setYRot and setXRot keep
+                // the packet's angles.
+                handler.cancel();
+                entity.position = [num(1), num(2), num(3)];
+                entity.set_y_rot(f[4].parse().expect("yaw"));
+                entity.set_x_rot(f[5].parse().expect("pitch"));
+                "y"
             }
             "tick" => match handler.interpolate() {
                 Some(at) => {
                     entity.position = at.position;
-                    set_rot(&mut entity, at.yaw, at.pitch);
+                    entity.set_rot(at.yaw, at.pitch);
                     "t"
                 }
                 None => "n",

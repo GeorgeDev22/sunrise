@@ -2,6 +2,29 @@ pub(in crate::game::client_side) use super::movement::stepped_move;
 use super::*;
 use sunrise_gameplay_common::game::entity::Entity;
 
+/// A mob's rotation set through `PosRot`'s setters: `Entity.setRot` keeps the
+/// yaw within a turn (a mount taken over next reports it), and every setter
+/// discards an angle that isn't finite.
+fn rotate_mob(m: &mut Mob, set: impl FnOnce(&mut PosRot)) {
+    let mut rotation = PosRot {
+        position: [0.0; 3],
+        yaw: m.yaw,
+        pitch: m.head_pitch,
+    };
+    set(&mut rotation);
+    (m.yaw, m.head_pitch) = (rotation.yaw, rotation.pitch);
+}
+
+/// `Entity.snapTo`'s `setPosRaw`, `setYRot` and `setXRot` on a mob: the
+/// packet's angles as they are, no turn taken off.
+fn snap_mob(m: &mut Mob, at: PosRot) {
+    m.core.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
+    rotate_mob(m, |r| {
+        r.set_y_rot(at.yaw);
+        r.set_x_rot(at.pitch);
+    });
+}
+
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// `handleMoveVehicle`'s `getInterpolation().cancel()` for the mount this
@@ -84,7 +107,9 @@ impl crate::game::ClientGame<'_> {
             Some(Path::Linear(at.position)),
             Some((at.yaw, at.pitch)),
         ) {
-            place_interpolated(m, to);
+            // The handler's steps are 0, so `interpolateTo` calls `snapTo`:
+            // setPosRaw, setYRot and setXRot keep the packet's angles.
+            snap_mob(m, to);
         }
     }
     /// A move packet for entity `id`: to the end of `path` (None: a
@@ -276,13 +301,17 @@ impl crate::game::ClientGame<'_> {
                     .map(|m| [m.core.position.x, m.core.position.y, m.core.position.z])
             })
             .unwrap_or([0.0; 3]);
+        // `tooBigToInterpolate` as the packet's handler measures it: a
+        // position sync more than 64 blocks away is a `snapTo`.
+        let snap = matches!(packet, MovePacket::PositionSyncSnap)
+            || (matches!(packet, MovePacket::Teleport | MovePacket::PositionSync)
+                && tracked.is_some_and(|t| {
+                    let d = [0, 1, 2].map(|i| position[i] - t[i]);
+                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 4096.0
+                }));
         if self.client.remote.is_some() {
             if let Some(r) = self.client.remote.as_mut() {
                 if let Some(t) = r.entities.get_mut(&id) {
-                    let d = [0, 1, 2].map(|i| position[i] - t.position[i]);
-                    let snap = matches!(packet, MovePacket::PositionSyncSnap)
-                        || (matches!(packet, MovePacket::Teleport | MovePacket::PositionSync)
-                            && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 4096.0);
                     if path.is_some() {
                         t.position = position;
                     }
@@ -332,9 +361,22 @@ impl crate::game::ClientGame<'_> {
                                 position[2],
                             );
                         }
+                        // moveOrInterpolateTo falls through to setRot.
                         if let Some((yaw, pitch)) = rotation {
-                            m.yaw += wrap_degrees(yaw - m.yaw);
-                            m.head_pitch = (pitch % 360.0).clamp(-90.0, 90.0);
+                            if snap {
+                                // snapTo: setPosRaw, setYRot and setXRot keep the
+                                // packet's angles, then setOldPosAndRot.
+                                rotate_mob(m, |r| {
+                                    r.set_y_rot(yaw);
+                                    r.set_x_rot(pitch);
+                                });
+                                m.previous = m.core.position;
+                                m.previous_yaw = m.yaw;
+                                m.previous_head_pitch = m.head_pitch;
+                            } else {
+                                // moveOrInterpolateTo falls through to setRot.
+                                rotate_mob(m, |r| r.set_rot(yaw, pitch));
+                            }
                         }
                         let _ = m.update_retained_ground(
                             &self.common.world,
@@ -358,7 +400,7 @@ impl crate::game::ClientGame<'_> {
                     if let Some(at) =
                         stepped_move(handler, packet, entity, position, path, rotation)
                     {
-                        place_interpolated(m, at);
+                        snap_mob(m, at);
                         if let Some(old) = snap_old {
                             m.previous =
                                 Vec3::new(old.position[0], old.position[1], old.position[2]);
