@@ -711,21 +711,22 @@ fn a_remote_player_eases_its_motion_and_a_mob_decays() {
                 .id(name)
                 .unwrap()
         };
-        let add = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: i32, uuid, name| {
-            let kind = kind(game, name);
-            game.handle_packet(C::AddEntity(play::AddEntity {
-                id,
-                uuid,
-                kind,
-                position: [10.0, 64.0, 5.0],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            }))
-            .unwrap();
-        };
+        let add =
+            |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: i32, uuid, name| {
+                let kind = kind(game, name);
+                game.handle_packet(C::AddEntity(play::AddEntity {
+                    id,
+                    uuid,
+                    kind,
+                    position: [10.0, 64.0, 5.0],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                }))
+                .unwrap();
+            };
         add(game, 41, 41, "minecraft:player");
         add(game, 60, 60, "minecraft:pig");
         let push = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id| {
@@ -744,7 +745,8 @@ fn a_remote_player_eases_its_motion_and_a_mob_decays() {
                 .iter()
                 .find(|m| m.core.id == id)
                 .unwrap()
-                .core.velocity
+                .core
+                .velocity
                 .x
         };
         // The player's own tick moves a third of the way each tick...
@@ -756,11 +758,45 @@ fn a_remote_player_eases_its_motion_and_a_mob_decays() {
         assert_eq!(x(game, 41), 3.0);
         // ...while the mob keeps 0.98 of it.
         assert_eq!(x(game, 60), 3.0 * 0.98 * 0.98 * 0.98);
-        // A spawn under the player's id starts the ease again from nothing.
+        // A spawn under the player's id starts the ease again from nothing...
         push(game, 41);
+        assert!(
+            game.client
+                .remote
+                .as_ref()
+                .unwrap()
+                .has_player_motion_for_test(41)
+        );
         add(game, 41, 99, "minecraft:player");
+        assert!(
+            !game
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .has_player_motion_for_test(41)
+        );
         game.tick_remote_entities(true);
         assert_eq!(x(game, 41), 0.0);
+        // ...and so does a removal, in its own step.
+        push(game, 41);
+        assert!(
+            game.client
+                .remote
+                .as_ref()
+                .unwrap()
+                .has_player_motion_for_test(41)
+        );
+        game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![41] }))
+            .unwrap();
+        assert!(
+            !game
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .has_player_motion_for_test(41)
+        );
     });
 }
 

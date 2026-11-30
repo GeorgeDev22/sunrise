@@ -94,8 +94,6 @@ impl crate::game::ClientGame<'_> {
         if let Some(r) = self.client.remote.as_mut() {
             r.cart_lerps.remove(&p.id);
             r.lerps.remove(&p.id);
-            // A replacement under the same id starts with no ease in flight.
-            r.player_motions.remove(&p.id);
         }
         if !self.spawn_remote_object(p.id, &kind, p.position, rotation, p.data) {
             self.spawn_added_projectile(&p, &kind, (rotation[0], rotation[1]), replace);

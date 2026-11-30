@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.AbstractInterpolationHandler;
@@ -34,17 +35,29 @@ import net.minecraft.world.phys.Vec3;
  * entity's own {@code setPos} and {@code setRot}, so {@code setYRot} and {@code setXRot} wrap, clamp
  * and discard non-finite angles. The entity is allocated without its constructor and given only the
  * fields those calls read; nothing else moves it (no riding, no physics), at the normal tick rate.
+ * A motion packet is the entity's own {@code lerpMotion}, and each tick runs the handler's step,
+ * then the entity's real {@code aiStep} up to its motion: {@code LivingEntity.aiStep}'s decay and
+ * cutoffs for a pig, stopped at {@code applyInput}; for another player a {@code RemotePlayer}, whose
+ * {@code aiStep} replaces it, stopped at {@code updateBob}.
  *
- * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker]} (a fresh entity
- * there with a handler of that many interpolation steps; a shulker keeps its {@code NO_OP} handler),
+ * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker|P]} (a fresh
+ * entity there with a handler of that many interpolation steps; a shulker keeps its {@code NO_OP}
+ * handler, {@code P} makes it another player), {@code motion X Y Z} ({@code handleSetEntityMotion}),
  * {@code move L X Y Z} or {@code move S N (X Y Z TICKS)xN} or {@code move N} (no position), then
  * {@code R YAW PITCH} or {@code -} (no rotation), {@code sync X Y Z YAW PITCH} (a packet the client
- * puts the entity at with {@code snapTo}) and {@code tick}. Output (args[1]): the entity after every
- * event.
+ * puts the entity at with {@code snapTo}) and {@code tick}. Output (args[1]): the entity's position,
+ * rotation, previous pose and motion after every event.
  */
 public final class VanillaSteppedInterpolationOracle {
     /** Set when the handler starts walking to a packet ({@code onInterpolationStart}). */
     static boolean started;
+
+    /** Thrown where the tick's motion is done, to stop {@code aiStep} there. */
+    static final class Finished extends RuntimeException {
+        Finished() {
+            super(null, null, false, false);
+        }
+    }
 
     static final class Mob extends Pig {
         Mob() {
@@ -60,6 +73,29 @@ public final class VanillaSteppedInterpolationOracle {
         @Override
         public LivingEntity getControllingPassenger() {
             return null;
+        }
+
+        // LivingEntity.aiStep throws here, once its motion has been applied.
+        @Override
+        protected void applyInput() {
+            throw new Finished();
+        }
+    }
+
+    static final class Player extends RemotePlayer {
+        Player() {
+            super(null, null);
+        }
+
+        @Override
+        public void onInterpolationStart(InterpolationHandler interpolation) {
+            started = true;
+        }
+
+        // RemotePlayer.aiStep throws here, once its motion lerp has been applied.
+        @Override
+        protected void updateBob() {
+            throw new Finished();
         }
     }
 
@@ -112,8 +148,11 @@ public final class VanillaSteppedInterpolationOracle {
                 switch (f[0]) {
                     case "case" -> {
                         boolean shulker = f.length > 7 && f[7].equals("shulker");
-                        EntityType<?> kind = shulker ? EntityTypes.SHULKER : EntityTypes.PIG;
-                        entity = (Entity) allocate.invoke(unsafe, shulker ? Shulker.class : Mob.class);
+                        boolean player = f.length > 7 && f[7].equals("P");
+                        EntityType<?> kind = shulker ? EntityTypes.SHULKER
+                                : player ? EntityTypes.PLAYER : EntityTypes.PIG;
+                        entity = (Entity) allocate.invoke(unsafe,
+                                shulker ? Shulker.class : player ? Player.class : Mob.class);
                         Vec3 at = new Vec3(Double.parseDouble(f[2]), Double.parseDouble(f[3]), Double.parseDouble(f[4]));
                         type.set(entity, kind);
                         entityLevel.set(entity, level);
@@ -164,6 +203,10 @@ public final class VanillaSteppedInterpolationOracle {
                         entity.moveOrInterpolateTo(path, y, x, hasRotation);
                         what = steps == 0 ? "s" : started ? "i" : "k";
                     }
+                    case "motion" -> {
+                        entity.lerpMotion(new Vec3(Double.parseDouble(f[1]), Double.parseDouble(f[2]), Double.parseDouble(f[3])));
+                        what = "m";
+                    }
                     case "sync" -> {
                         // ClientPacketListener.handleEntityPositionSync on a distant or non-ticking
                         // entity: snapTo keeps the packet's angles and resets the previous pose.
@@ -173,16 +216,24 @@ public final class VanillaSteppedInterpolationOracle {
                     }
                     case "tick" -> {
                         what = entity.isInterpolating() ? "t" : "n";
-                        // Entity.commonTick: setOldPosAndRot, then the step.
+                        // Entity.commonTick: setOldPosAndRot, then the step; then
+                        // LivingEntity.tick runs aiStep's motion.
                         entity.setOldPosAndRot();
                         entity.getInterpolation().interpolate();
+                        try {
+                            ((LivingEntity) entity).aiStep();
+                            throw new AssertionError("aiStep ran past its motion: " + line);
+                        } catch (Finished done) {
+                        }
                     }
                     default -> throw new IllegalArgumentException(line);
                 }
                 Vec3 pos = entity.position();
+                Vec3 motion = entity.getDeltaMovement();
                 out.println(what + " " + hex(pos.x) + " " + hex(pos.y) + " " + hex(pos.z) + " " + hex(entity.getYRot()) + " " + hex(entity.getXRot())
                         + " " + hex(entity.xo) + " " + hex(entity.yo) + " " + hex(entity.zo)
-                        + " " + hex(entity.yRotO) + " " + hex(entity.xRotO));
+                        + " " + hex(entity.yRotO) + " " + hex(entity.xRotO)
+                        + " " + hex(motion.x) + " " + hex(motion.y) + " " + hex(motion.z));
             }
         }
     }

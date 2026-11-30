@@ -843,3 +843,11 @@ impl crate::game::ClientGame<'_> {
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
+
+impl Remote {
+    /// Whether another player still has a motion ease in flight, for a fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_player_motion_for_test(&self, id: i32) -> bool {
+        self.player_motions.contains_key(&id)
+    }
+}

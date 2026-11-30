@@ -2,7 +2,9 @@
 //! harness's events (VanillaSteppedInterpolationOracle's input format) on
 //! `SteppedInterpolation` and writes the entity after each one.
 use std::fmt::Write as _;
-use sunrise_world::stepped_interpolation::{Path, PosRot, Start, SteppedInterpolation};
+use sunrise_world::stepped_interpolation::{
+    Path, PosRot, RemotePlayerMotion, Start, SteppedInterpolation, mob_motion,
+};
 
 pub fn main() {
     let args: Vec<String> = crate::args().collect();
@@ -14,15 +16,22 @@ pub fn main() {
     // through `moveOrInterpolateTo` to `setRot`, and only a packet snap is a
     // `snapTo`.
     let mut shulker = false;
+    let mut player = false;
     // `Entity.xo/yo/zo` and `yRotO/xRotO`: set by `setOldPosAndRot` each tick,
     // and by `snapTo`.
     let mut previous = PosRot::default();
+    // `Entity.deltaMovement`, and another player's `RemotePlayer.lerpMotion` target.
+    let mut velocity = [0.0f64; 3];
+    let mut player_motion = RemotePlayerMotion::default();
     for line in input.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| f[i].parse::<f64>().expect("number");
         let what = match f[0] {
             "case" => {
                 shulker = f.get(7).is_some_and(|kind| *kind == "shulker");
+                player = f.get(7).is_some_and(|kind| *kind == "P");
+                velocity = [0.0; 3];
+                player_motion = RemotePlayerMotion::default();
                 handler = SteppedInterpolation::new(f[1].parse().expect("steps"));
                 entity = PosRot {
                     position: [num(2), num(3), num(4)],
@@ -85,6 +94,18 @@ pub fn main() {
                     }
                 }
             }
+            "motion" => {
+                // handleSetEntityMotion: Entity.lerpMotion sets the motion; another
+                // player's RemotePlayer.lerpMotion keeps it as a target to ease to.
+                let v = [num(1), num(2), num(3)];
+                if player {
+                    // RemotePlayer.lerpMotion stores a target; the current motion stays.
+                    player_motion.lerp_to(v);
+                } else {
+                    velocity = v;
+                }
+                "m"
+            }
             "sync" => {
                 // `handleEntityPositionSync`'s `entity.snapTo`: setPosRaw,
                 // setYRot, setXRot and setOldPosAndRot keep the packet's
@@ -101,14 +122,23 @@ pub fn main() {
                 // adjustInterpolationTargetFromDeltas: the entity's own move and
                 // turn since the handler last placed it carry the target.
                 handler.follow(entity, |_| true);
-                match handler.interpolate() {
+                let what = match handler.interpolate() {
                     Some(at) => {
                         entity.position = at.position;
                         entity.set_rot(at.yaw, at.pitch);
                         "t"
                     }
                     None => "n",
-                }
+                };
+                // LivingEntity.aiStep's motion, after the tick's step: another
+                // player eases to its target, a mob keeps 0.98 unless it is
+                // interpolating, then drops an axis under 0.003.
+                velocity = if player {
+                    player_motion.step(velocity)
+                } else {
+                    mob_motion(velocity, handler.active())
+                };
+                what
             }
             other => panic!("unknown event {other}"),
         };
@@ -116,7 +146,7 @@ pub fn main() {
         let o = previous.position;
         writeln!(
             out,
-            "{what} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+            "{what} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
             p[0].to_bits(),
             p[1].to_bits(),
             p[2].to_bits(),
@@ -126,7 +156,10 @@ pub fn main() {
             o[1].to_bits(),
             o[2].to_bits(),
             previous.yaw.to_bits(),
-            previous.pitch.to_bits()
+            previous.pitch.to_bits(),
+            velocity[0].to_bits(),
+            velocity[1].to_bits(),
+            velocity[2].to_bits()
         )
         .expect("write");
     }
