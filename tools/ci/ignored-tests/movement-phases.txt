@@ -2,3 +2,4 @@ sunrise-gameplay game::server_side::native_bots::tests::player_simulate_move_hea
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::client_entity_move_fires_for_simulated_bodies_and_not_observed lib daily resources
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::entity_interpolate_to_steps_observed_boat_and_refuses_simulated_bodies lib daily resources
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it lib daily resources
+sunrise-client cut_layout::game::remote::tests::movement_snap_tests::a_remote_player_eases_its_motion_and_a_mob_decays lib daily resources

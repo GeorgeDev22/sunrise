@@ -8,6 +8,51 @@
 
 use std::collections::VecDeque;
 
+/// The start of `LivingEntity.aiStep` on a client for a mob it doesn't
+/// simulate (`canSimulateMovement` false), after this tick's `commonTick`
+/// step: while it isn't interpolating, its motion (the server's last
+/// `set_entity_motion`, which `Entity.lerpMotion` set as it came) keeps
+/// 0.98 of itself; then an x, y or z under 0.003 drops to zero. Another
+/// player runs `RemotePlayer.aiStep` instead, which has neither
+/// ([`RemotePlayerMotion`]).
+pub fn mob_motion(motion: [f64; 3], interpolating: bool) -> [f64; 3] {
+    let motion = if interpolating {
+        motion
+    } else {
+        motion.map(|v| v * 0.98)
+    };
+    motion.map(|v| if v.abs() < 0.003 { 0.0 } else { v })
+}
+
+/// `RemotePlayer`'s motion: `lerpMotion` keeps the server's motion as a
+/// target, which `aiStep` eases to over the player type's update interval
+/// and one tick more.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RemotePlayerMotion {
+    target: [f64; 3],
+    steps: u32,
+}
+
+impl RemotePlayerMotion {
+    /// `RemotePlayer.lerpMotion`: the player type's update interval (2) + 1.
+    pub fn lerp_to(&mut self, motion: [f64; 3]) {
+        *self = Self {
+            target: motion,
+            steps: 3,
+        };
+    }
+    /// `RemotePlayer.aiStep`'s `addDeltaMovement`: the player's motion a
+    /// tick closer to the target, while steps are left.
+    pub fn step(&mut self, motion: [f64; 3]) -> [f64; 3] {
+        if self.steps == 0 {
+            return motion;
+        }
+        let steps = f64::from(self.steps);
+        self.steps -= 1;
+        [0, 1, 2].map(|i| motion[i] + (self.target[i] - motion[i]) / steps)
+    }
+}
+
 /// A position and rotation (`PositionAndRotation`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PosRot {

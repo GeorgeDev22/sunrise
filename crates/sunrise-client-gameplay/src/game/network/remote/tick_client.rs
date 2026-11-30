@@ -1204,6 +1204,25 @@ impl crate::game::ClientGame<'_> {
                 m.head_yaw += wrap_degrees(*yaw - m.head_yaw) / *steps as f32;
                 *steps -= 1;
             }
+            // LivingEntity.aiStep for a mob this client does not simulate (a
+            // driven mount was skipped above); RemotePlayer.aiStep, which
+            // replaces it, for another player.
+            {
+                let r = self.client.remote.as_mut().unwrap();
+                let motion = [m.core.velocity.x, m.core.velocity.y, m.core.velocity.z];
+                let stepped_active = r
+                    .stepped
+                    .get(&(m.core.id as i32))
+                    .is_some_and(|h| h.active());
+                let eased = if player {
+                    r.player_motions
+                        .get_mut(&(m.core.id as i32))
+                        .map_or(motion, |ease| ease.step(motion))
+                } else {
+                    sunrise_world::stepped_interpolation::mob_motion(motion, stepped_active)
+                };
+                m.core.velocity = Vec3::new(eased[0], eased[1], eased[2]);
+            }
             // Fox.tick: the head tilt and crouch follow the synched flags.
             if m.species() == sunrise_sim::mobs::Species::Fox {
                 sunrise_sim::mobs::fox::client_tick(m);

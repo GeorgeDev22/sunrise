@@ -94,6 +94,8 @@ impl crate::game::ClientGame<'_> {
         if let Some(r) = self.client.remote.as_mut() {
             r.cart_lerps.remove(&p.id);
             r.lerps.remove(&p.id);
+            // A replacement under the same id starts with no ease in flight.
+            r.player_motions.remove(&p.id);
         }
         if !self.spawn_remote_object(p.id, &kind, p.position, rotation, p.data) {
             self.spawn_added_projectile(&p, &kind, (rotation[0], rotation[1]), replace);
@@ -274,6 +276,21 @@ impl crate::game::ClientGame<'_> {
         {
             if let Some(pl) = self.common.player.as_mut() {
                 pl.velocity = Vec3::new(p.velocity[0], p.velocity[1], p.velocity[2]);
+            }
+            return Ok(());
+        }
+        // Another player: `RemotePlayer.lerpMotion` eases to it.
+        if self
+            .client
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.level_players.contains_key(&p.id))
+        {
+            if let Some(r) = self.client.remote.as_mut() {
+                r.player_motions
+                    .entry(p.id)
+                    .or_default()
+                    .lerp_to(p.velocity);
             }
             return Ok(());
         }

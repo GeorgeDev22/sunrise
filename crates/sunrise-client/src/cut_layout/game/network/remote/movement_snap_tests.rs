@@ -671,5 +671,98 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
     });
 }
 
+/// `RemotePlayer.lerpMotion`/`aiStep` eases another player's motion over
+/// three ticks, while a mob this client doesn't simulate keeps 0.98 a tick;
+/// a spawn that reuses the id drops the ease.
+#[test]
+#[ignore = "daily"]
+fn a_remote_player_eases_its_motion_and_a_mob_decays() {
+    use crate::game::native_entity_refs::tests::with_game_role_client;
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::execution_role::ExecutionRole;
+    use sunrise_gameplay_common::game::test_fixtures::fixture_root;
+    use sunrise_level::chunk::Chunk;
+    use sunrise_protocol::packets::play::{self, Clientbound as C};
+    use sunrise_sim::motion::PlayerMotion;
+
+    with_game_role_client(fixture_root(), ExecutionRole::Client, |game| {
+        let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+        game.connect_local(client, "MotionEase").unwrap();
+        {
+            let remote = game.client.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.loaded_sent = true;
+            remote.entity_id = 7;
+        }
+        game.client
+            .streaming
+            .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
+        let mut player = PlayerMotion::new(game.motion, Vec3::new(1.0, 64.0, 1.0));
+        player.entity_id = 7;
+        game.common.player = Some(player);
+        let kind = |game: &sunrise_client_gameplay::game::ClientGame<'_>, name: &str| {
+            game.client
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:entity_type")
+                .unwrap()
+                .id(name)
+                .unwrap()
+        };
+        let add = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: i32, uuid, name| {
+            let kind = kind(game, name);
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id,
+                uuid,
+                kind,
+                position: [10.0, 64.0, 5.0],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+        };
+        add(game, 41, 41, "minecraft:player");
+        add(game, 60, 60, "minecraft:pig");
+        let push = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id| {
+            game.handle_packet(C::SetEntityMotion(play::SetEntityMotion {
+                id,
+                velocity: [3.0, 0.0, 0.0],
+            }))
+            .unwrap();
+        };
+        push(game, 41);
+        push(game, 60);
+        let x = |game: &sunrise_client_gameplay::game::ClientGame<'_>, id: u32| {
+            game.common
+                .entities
+                .mobs
+                .iter()
+                .find(|m| m.core.id == id)
+                .unwrap()
+                .core.velocity
+                .x
+        };
+        // The player's own tick moves a third of the way each tick...
+        game.tick_remote_entities(true);
+        assert_eq!(x(game, 41), 1.0);
+        game.tick_remote_entities(true);
+        assert_eq!(x(game, 41), 2.0);
+        game.tick_remote_entities(true);
+        assert_eq!(x(game, 41), 3.0);
+        // ...while the mob keeps 0.98 of it.
+        assert_eq!(x(game, 60), 3.0 * 0.98 * 0.98 * 0.98);
+        // A spawn under the player's id starts the ease again from nothing.
+        push(game, 41);
+        add(game, 41, 99, "minecraft:player");
+        game.tick_remote_entities(true);
+        assert_eq!(x(game, 41), 0.0);
+    });
+}
+
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_gameplay_common::game::passengers_common::PassengersCommonGameExt1 as _;
