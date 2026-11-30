@@ -9,8 +9,9 @@ for, packets a tick apart that pile up and others after it stopped, for update i
 that aren't finite (which `setYRot`/`setXRot` discard), packet snaps (`sync`, `snapTo` keeps the raw
 angles) and a shulker's `NO_OP` handler, plus a punched pig's knockback as the server sends it (its
 first move at once, `needsSync`, then every update interval). The entity's position and rotation after
-every event must match bit for bit. The game places mobs with the same `PosRot::set_rot` (and
-`set_y_rot`/`set_x_rot` for a snap). Nothing else moves the entity (riding, physics).
+every event must match bit for bit, and the previous pose (`xo/yo/zo`, `yRotO/xRotO`) is compared on
+every line too. The game places mobs with the same `PosRot::set_rot` (and `set_y_rot`/`set_x_rot`
+for a snap), and shifts a running interpolation by the entity's own move on the next tick. Nothing else moves the entity (riding, physics).
 """
 import os
 import random
@@ -110,6 +111,22 @@ def cases(count, seed):
                 if odd.random() < 0.1:
                     yaw2 = odd.choice(NON_FINITE)
                 lines.append(f'sync {far[0]!r} {far[1]!r} {far[2]!r} {angle(yaw2)} {angle(pitch2)}')
+    # A far position sync on a mob that is mid-interpolation: vanilla does not
+    # cancel the handler, and the next tick shifts what is left by the jump.
+    for _ in range(count // 60):
+        p = [rng.uniform(-100, 100), rng.uniform(-64, 300), rng.uniform(-100, 100)]
+        yaw, pitch = rotation(rng)
+        lines.append(f'case {rng.choice([1, 2, 3])} {p[0]!r} {p[1]!r} {p[2]!r} {yaw!r} {pitch!r}')
+        q = position(rng, p)
+        lines.append(f'move L {q[0]!r} {q[1]!r} {q[2]!r} R {angle(yaw)} {angle(pitch)}')
+        lines.append('tick')
+        far = [q[0] + rng.choice([-300, 300]), q[1] + rng.uniform(-20, 20),
+               q[2] + rng.choice([-300, 300])]
+        yaw2, pitch2 = rotation(rng)
+        if odd.random() < 0.1:
+            yaw2 = odd.choice(NON_FINITE)
+        lines.append(f'sync {far[0]!r} {far[1]!r} {far[2]!r} {angle(yaw2)} {angle(pitch2)}')
+        lines += ['tick'] * rng.choice([1, 2, 3, 4])
     # A shulker's `NO_OP` handler: an ordinary move falls through to setRot
     # (within a turn), a packet snap keeps the raw angles.
     for _ in range(count // 100):

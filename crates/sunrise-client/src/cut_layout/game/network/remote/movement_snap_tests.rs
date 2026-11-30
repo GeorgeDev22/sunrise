@@ -580,6 +580,9 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .find(|m| m.core.id == 60)
             .unwrap();
         assert_eq!(mob.yaw.to_bits(), 570.0f32.to_bits());
+        // snapTo's setOldPosAndRot: no interpolation from the old pose.
+        assert_eq!(mob.previous, mob.core.position);
+        assert_eq!((mob.previous_yaw, mob.previous_head_pitch), (570.0, 30.0));
         // A near sync interpolates over the pig's three steps; each step goes
         // through setRot, so the yaw is within one turn.
         game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
@@ -601,6 +604,70 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .find(|m| m.core.id == 60)
             .unwrap();
         assert_eq!(mob.yaw.to_bits(), 210.0f32.to_bits());
+
+        // A shulker's NO_OP handler: a near sync falls through to setRot (within
+        // a turn), a far one is snapTo again (raw, with the old pose reset).
+        game.spawn_entity(61, "minecraft:shulker", [10.0, 64.0, 5.0], [0.0; 3]);
+        game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
+            id: 61,
+            path: play::PositionPath::Linear([11.0, 64.0, 5.0]),
+            yaw: 570.0,
+            pitch: 30.0,
+            on_ground: false,
+        }))
+        .unwrap();
+        let shulker = game
+            .common
+            .entities
+            .mobs
+            .iter()
+            .find(|m| m.core.id == 61)
+            .unwrap();
+        assert_eq!(shulker.yaw.to_bits(), 210.0f32.to_bits());
+        game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
+            id: 61,
+            path: play::PositionPath::Linear([120.0, 64.0, 5.0]),
+            yaw: 570.0,
+            pitch: -100.0,
+            on_ground: false,
+        }))
+        .unwrap();
+        let shulker = game
+            .common
+            .entities
+            .mobs
+            .iter()
+            .find(|m| m.core.id == 61)
+            .unwrap();
+        assert_eq!(shulker.yaw.to_bits(), 570.0f32.to_bits());
+        assert_eq!(shulker.head_pitch.to_bits(), (-90.0f32).to_bits());
+        assert_eq!(shulker.previous, shulker.core.position);
+        assert_eq!(shulker.previous_yaw.to_bits(), 570.0f32.to_bits());
+
+        // A driven mount on a zero-step handler: its teleport is snapTo too.
+        game.spawn_entity(62, "minecraft:pig", [10.0, 64.0, 5.0], [0.0; 3]);
+        game.set_stepped_steps_for_test(62, 0);
+        game.interpolate_driven_mount_to_for_test(
+            62,
+            sunrise_world::stepped_interpolation::PosRot {
+                position: [121.0, 64.0, 5.0],
+                yaw: 570.0,
+                pitch: 30.0,
+            },
+        );
+        let mount = game
+            .common
+            .entities
+            .mobs
+            .iter()
+            .find(|m| m.core.id == 62)
+            .unwrap();
+        assert_eq!(mount.yaw.to_bits(), 570.0f32.to_bits());
+        assert_eq!(mount.previous, mount.core.position);
+        assert_eq!(
+            (mount.previous_yaw, mount.previous_head_pitch),
+            (570.0, 30.0)
+        );
     });
 }
 

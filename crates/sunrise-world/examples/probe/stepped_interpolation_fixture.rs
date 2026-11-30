@@ -14,6 +14,9 @@ pub fn main() {
     // through `moveOrInterpolateTo` to `setRot`, and only a packet snap is a
     // `snapTo`.
     let mut shulker = false;
+    // `Entity.xo/yo/zo` and `yRotO/xRotO`: set by `setOldPosAndRot` each tick,
+    // and by `snapTo`.
+    let mut previous = PosRot::default();
     for line in input.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| f[i].parse::<f64>().expect("number");
@@ -26,6 +29,7 @@ pub fn main() {
                     yaw: f[5].parse().expect("yaw"),
                     pitch: f[6].parse().expect("pitch"),
                 };
+                previous = PosRot::default();
                 "c"
             }
             "move" => {
@@ -73,6 +77,7 @@ pub fn main() {
                             entity.position = at.position;
                             entity.set_y_rot(at.yaw);
                             entity.set_x_rot(at.pitch);
+                            previous = entity;
                             "s"
                         }
                         Start::Unchanged => "k",
@@ -81,33 +86,47 @@ pub fn main() {
                 }
             }
             "sync" => {
-                // `stepped_move`'s snapTo: setPosRaw, setYRot and setXRot keep
-                // the packet's angles.
-                handler.cancel();
+                // `handleEntityPositionSync`'s `entity.snapTo`: setPosRaw,
+                // setYRot, setXRot and setOldPosAndRot keep the packet's
+                // angles; an interpolation it had running is not cancelled.
                 entity.position = [num(1), num(2), num(3)];
                 entity.set_y_rot(f[4].parse().expect("yaw"));
                 entity.set_x_rot(f[5].parse().expect("pitch"));
+                previous = entity;
                 "y"
             }
-            "tick" => match handler.interpolate() {
-                Some(at) => {
-                    entity.position = at.position;
-                    entity.set_rot(at.yaw, at.pitch);
-                    "t"
+            "tick" => {
+                // commonTick: setOldPosAndRot, then the handler's step.
+                previous = entity;
+                // adjustInterpolationTargetFromDeltas: the entity's own move and
+                // turn since the handler last placed it carry the target.
+                handler.follow(entity, |_| true);
+                match handler.interpolate() {
+                    Some(at) => {
+                        entity.position = at.position;
+                        entity.set_rot(at.yaw, at.pitch);
+                        "t"
+                    }
+                    None => "n",
                 }
-                None => "n",
-            },
+            }
             other => panic!("unknown event {other}"),
         };
         let p = entity.position;
+        let o = previous.position;
         writeln!(
             out,
-            "{what} {:x} {:x} {:x} {:x} {:x}",
+            "{what} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
             p[0].to_bits(),
             p[1].to_bits(),
             p[2].to_bits(),
             entity.yaw.to_bits(),
-            entity.pitch.to_bits()
+            entity.pitch.to_bits(),
+            o[0].to_bits(),
+            o[1].to_bits(),
+            o[2].to_bits(),
+            previous.yaw.to_bits(),
+            previous.pitch.to_bits()
         )
         .expect("write");
     }

@@ -15,14 +15,18 @@ fn rotate_mob(m: &mut Mob, set: impl FnOnce(&mut PosRot)) {
     (m.yaw, m.head_pitch) = (rotation.yaw, rotation.pitch);
 }
 
-/// `Entity.snapTo`'s `setPosRaw`, `setYRot` and `setXRot` on a mob: the
-/// packet's angles as they are, no turn taken off.
+/// `Entity.snapTo`'s `setPosRaw`, `setYRot`, `setXRot` and `setOldPosAndRot`
+/// on a mob: the packet's angles as they are, no turn taken off, and no
+/// interpolation from the old pose.
 fn snap_mob(m: &mut Mob, at: PosRot) {
     m.core.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
     rotate_mob(m, |r| {
         r.set_y_rot(at.yaw);
         r.set_x_rot(at.pitch);
     });
+    m.previous = m.core.position;
+    m.previous_yaw = m.yaw;
+    m.previous_head_pitch = m.head_pitch;
 }
 
 #[cfg(feature = "client")]
@@ -108,10 +112,36 @@ impl crate::game::ClientGame<'_> {
             Some((at.yaw, at.pitch)),
         ) {
             // The handler's steps are 0, so `interpolateTo` calls `snapTo`:
-            // setPosRaw, setYRot and setXRot keep the packet's angles.
+            // setPosRaw, setYRot, setXRot and setOldPosAndRot keep the
+            // packet's angles and drop the old pose.
             snap_mob(m, to);
         }
     }
+    /// Force an interpolation handler of `steps` ticks for a fixture: a
+    /// zero-step handler is what makes `interpolate_driven_mount_to` snap.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_stepped_steps_for_test(&mut self, id: u32, steps: i32) {
+        self.client
+            .remote
+            .as_mut()
+            .unwrap()
+            .stepped
+            .insert(id as i32, SteppedInterpolation::new(steps));
+    }
+    /// `interpolate_driven_mount_to` by entity id, for a fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn interpolate_driven_mount_to_for_test(&mut self, id: u32, at: PosRot) {
+        if let Some(i) = self
+            .common
+            .entities
+            .mobs
+            .iter()
+            .position(|m| m.core.id == id)
+        {
+            self.interpolate_driven_mount_to(i, at);
+        }
+    }
+
     /// A move packet for entity `id`: to the end of `path` (None: a
     /// rotation alone), turned to `rotation` if it has one. `packet` says
     /// whether a living entity more than 64 blocks away is put there at once

@@ -173,12 +173,16 @@ public final class VanillaSteppedInterpolationOracle {
                     }
                     case "tick" -> {
                         what = entity.isInterpolating() ? "t" : "n";
+                        // Entity.commonTick: setOldPosAndRot, then the step.
+                        entity.setOldPosAndRot();
                         entity.getInterpolation().interpolate();
                     }
                     default -> throw new IllegalArgumentException(line);
                 }
                 Vec3 pos = entity.position();
-                out.println(what + " " + hex(pos.x) + " " + hex(pos.y) + " " + hex(pos.z) + " " + hex(entity.getYRot()) + " " + hex(entity.getXRot()));
+                out.println(what + " " + hex(pos.x) + " " + hex(pos.y) + " " + hex(pos.z) + " " + hex(entity.getYRot()) + " " + hex(entity.getXRot())
+                        + " " + hex(entity.xo) + " " + hex(entity.yo) + " " + hex(entity.zo)
+                        + " " + hex(entity.yRotO) + " " + hex(entity.xRotO));
             }
         }
     }
