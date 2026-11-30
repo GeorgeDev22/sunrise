@@ -189,6 +189,10 @@ pub(crate) mod tests {
         include!("client_close_tests.rs");
     }
     #[cfg(test)]
+    pub(crate) mod client_look_at_tests {
+        include!("client_look_at_tests.rs");
+    }
+    #[cfg(test)]
     pub(crate) mod menu_title_tests {
         include!("menu_title_tests.rs");
     }

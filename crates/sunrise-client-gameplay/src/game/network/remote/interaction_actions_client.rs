@@ -1,4 +1,5 @@
 use super::*;
+use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_gameplay_common::game::remote::dry_level::DryLevelGameExt1 as _;
 
@@ -364,22 +365,88 @@ impl crate::game::ClientGame<'_> {
         let to = p
             .entity
             .as_ref()
-            .and_then(|e| {
-                let m = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == e.id as u32)?;
-                let y = if e.anchor == EYES {
-                    m.eye_y()
-                } else {
-                    m.core.position.y
-                };
-                Some([m.core.position.x, y, m.core.position.z])
-            })
+            .and_then(|e| self.look_at_anchor(e.id, e.anchor == EYES))
             .unwrap_or(p.target);
-        (self.common.yaw, self.common.pitch) = look_at_rotation(from, to);
+        let (yaw, pitch) = look_at_rotation(from, to);
+        // Entity.lookAt: the head and `yRotO`/`xRotO` take the new angles
+        // too, so neither the view nor the model eases into the turn.
+        (self.common.yaw, self.common.pitch) = (yaw, pitch);
+        self.client.rope_rot_old = (yaw, pitch);
+        if let Some(player) = self.common.player.as_mut() {
+            player.yaw = yaw;
+            player.head_yaw = yaw;
+        }
+        self.snap_player_model_pitch();
+    }
+
+    /// `ClientboundPlayerLookAtPacket.getPosition`'s entity half:
+    /// `EntityAnchorArgument.Anchor.apply` on `ClientLevel.getEntity(id)`,
+    /// where this client's copy of it is now. None when it has no such entity.
+    pub fn look_at_anchor(&self, id: i32, eyes: bool) -> Option<[f64; 3]> {
+        let target = self.client_level_entity(id);
+        let (mut at, eye_height) = match target {
+            Some(target) => {
+                let at = self.client_target_position(target)?;
+                // `Entity.getEyeY` adds the type's own float eye height, not
+                // a subtraction of two positions that lose bits.
+                let eye = if let Target::Mob(mob) = target {
+                    self.common
+                        .entities
+                        .mobs
+                        .iter()
+                        .find(|m| m.core.id == mob)
+                        .map_or(0.0, |m| m.eye_height())
+                } else {
+                    self.target_eye_height(target)
+                };
+                (at, eye)
+            }
+            None => {
+                let remote = self.client.remote.as_ref()?;
+                let (kind, row) = remote.tracked_entity(id)?;
+                // A hook or another family with a live copy moves between
+                // packets; only a family with no copy keeps its row.
+                let at = self.look_at_live_copy(id).unwrap_or(row);
+                (at, self.common.type_eye_height(kind))
+            }
+        };
+        if eyes {
+            at[1] += eye_height;
+        }
+        Some(at)
+    }
+
+    /// Move a thrown potion or bottle for a fixture: its client copy moves
+    /// between the server's packets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn move_remote_thrown_for_test(&mut self, id: u32, at: Vec3) -> bool {
+        crate::game::client_side::potions::move_remote_thrown(&mut self.common.potions, id, at)
+    }
+
+    /// Where this client's own copy of an entity nothing in `client_level_entity`
+    /// names here is now: a thrown potion, a bottle, an eye of ender or a
+    /// fishing hook, each moving between packets. None for one it keeps only
+    /// as its tracked row, whose last packet position is then its pose.
+    fn look_at_live_copy(&self, id: i32) -> Option<[f64; 3]> {
+        let uid = id as u32;
+        if let Some((_, _, _, p, _)) = self
+            .common
+            .potions
+            .thrown_tracked()
+            .find(|tracked| tracked.0 == uid)
+        {
+            return Some([p.x, p.y, p.z]);
+        }
+        if let Some((_, p, _)) = self.common.end.eyes_tracked().find(|eye| eye.0 == uid) {
+            return Some(p);
+        }
+        let p = self
+            .client
+            .remote_hooks
+            .iter()
+            .find(|hook| hook.id() == uid)?
+            .position;
+        Some([p.x, p.y, p.z])
     }
     pub(in crate::game) fn remote_start_attack_inner(&mut self) -> bool {
         if self.common.clicks.miss_time > 0 || self.hands_busy() {
