@@ -147,6 +147,14 @@ class WireStreamTest(unittest.TestCase):
         self.assertEqual(wire_stream.field_diff(v, h, wire=(a[0]['wire'], b[0]['wire'])),
                          ['    #0 move_player_rot bytes: vanilla 000000000000000001, Sunrise 800000000000000001'])
 
+    def test_a_byte_diagnostic_skips_a_pair_a_short_tick_does_not_hold(self):
+        # A live alignment can pair an answer with one from another tick while the same-tick raw lists differ in
+        # length: the bytes are only printed where both lists hold that pair (the older code indexed past one).
+        self.assertEqual(
+            wire_stream.field_diff([('pong', {}), ('pong', {})], [('pong', {}), ('pong', {})],
+                                   wire=([('pong', 'aa')], [('pong', 'bb'), ('pong', 'cc')])),
+            ['    #0 pong bytes: vanilla aa, Sunrise bb'])
+
     def test_the_mark_is_the_command_not_its_bytes_in_another_packet(self):
         command = lambda text: varint(len(text)) + text  # noqa: E731
         self.assertTrue(wire_stream.mark_packet('chat_command', command(b'wire-mark')))

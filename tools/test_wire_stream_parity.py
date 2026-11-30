@@ -1952,6 +1952,20 @@ def anchored_diffs(v, h, ticks, anchor, problems, names=('vanilla', 'Sunrise')):
     return wire_stream.compare_answered(v, h, ticks, av, ah)
 
 
+def resource_pack_exchange(capture):
+    """A required pack's configuration exchange in one client's capture: its ordered packets, and the action the
+    client last answered with (ServerboundResourcePackPacket.Action; 0 is loaded, 3 accepted)."""
+    entries = [e for e in net_capture.load(capture) if e.get('conn') == 1 and e.get('state') == 'configuration']
+    exchange = [(e['dir'], e['name']) for e in entries
+                if e['name'] in ('resource_pack_push', 'resource_pack_pop', 'resource_pack')]
+    final = None
+    for e in entries:
+        if e['dir'] == 'c2s' and e['name'] == 'resource_pack' and 'data' in e:
+            # The packet body: the pack's UUID, then the action VarInt.
+            final, _ = net_capture.read_varint(bytes.fromhex(e['data']), 16)
+    return exchange, final
+
+
 def compare(captures, scenarios, replayed=False, uncertain=None):
     """Each scenario's problems, the second client's stream against the first's (`captures` in that order).
 
@@ -1966,6 +1980,16 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
 
     Live (not `replayed`): ids and sequences are renumbered per client, a scenario's answer tick is realigned
     (`anchor`) and the frame's answers compare by name and order only; a live match is not an exact pass."""
+    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
+        # The pack is required and only the live path serves it, so the configuration answers are the only proof
+        # that both clients accepted and loaded it before the play comparison means anything.
+        exchanges = {who: resource_pack_exchange(capture) for who, capture in captures.items()}
+        if exchanges[ref][0] != exchanges[new][0]:
+            raise Failed(f'the resource-pack configuration exchange differs: {ref_name} {exchanges[ref][0]}, '
+                         f'{new_name} {exchanges[new][0]}')
+        if exchanges[ref][1] != 0 or exchanges[new][1] != 0:
+            raise Failed(f'a required resource pack was not loaded: {ref_name} answered {exchanges[ref][1]}, '
+                         f'{new_name} answered {exchanges[new][1]}')
     (ref, ref_name), (new, new_name) = [(who, CLIENTS[who]) for who in captures]
     runs, inputs = {}, {}
     for who, capture in captures.items():

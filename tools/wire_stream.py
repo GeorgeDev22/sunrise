@@ -143,16 +143,6 @@ def decode(name, data):
     return {'raw': r.rest()} if data else {}
 
 
-def is_mark(name, data):
-    """Whether a serverbound play packet is the /wire-mark command itself (not its bytes inside another packet)."""
-    if name != 'chat_command':
-        return False
-    try:
-        return Reader(data).string() == 'wire-mark'
-    except (ValueError, UnicodeDecodeError):
-        return False
-
-
 def wire_key(name, data):
     """What of a serverbound packet two clients that got the same server packets must send alike: its bytes, but
     for a chat message's or signed command's timestamp (Instant.now) and salt (a random long)."""
@@ -404,6 +394,7 @@ def field_diff(v, h, names=('vanilla', 'Sunrise'), wire=None):
         fields = [k for k in sorted(set(vf) | set(hf)) if vf.get(k) != hf.get(k)]
         for k in fields:
             lines.append(f'    #{i} {vn}.{k}: {a} {vf.get(k)!r}, {b} {hf.get(k)!r}')
-        if not fields and wire and wire[0] and wire[1] and wire[0][i] != wire[1][i]:
+        if not fields and wire and wire[0] and wire[1] and i < len(wire[0]) and i < len(wire[1]) \
+                and wire[0][i] != wire[1][i]:
             lines.append(f'    #{i} {vn} bytes: {a} {wire[0][i][1]}, {b} {wire[1][i][1]}')
     return lines
