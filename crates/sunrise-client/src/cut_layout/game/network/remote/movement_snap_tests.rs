@@ -540,6 +540,14 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             remote.loaded_sent = true;
             remote.entity_id = 7;
         }
+        // Both chunks must tick so distance, rather than chunk availability,
+        // determines whether a sync interpolates.
+        for x in [0, 7] {
+            game.client.streaming.insert_remote(
+                &mut game.common.world,
+                sunrise_level::chunk::Chunk::empty(x, 0),
+            );
+        }
         let pig = game
             .client
             .remote
