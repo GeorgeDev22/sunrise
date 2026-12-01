@@ -9,11 +9,10 @@ import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.AbstractInterpolationHandler;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityEquipment;
-import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.InterpolationHandler;
 import net.minecraft.world.entity.LivingEntity;
@@ -22,18 +21,24 @@ import net.minecraft.world.entity.PositionStep;
 import net.minecraft.world.entity.SteppedInterpolationHandler;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.monster.Shulker;
-import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.entity.EntityInLevelCallback;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * How a client walks a living entity along the positions its server sends: a real pig in a client
  * level with its real {@code SteppedInterpolationHandler}, moved by {@code Entity.moveOrInterpolateTo}
  * on each move packet and by the handler's {@code interpolate} each tick. Both place it through the
  * entity's own {@code setPos} and {@code setRot}, so {@code setYRot} and {@code setXRot} wrap, clamp
- * and discard non-finite angles. The entity is allocated without its constructor and given only the
- * fields those calls read; nothing else moves it (no riding, no physics), at the normal tick rate.
+ * and discard non-finite angles. The entities are constructed normally in an empty test level
+ * so collision queries have initialized entity data and no geometry to collide with.
  *
  * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker]} (a fresh entity
  * there with a handler of that many interpolation steps; a shulker keeps its {@code NO_OP} handler),
@@ -46,9 +51,26 @@ public final class VanillaSteppedInterpolationOracle {
     /** Set when the handler starts walking to a packet ({@code onInterpolationStart}). */
     static boolean started;
 
+    static final class EmptyLevel extends ClientLevel {
+        private int nextEntityId;
+        private WorldBorder border;
+
+        EmptyLevel() {
+            super(null, null, null, null, 0, 0, null, false, 0L, 0);
+        }
+
+        @Override public int getNextEntityId() { return nextEntityId++; }
+        @Override public RegistryAccess registryAccess() { return ParityData.access; }
+        @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
+        @Override public FluidState getFluidState(BlockPos pos) { return Fluids.EMPTY.defaultFluidState(); }
+        @Override public BlockGetter getChunkForCollisions(int x, int z) { return null; }
+        @Override public WorldBorder getWorldBorder() { return border; }
+        @Override public List<VoxelShape> getEntityCollisions(Entity entity, AABB bounds) { return List.of(); }
+    }
+
     static final class Mob extends Pig {
-        Mob() {
-            super(EntityTypes.PIG, null);
+        Mob(ClientLevel level) {
+            super(EntityTypes.PIG, level);
         }
 
         @Override
@@ -78,29 +100,20 @@ public final class VanillaSteppedInterpolationOracle {
     }
 
     public static void main(String[] args) throws Exception {
-        net.minecraft.SharedConstants.tryDetectVersion();
-        net.minecraft.server.Bootstrap.bootStrap();
+        ParityData.init();
         Class<?> u = Class.forName("sun.misc.Unsafe");
         Object unsafe = field(u, "theUnsafe").get(null);
         var allocate = u.getMethod("allocateInstance", Class.class);
-        ClientLevel level = (ClientLevel) allocate.invoke(unsafe, ClientLevel.class);
+        EmptyLevel level = (EmptyLevel) allocate.invoke(unsafe, EmptyLevel.class);
+        level.border = new WorldBorder();
         field(Level.class, "isClientSide").setBoolean(level, true);
         field(ClientLevel.class, "tickRateManager").set(level, new TickRateManager());
         Constructor<SteppedInterpolationHandler> handler = SteppedInterpolationHandler.class.getDeclaredConstructor(Entity.class);
         handler.setAccessible(true);
         Field interpolationSteps = field(AbstractInterpolationHandler.class, "interpolationSteps");
         Field interpolation = field(Entity.class, "interpolationHandler");
-        Field type = field(Entity.class, "type");
-        Field entityLevel = field(Entity.class, "level");
-        Field position = field(Entity.class, "position");
-        Field blockPosition = field(Entity.class, "blockPosition");
-        Field chunkPosition = field(Entity.class, "chunkPosition");
-        Field delta = field(Entity.class, "deltaMovement");
         Field yRot = field(Entity.class, "yRot");
         Field xRot = field(Entity.class, "xRot");
-        Field callback = field(Entity.class, "levelCallback");
-        Field dimensions = field(Entity.class, "dimensions");
-        Field equipment = field(LivingEntity.class, "equipment");
 
         Entity entity = null;
         int steps = 0;
@@ -112,20 +125,10 @@ public final class VanillaSteppedInterpolationOracle {
                 switch (f[0]) {
                     case "case" -> {
                         boolean shulker = f.length > 7 && f[7].equals("shulker");
-                        EntityType<?> kind = shulker ? EntityTypes.SHULKER : EntityTypes.PIG;
-                        entity = (Entity) allocate.invoke(unsafe, shulker ? Shulker.class : Mob.class);
-                        Vec3 at = new Vec3(Double.parseDouble(f[2]), Double.parseDouble(f[3]), Double.parseDouble(f[4]));
-                        type.set(entity, kind);
-                        entityLevel.set(entity, level);
-                        position.set(entity, at);
-                        blockPosition.set(entity, BlockPos.containing(at));
-                        chunkPosition.set(entity, ChunkPos.containing(BlockPos.containing(at)));
-                        delta.set(entity, Vec3.ZERO);
+                        entity = shulker ? new Shulker(EntityTypes.SHULKER, level) : new Mob(level);
+                        entity.setPos(Double.parseDouble(f[2]), Double.parseDouble(f[3]), Double.parseDouble(f[4]));
                         yRot.setFloat(entity, Float.parseFloat(f[5]));
                         xRot.setFloat(entity, Float.parseFloat(f[6]));
-                        callback.set(entity, EntityInLevelCallback.NULL);
-                        dimensions.set(entity, kind.getDimensions());
-                        equipment.set(entity, new EntityEquipment());
                         if (shulker) {
                             // Shulker.createInterpolationHandler: moves fall through to setRot.
                             steps = 0;

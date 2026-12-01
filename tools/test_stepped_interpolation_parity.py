@@ -151,8 +151,9 @@ def main():
     events.write_text('\n'.join(cases(3000, 1374)) + '\n', encoding='utf-8')
     classpath = os.pathsep.join(map(str, [jars['client'], *libraries]))
     oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaSteppedInterpolationOracle.java'
+    sources = [oracle, oracle.with_name('ParityData.java')]
     subprocess.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none',
-                    '-cp', classpath, '-d', str(classes), str(oracle)], check=True)
+                    '-cp', classpath, '-d', str(classes), *map(str, sources)], check=True)
     subprocess.run(['java', '-Xmx512M', '-cp', str(classes) + os.pathsep + classpath,
                     'dev.sunriselab.parity.VanillaSteppedInterpolationOracle', str(events), str(build / 'vanilla.txt')],
                    check=True)
