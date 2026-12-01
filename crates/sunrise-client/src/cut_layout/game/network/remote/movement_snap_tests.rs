@@ -713,6 +713,9 @@ fn a_remote_player_eases_its_motion_and_a_mob_decays() {
         };
         let add =
             |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: i32, uuid, name| {
+                if name == "minecraft:player" {
+                    super::camera_parity_red_tests::add_player_info(game, id, uuid);
+                }
                 let kind = kind(game, name);
                 game.handle_packet(C::AddEntity(play::AddEntity {
                     id,
