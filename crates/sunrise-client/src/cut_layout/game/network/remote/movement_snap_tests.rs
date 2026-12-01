@@ -797,6 +797,23 @@ fn a_remote_player_eases_its_motion_and_a_mob_decays() {
                 .unwrap()
                 .has_player_motion_for_test(41)
         );
+
+        // A world replacement also discards pending motion for the old world's IDs.
+        add(game, 41, 101, "minecraft:player");
+        push(game, 41);
+        assert!(
+            game.client
+                .remote
+                .as_ref()
+                .unwrap()
+                .has_player_motion_for_test(41)
+        );
+        let old_epoch = game.native_lifecycle.epoch();
+        let next = super::client_level_environment_tests::spawn(0, "test:motion_destination");
+        super::client_level_environment_tests::respawn(game, next);
+        assert_ne!(game.native_lifecycle.epoch(), old_epoch);
+        let remote = game.client.remote.as_ref().unwrap();
+        assert!(!remote.has_player_motion_for_test(41));
     });
 }
 
