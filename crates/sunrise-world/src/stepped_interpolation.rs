@@ -246,11 +246,9 @@ impl SteppedInterpolation {
         self.remaining_ticks = 0.0;
         self.speed = 1.0;
     }
-    /// `AbstractInterpolationHandler.interpolate`, once a client tick: where
-    /// the entity is put, or None when there is nothing to walk (and the
-    /// handler resets). An entity the client moves only this way needs
-    /// nothing before it; one it also moves itself (the mount it drives) has
-    /// [`Self::follow`] first.
+    /// Advance the interpolation one client tick after [`Self::follow`]
+    /// applies any position or rotation changes since the last step. Returns
+    /// the next pose, or `None` if the handler has no interpolation to advance.
     pub fn interpolate(&mut self) -> Option<PosRot> {
         if !self.active() {
             self.cancel();
