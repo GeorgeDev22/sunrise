@@ -528,6 +528,7 @@ fn entity_interpolate_to_steps_observed_boat_and_refuses_simulated_bodies() {
 #[ignore = "daily"]
 fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
     use crate::game::native_entity_refs::tests::with_game_role_client;
+    use sunrise_core::geometry::Vec3;
     use sunrise_gameplay_common::game::execution_role::ExecutionRole;
     use sunrise_gameplay_common::game::test_fixtures::fixture_root;
     use sunrise_protocol::packets::play::{self, Clientbound as C};
@@ -649,7 +650,8 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .unwrap();
         assert_eq!(shulker.yaw.to_bits(), 570.0f32.to_bits());
         assert_eq!(shulker.head_pitch.to_bits(), (-90.0f32).to_bits());
-        assert_eq!(shulker.previous, shulker.core.position);
+        assert_eq!(shulker.core.position, Vec3::new(120.5, 64.0, 5.5));
+        assert_eq!(shulker.previous, Vec3::new(120.0, 64.0, 5.0));
         assert_eq!(shulker.previous_yaw.to_bits(), 570.0f32.to_bits());
 
         // A driven mount on a zero-step handler: its teleport is snapTo too.

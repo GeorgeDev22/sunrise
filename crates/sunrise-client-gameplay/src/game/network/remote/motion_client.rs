@@ -383,28 +383,39 @@ impl crate::game::ClientGame<'_> {
                     // Shulker uses NO_OP interpolation: setPos immediately, keeping old block.
                     if m.species() == sunrise_sim::mobs::Species::Shulker {
                         r.stepped.remove(&id);
-                        if path.is_some() {
+                        if snap {
+                            // snapTo stores the raw pose, then reapplyPosition runs setPos.
+                            let (yaw, pitch) = rotation.unwrap_or((m.yaw, m.head_pitch));
+                            snap_mob(
+                                m,
+                                PosRot {
+                                    position,
+                                    yaw,
+                                    pitch,
+                                },
+                            );
+                            if let Some(old) = snap_old {
+                                m.previous =
+                                    Vec3::new(old.position[0], old.position[1], old.position[2]);
+                                m.previous_yaw = old.yaw;
+                                m.previous_head_pitch = (old.pitch % 360.0).clamp(-90.0, 90.0);
+                            }
                             sunrise_sim::mobs::shulker::client_set_pos(
                                 m,
                                 position[0],
                                 position[1],
                                 position[2],
                             );
-                        }
-                        // moveOrInterpolateTo falls through to setRot.
-                        if let Some((yaw, pitch)) = rotation {
-                            if snap {
-                                // snapTo: setPosRaw, setYRot and setXRot keep the
-                                // packet's angles, then setOldPosAndRot.
-                                rotate_mob(m, |r| {
-                                    r.set_y_rot(yaw);
-                                    r.set_x_rot(pitch);
-                                });
-                                m.previous = m.core.position;
-                                m.previous_yaw = m.yaw;
-                                m.previous_head_pitch = m.head_pitch;
-                            } else {
-                                // moveOrInterpolateTo falls through to setRot.
+                        } else {
+                            if path.is_some() {
+                                sunrise_sim::mobs::shulker::client_set_pos(
+                                    m,
+                                    position[0],
+                                    position[1],
+                                    position[2],
+                                );
+                            }
+                            if let Some((yaw, pitch)) = rotation {
                                 rotate_mob(m, |r| r.set_rot(yaw, pitch));
                             }
                         }
