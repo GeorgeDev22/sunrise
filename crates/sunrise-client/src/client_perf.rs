@@ -1,5 +1,12 @@
 //! The client's .hzperf captures (docs/perf-platform.md §4.1): the window's frames feed the always-on health history, and a capture writes it with the samples of the render thread.
-use crate::gfx::pack_timing::{GpuReadout, TimedFrames};
+use crate::gfx::pack_timing::{
+    Counters as PackCounters, DetailSupport, FragmentUnit, GpuReadout, PartsMode, PassCounters,
+    Readings, TimedFrame, TimedFrames,
+};
+use crate::perf_types::{
+    GpuBackendKind, GpuCounters, GpuDetailSupport, GpuFragmentUnitKind, GpuPartsModeKind,
+    GpuPassCounters, GpuPassReadings, GpuPerfSnapshot, TimedFrameDto, TimedFramesDto,
+};
 use crate::server_perf::traffic::{Conn, Wire};
 use crate::server_perf::{
     self, CaptureEnd, CaptureOptions, CaptureStatus, MAX_WINDOW_S, Role, SamplerOptions, Saved,
@@ -11,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use sunrise_perf_format::FieldSender;
 use sunrise_perf_format::v1::{
     BenchResult, Machine, Side, Start, StopReason, Trigger, WarningCode,
 };
@@ -40,26 +46,7 @@ pub fn env_gpu(timing: Option<&OsStr>, detail: Option<&OsStr>) -> GpuSwitch {
     }
 }
 
-/// Where a client's captures go: `SUNRISE_PROFILE` when set, else `reports/` in the game home.
-pub fn reports_dir(profile: Option<&OsStr>, home: &Path) -> PathBuf {
-    match profile.filter(|p| !p.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => home.join("reports"),
-    }
-}
-
-/// What a side on another thread needs to write into the running capture's file.
-#[derive(Clone)]
-pub struct Join {
-    pub sender: FieldSender,
-    pub path: PathBuf,
-    /// The instant every `t` of the capture counts from.
-    pub origin: Instant,
-    /// When the capture's window ends, and why it stops then.
-    pub ends: Option<(Instant, StopReason)>,
-    pub options: StartOptions,
-    pub trigger: Trigger,
-}
+pub use sunrise_sim::perf_types::{Join, reports_dir};
 
 /// The client's health history, always on, and the capture running from it, if any.
 pub struct ClientPerf {
@@ -110,11 +97,28 @@ impl ClientPerf {
 
     /// Seconds since the game began, the clock every other time here is on.
     pub fn now(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64()
+        self.at(Instant::now())
+    }
+
+    /// An instant on the same clock as the capture origin.
+    pub fn at(&self, instant: Instant) -> f64 {
+        instant.saturating_duration_since(self.epoch).as_secs_f64()
+    }
+
+    /// Whether the interval starting here belongs to the current capture or to ordinary history.
+    pub fn includes_frame(&self, started: f64) -> bool {
+        self.perf
+            .capture_origin()
+            .is_none_or(|origin| started >= origin)
     }
 
     pub fn capturing(&self) -> bool {
         self.perf.capturing()
+    }
+
+    /// Whether the running stack sampler switched to wall time because RTTIME is zero.
+    pub fn rttime_wall_only(&self) -> bool {
+        self.perf.rttime_wall_only()
     }
 
     pub fn health(&self) -> &sunrise_perf_format::HealthRecorder {
@@ -131,30 +135,39 @@ impl ClientPerf {
         detail: Option<TickDetail>,
         world: impl FnOnce() -> WorldCounts,
     ) {
-        self.frame_with_gpu(t, wall_ms, cpu_ms, gpu_ms, detail, world, || None);
+        self.frame_with_gpu(t, t, wall_ms, Some(cpu_ms), gpu_ms, detail, world, || None);
     }
 
-    /// [`ClientPerf::frame`], where `gpu` is asked for the pass timings only when this frame ends the capture's window.
+    /// Books a redraw interval only if it starts within the active capture, and asks for `gpu` only when its window ends.
     #[allow(clippy::too_many_arguments)]
     pub fn frame_with_gpu(
         &mut self,
         t: f64,
+        started: f64,
         wall_ms: f32,
-        cpu_ms: f32,
+        cpu_ms: Option<f32>,
         gpu_ms: Option<f32>,
         detail: Option<TickDetail>,
         world: impl FnOnce() -> WorldCounts,
         gpu: impl FnOnce() -> Option<GpuReadout>,
     ) {
-        self.cpu_ms.push(cpu_ms);
-        self.gpu_ms.extend(gpu_ms);
-        if self.perf.gauges_due(t) {
+        if self.includes_frame(started) {
+            self.cpu_ms.extend(cpu_ms);
+            self.gpu_ms.extend(gpu_ms);
+            if self.perf.gauges_due(t) {
+                self.perf
+                    .set_frame_medians(median(&mut self.cpu_ms), median(&mut self.gpu_ms));
+            }
+            let detail = detail.or_else(|| {
+                cpu_ms.map(|cpu_ms| TickDetail {
+                    cpu_ms: Some(cpu_ms),
+                    spans: Vec::new(),
+                })
+            });
+            let connection = self.connection.as_deref();
             self.perf
-                .set_frame_medians(median(&mut self.cpu_ms), median(&mut self.gpu_ms));
+                .tick(t, wall_ms, detail, world, || wire_of(connection));
         }
-        let connection = self.connection.as_deref();
-        self.perf
-            .tick(t, wall_ms, detail, world, || wire_of(connection));
         if let Some((end, reason)) = self.window
             && t >= end
         {
@@ -163,8 +176,8 @@ impl ClientPerf {
     }
 
     /// The GPU frames timed since the last frame, with this frame's CPU ms, for a capture that times the GPU.
-    pub fn gpu_frames(&mut self, t: f64, cpu_ms: f32, frames: &TimedFrames) {
-        self.perf.gpu_frames(t, cpu_ms, frames);
+    pub fn gpu_frames(&mut self, t: f64, cpu_ms: Option<f32>, frames: &TimedFrames) {
+        self.perf.gpu_frames(t, cpu_ms, &timed_frames_dto(frames));
     }
 
     /// Opens a capture in `dir`; call it on the render thread, which it samples.
@@ -240,7 +253,7 @@ impl ClientPerf {
         self.window = None;
         self.running = None;
         let end = CaptureEnd {
-            gpu,
+            gpu: gpu.map(gpu_perf_snapshot),
             bench,
             wire: wire_of(self.connection.as_deref()),
             ..CaptureEnd::default()
@@ -265,6 +278,10 @@ impl ClientPerf {
     /// Records a memory snapshot in the running capture; false when none runs.
     pub fn memory_snapshot(&mut self, t: f64, label: &str, rows: &[(String, f64)]) -> bool {
         self.perf.memory_snapshot(t, label, rows)
+    }
+
+    pub fn memory_cost(&self) -> Option<crate::server_perf::MemoryCost> {
+        self.perf.memory_cost()
     }
 
     /// Records `code` in the running capture; false when none runs.
@@ -312,5 +329,87 @@ pub fn start_message(same_process: bool, gpu: Option<&str>) -> Start {
         machine: Some(machine),
         same_process,
         ..Start::default()
+    }
+}
+
+fn timed_frame_dto(frame: &TimedFrame) -> TimedFrameDto {
+    TimedFrameDto {
+        at: frame.at,
+        total_ms: frame.total_ms,
+        passes: frame.passes.clone(),
+        parts: frame.parts.clone(),
+    }
+}
+
+fn timed_frames_dto(frames: &TimedFrames) -> TimedFramesDto {
+    TimedFramesDto {
+        own: frames.own.iter().map(timed_frame_dto).collect(),
+        pack: frames.pack.iter().map(timed_frame_dto).collect(),
+    }
+}
+
+fn pack_counters(c: PackCounters) -> GpuCounters {
+    GpuCounters {
+        vertex_shader_invocations: c.vertex_shader_invocations,
+        clipper_invocations: c.clipper_invocations,
+        clipper_primitives_out: c.clipper_primitives_out,
+        fragment_shader_invocations: c.fragment_shader_invocations,
+    }
+}
+
+fn pass_counters(c: PassCounters) -> GpuPassCounters {
+    GpuPassCounters {
+        total: pack_counters(c.total),
+        pixels: c.pixels,
+        parts: c
+            .parts
+            .into_iter()
+            .map(|(name, part)| (name, pack_counters(part)))
+            .collect(),
+    }
+}
+
+fn detail_support(s: DetailSupport) -> GpuDetailSupport {
+    GpuDetailSupport {
+        parts: match s.parts {
+            PartsMode::InsidePasses => GpuPartsModeKind::InsidePasses,
+            PartsMode::SeparatePasses => GpuPartsModeKind::SeparatePasses,
+        },
+        encoder_stamps: s.encoder_stamps,
+        counters: s.counters,
+        fragment_unit: s.fragment_unit.map(|u| match u {
+            FragmentUnit::Pixel => GpuFragmentUnitKind::Pixel,
+            FragmentUnit::Quad => GpuFragmentUnitKind::Quad,
+        }),
+    }
+}
+
+fn pass_readings(r: Readings) -> GpuPassReadings {
+    GpuPassReadings {
+        passes: r.passes,
+        parts: r.parts,
+        counters: r
+            .counters
+            .into_iter()
+            .map(|(pass, c)| (pass, pass_counters(c)))
+            .collect(),
+        support: detail_support(r.support),
+    }
+}
+
+fn gpu_perf_snapshot(r: GpuReadout) -> GpuPerfSnapshot {
+    let driver = format!("{} {}", r.adapter.driver, r.adapter.driver_info);
+    GpuPerfSnapshot {
+        adapter: r.adapter.name,
+        backend: match r.adapter.backend {
+            wgpu::Backend::Vulkan => GpuBackendKind::Vulkan,
+            wgpu::Backend::Metal => GpuBackendKind::Metal,
+            wgpu::Backend::Dx12 => GpuBackendKind::Dx12,
+            wgpu::Backend::Gl => GpuBackendKind::Gl,
+            _ => GpuBackendKind::Other,
+        },
+        driver: driver.trim().to_owned(),
+        own: r.own.map(pass_readings),
+        pack: r.pack.map(pass_readings),
     }
 }

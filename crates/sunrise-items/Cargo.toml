@@ -8,12 +8,16 @@ description = "Blocks and items as the client knows them: block facts, item stac
 
 [dependencies]
 sunrise-mod-package = { path = "../sunrise-mod-package", default-features = false }
-sunrise-client-core = { path = "../sunrise-client-core" }
+sunrise-mod-vocab = { path = "../sunrise-mod-vocab" }
+sunrise-game-data = { path = "../sunrise-game-data" }
 sunrise-core = { path = "../sunrise-core" }
 sunrise-world = { path = "../sunrise-world" }
 serde = { version = "1", features = ["derive"] }
 log = "0.4"
 serde_json = { version = "1.0.151", features = ["raw_value"] }
+
+[dev-dependencies]
+sunrise-core = { path = "../sunrise-core", features = ["test-support"] }
 
 [features]
 # Test helpers (`Items::for_tests`, `enchant::tests`) for sunrise-client's unit tests.
@@ -21,7 +25,3 @@ test-support = []
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# The enabled-mods test names a package side (`mod_api::Side`).
-sunrise-mod-vocab = { path = "../sunrise-mod-vocab" }

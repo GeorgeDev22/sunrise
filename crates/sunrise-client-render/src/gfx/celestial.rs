@@ -2,7 +2,7 @@
 //! added onto the sky, and on the float frame, in Sunrise's lifted world, the sun's disc in
 //! vanilla's colour at the scene's peak (entity.wgsl `fs_sky_sun`).
 
-pub(super) struct Celestial {
+pub(crate) struct Celestial {
     /// `fs_sky_celestial`, added onto the sky: the End sky, the moon, and the sun wherever the
     /// world isn't lifted.
     pub(super) added: wgpu::RenderPipeline,
@@ -66,7 +66,8 @@ impl Celestial {
         use wgpu::{BlendFactor as F, BlendOperation as Op};
         // RenderPipelines.CELESTIAL: additive (src alpha, one), with the colour premultiplied
         // in fs_sky_celestial. Its alpha is how much a texel adds: HDR output (hdr.wgsl) lets
-        // the sun's and moon's discs shine; nothing else reads the frame's alpha.
+        // the sun's and moon's discs shine; nothing else reads the frame's alpha, so without
+        // HDR output the shader adds none and the frame stays opaque.
         let added = pipeline(
             "Celestial bodies",
             "fs_sky_celestial",

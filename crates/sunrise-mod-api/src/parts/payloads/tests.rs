@@ -98,8 +98,23 @@ fn client_event_supplies_both_common_handlers_and_refuses_replacement() {
 }
 
 #[test]
-fn invalid_ownership_versions_and_receiving_handlers_refuse_load() {
-    for id in ["bare", "other:stolen", "minecraft:reserved"] {
+fn invalid_reserved_ids_versions_and_receiving_handlers_refuse_load() {
+    let mut accepted = PartRegistrar::new("test");
+    (&mut accepted as &mut dyn Registrar)
+        .payload_handlers()
+        .registrar("1")
+        .play_to_server(PayloadId("other:channel".into()), handler())
+        .play_to_server(PayloadId("sunrise:custom".into()), handler());
+    assert!(accepted.refused.is_empty(), "{:?}", accepted.refused);
+    assert_eq!(frozen(&accepted).declarations().count(), 2);
+
+    for id in [
+        "bare",
+        "test:Bad Name",
+        "minecraft:reserved",
+        "sunrise:payloads",
+        "sunrise:levels",
+    ] {
         let mut registrar = PartRegistrar::new("test");
         (&mut registrar as &mut dyn Registrar)
             .payload_handlers()
@@ -218,13 +233,13 @@ fn raw_channels_take_several_mods_in_load_order_outside_the_offer() {
 }
 
 #[test]
-fn raw_channels_refuse_engine_namespaces_bare_ids_and_typed_collisions() {
+fn raw_channels_refuse_reserved_channels_bare_ids_and_typed_collisions() {
     for id in [
         "minecraft:register",
         "minecraft:brand",
         "sunrise:payloads",
         "sunrise:selector_tokens",
-        "sunrise:anything",
+        "sunrise:levels",
         "bare",
     ] {
         let mut registrar = PartRegistrar::new("test");
@@ -233,6 +248,17 @@ fn raw_channels_refuse_engine_namespaces_bare_ids_and_typed_collisions() {
         assert!(registrar.refused[0].contains(id), "{id}");
         assert!(registrar.parts.payloads.is_none(), "{id}");
     }
+    let mut custom_sunrise = PartRegistrar::new("test");
+    declare_raw(&mut custom_sunrise, "test", 0, "sunrise:custom");
+    assert!(
+        custom_sunrise.refused.is_empty(),
+        "{:?}",
+        custom_sunrise.refused
+    );
+    assert_eq!(
+        frozen(&custom_sunrise).raw_channels().collect::<Vec<_>>(),
+        ["sunrise:custom"]
+    );
     // Typed first, raw second: refused naming both mods.
     let mut registrar = PartRegistrar::new("typed");
     (&mut registrar as &mut dyn Registrar)
@@ -277,4 +303,45 @@ fn droppable_is_play_only_and_part_of_the_negotiated_version() {
     );
     assert!(payloads.drop_counters("test:voice").is_some());
     assert!(payloads.drop_counters("test:early").is_none());
+}
+
+#[test]
+fn data_map_and_custom_registry_engine_channels_cannot_be_registered_by_mods() {
+    for channel in [
+        "sunrise:custom_registries",
+        "sunrise:data_map_known",
+        "sunrise:data_map_known_reply",
+        "sunrise:data_map_sync",
+    ] {
+        let mut typed = PartRegistrar::new("rogue");
+        (&mut typed as &mut dyn Registrar)
+            .payload_handlers()
+            .registrar("1")
+            .common_to_server(PayloadId(channel.into()), handler());
+        assert_eq!(
+            typed.refused.len(),
+            1,
+            "typed registration on {channel} must be refused: {:?}",
+            typed.refused
+        );
+        assert!(
+            typed.refused[0].contains("reserved"),
+            "expected reserved refusal for {channel}, got {:?}",
+            typed.refused
+        );
+
+        let mut raw = PartRegistrar::new("rogue");
+        declare_raw(&mut raw, "rogue", 0, channel);
+        assert_eq!(
+            raw.refused.len(),
+            1,
+            "raw registration on {channel} must be refused: {:?}",
+            raw.refused
+        );
+        assert!(
+            raw.refused[0].contains("reserved"),
+            "expected reserved refusal for {channel}, got {:?}",
+            raw.refused
+        );
+    }
 }

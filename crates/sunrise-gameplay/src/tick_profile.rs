@@ -12,7 +12,8 @@ use std::{
     },
     time::Instant,
 };
-use sunrise_client::{fast_hash::FxHashMap, mobs::MobType};
+use sunrise_level::fast_hash::FxHashMap;
+use sunrise_sim::mobs::MobType;
 
 /// One server tick in this many is sampled while a report records.
 pub const SAMPLE_EVERY: usize = 4;
@@ -37,6 +38,28 @@ thread_local! {
     static COSTS: RefCell<[Totals; 1]> = RefCell::default();
 }
 
+thread_local! {
+    static CAPTURE_GUEST_VIEWS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct GuestViewCapture(bool);
+
+impl Drop for GuestViewCapture {
+    fn drop(&mut self) {
+        CAPTURE_GUEST_VIEWS.set(self.0);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn capture_guest_views() -> GuestViewCapture {
+    GuestViewCapture(CAPTURE_GUEST_VIEWS.replace(true))
+}
+
+#[inline(always)]
+pub(crate) fn guest_views_captured() -> bool {
+    CAPTURE_GUEST_VIEWS.get()
+}
+
 /// Who wants the tick's spans recorded besides nobody: `SUNRISE_SPIKES` (the slow ring's steps),
 /// a report's recording.
 pub const SPANS_SPIKES: u8 = 1;
@@ -52,7 +75,7 @@ pub fn want_spans(user: u8, on: bool) {
     } else {
         SPAN_USERS.fetch_and(!user, Ordering::Relaxed) & !user
     };
-    sunrise_client::spans::enable(users != 0);
+    sunrise_level::spans::enable(users != 0);
 }
 
 #[cfg(test)]
@@ -219,7 +242,7 @@ mod tests {
     fn spans_stay_on_while_anyone_wants_them() {
         let _spans = spans_test_lock();
         want_spans(SPANS_MOD, true);
-        assert!(sunrise_client::spans::enabled());
+        assert!(sunrise_level::spans::enabled());
         assert_ne!(SPAN_USERS.load(Ordering::Relaxed) & SPANS_MOD, 0);
         want_spans(SPANS_MOD, false);
         assert_eq!(SPAN_USERS.load(Ordering::Relaxed) & SPANS_MOD, 0);

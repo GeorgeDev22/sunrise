@@ -1,9 +1,9 @@
 //! `EnderDragon.knockBack` and `hurt` for living mobs.
 //! The dragon lives outside the normal mob array; its contacts must still reach them.
 // Contact rules compared with the installed vanilla Java 26.3 EnderDragon.
-use sunrise_client::health::DamageLevel;
-use sunrise_client::mobs::{Damage, DamageKind, Mob, Who};
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_sim::health::DamageLevel;
+use sunrise_sim::mobs::{Damage, DamageKind, Mob, Who};
 
 pub struct Frame {
     pub dragon_id: u32,
@@ -31,7 +31,7 @@ pub fn contact_part(
     teams_allow: bool,
     part: usize,
 ) -> bool {
-    if f.recently_hurt || m.removed || m.id == f.dragon_id {
+    if f.recently_hurt || m.removed || m.core.id == f.dragon_id {
         return false;
     }
     let bounds = m.bounds();
@@ -39,16 +39,18 @@ pub fn contact_part(
         kind: DamageKind::MobAttack,
         attacker: Some(Who::Mob(f.dragon_id)),
         from: Some([f.origin.x, f.origin.y, f.origin.z]),
+        direct: None,
+        direct_on_fire: false,
         attacker_species: None,
     };
     if part < 2 {
         if f.wings[part].intersects(bounds) {
-            let dx = m.position.x - f.center.0;
-            let dz = m.position.z - f.center.1;
+            let dx = m.core.position.x - f.center.0;
+            let dz = m.core.position.z - f.center.1;
             let dd = (dx * dx + dz * dz).max(0.1);
-            m.velocity.x += dx / dd * 4.0;
-            m.velocity.y += f64::from(0.2_f32);
-            m.velocity.z += dz / dd * 4.0;
+            m.core.velocity.x += dx / dd * 4.0;
+            m.core.velocity.y += f64::from(0.2_f32);
+            m.core.velocity.z += dz / dd * 4.0;
             if !f.sitting
                 && teams_allow
                 && m.ai.last_hurt_by_time < (m.age as i32).saturating_sub(2)
@@ -73,7 +75,7 @@ mod tests {
     fn setup() -> (Mob, Frame) {
         let mut m = Mob::new(
             22,
-            sunrise_client::mobs::sensor_scan_tests::kind(),
+            sunrise_sim::mobs::sensor_scan_tests::kind(),
             Vec3::new(1.0, 0.0, 0.0),
             0.0,
         );
@@ -92,7 +94,7 @@ mod tests {
     }
     #[test]
     fn flying_wing_hurts_and_names_the_dragon() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, f) = setup();
         contact(level, &mut m, &f, true);
@@ -101,36 +103,36 @@ mod tests {
     }
     #[test]
     fn perched_wing_pushes_without_damage() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, mut f) = setup();
         f.sitting = true;
         contact(level, &mut m, &f, true);
         assert_eq!(m.health, 40.0);
-        assert_eq!(m.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
+        assert_eq!(m.core.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
     }
     #[test]
     fn team_protection_keeps_push_but_blocks_damage() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, f) = setup();
         contact(level, &mut m, &f, false);
         assert_eq!(m.health, 40.0);
-        assert_eq!(m.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
+        assert_eq!(m.core.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
     }
     #[test]
     fn hurt_dragon_does_not_contact_mobs() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, mut f) = setup();
         f.recently_hurt = true;
         contact(level, &mut m, &f, true);
         assert_eq!(m.health, 40.0);
-        assert_eq!(m.velocity, Vec3::ZERO);
+        assert_eq!(m.core.velocity, Vec3::ZERO);
     }
     #[test]
     fn head_hurts_even_when_perched() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, mut f) = setup();
         f.sitting = true;
@@ -141,13 +143,13 @@ mod tests {
     }
     #[test]
     fn recent_mob_attack_suppresses_wing_damage() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let (mut m, f) = setup();
         m.ai.last_hurt_by_time = 99;
         contact(level, &mut m, &f, true);
         assert_eq!(m.health, 40.0);
-        assert_eq!(m.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
+        assert_eq!(m.core.velocity, Vec3::new(4.0, f64::from(0.2_f32), 0.0));
     }
 }
 
@@ -157,7 +159,7 @@ mod parity {
     #[test]
     #[ignore = "writes the vanilla parity transcript"]
     fn contact_transcript() {
-        let mut test_level = sunrise_client::health::TestLevel::new(0);
+        let mut test_level = sunrise_sim::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let mut rows = Vec::new();
         for name in [
@@ -169,9 +171,9 @@ mod parity {
             "hurt_dragon",
             "recent_victim",
         ] {
-            let mut kind = (*sunrise_client::mobs::sensor_scan_tests::kind()).clone();
+            let mut kind = (*sunrise_sim::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:enderman".into();
-            kind.species = sunrise_client::mobs::Species::Enderman;
+            kind.species = sunrise_sim::mobs::Species::Enderman;
             kind.max_health = 40.0;
             kind.width = 0.6;
             kind.height = 2.9;
@@ -200,7 +202,7 @@ mod parity {
                 m.ai.last_hurt_by_time = 99;
             }
             contact(level, &mut m, &f, name != "team");
-            rows.push(serde_json::json!({"case":name,"health":m.health,"velocity":[m.velocity.x,m.velocity.y,m.velocity.z],"revenge":m.ai.last_hurt_by==Some(Who::Mob(99))}));
+            rows.push(serde_json::json!({"case":name,"health":m.health,"velocity":[m.core.velocity.x,m.core.velocity.y,m.core.velocity.z],"revenge":m.ai.last_hurt_by==Some(Who::Mob(99))}));
         }
         let path = std::env::var_os("SUNRISE_DRAGON_CONTACT_OUTPUT").expect("parity output path");
         std::fs::write(path, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();

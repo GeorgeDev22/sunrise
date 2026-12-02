@@ -46,7 +46,7 @@ use sunrise_client::{
         },
         spawner::{
             SpawnDataExt, Spawner, SpawnerAdded, SpawnerEvent, SpawnerExt, SpawnerLevel,
-            SpawnerSpawn,
+            SpawnerSpawn, SpawnerTypeFacts, spawner_class,
         },
         species::{self, Baby},
         trial_spawner::{
@@ -99,8 +99,8 @@ struct Shared<'a> {
     structures: &'a StructureSpawns,
     collision: &'a BlockCollisionRegistry<'a>,
     air: BlockStateId,
-    /// Every entity type id (`entity-types.json`).
-    entity_types: &'a HashSet<String>,
+    /// Every entity type's registry row (`entity-types.json`).
+    entity_types: &'a HashMap<String, SpawnerTypeFacts>,
 }
 struct World<'a> {
     border: sunrise_core::geometry::border::BorderGeometry,
@@ -325,21 +325,35 @@ impl NaturalLevel for World<'_> {
             block: &lookup,
             binding: self.s.collision,
         };
-        // getEntityCollisions(null, box): living shulkers are solid.
+        // getEntityCollisions(null, box): living shulkers and boats are solid
+        // (`canBeCollidedWith`).
         let grown = bounds.inflate(sunrise_core::geometry::Vec3::new(1e-7, 1e-7, 1e-7));
+        let solid = |id: &str| {
+            id == "minecraft:shulker"
+                || matches!(
+                    spawner_class(id),
+                    "minecraft:boat"
+                        | "minecraft:chest_boat"
+                        | "minecraft:bamboo_raft"
+                        | "minecraft:bamboo_chest_raft"
+                )
+        };
         no_collision_empty(&mut world, bounds)
             && !self
                 .entities
                 .borrow()
                 .iter()
-                .any(|(id, b)| id == "minecraft:shulker" && b.intersects(grown))
+                .any(|(id, b)| solid(id) && b.intersects(grown))
     }
     fn unobstructed(&self, bounds: Aabb) -> bool {
+        let Ok(shape) = sunrise_core::geometry::VoxelShape::from_box(bounds) else {
+            return false;
+        };
         !self
             .entities
             .borrow()
             .iter()
-            .any(|(_, b)| b.intersects(bounds))
+            .any(|(_, b)| spawn_selection::blocks_spawn_shape(&shape, bounds, *b))
     }
     fn spawn_mobs(&self) -> bool {
         self.spawn_mobs
@@ -368,14 +382,29 @@ impl SpawnerLevel for World<'_> {
     fn spawner_blocks_work(&self) -> bool {
         self.spawners_work
     }
-    fn entity_exists(&self, id: &str) -> bool {
-        self.s.types.types.contains_key(id) || self.s.entity_types.contains(id)
+    fn spawner_type(&self, id: &str) -> Option<SpawnerTypeFacts> {
+        self.s.entity_types.get(id).copied()
     }
     fn count_entities(&self, id: &str, bounds: Aabb) -> usize {
         self.entities
             .borrow()
             .iter()
             .filter(|(k, b)| k == id && b.intersects(bounds))
+            .count()
+    }
+    /// `EntityType.create` makes every registered type but the player
+    /// (`EntityType.Builder.createNothing`); the game makes no ender dragon from a spawner yet
+    /// (not in the corpus).
+    fn load_spawner_entity(&self, _: &sunrise_core::nbt::Compound, id: &str, _: [f64; 3]) -> bool {
+        self.s.entity_types.contains_key(id)
+            && !matches!(id, "minecraft:player" | "minecraft:ender_dragon")
+    }
+    fn count_spawner_entities(&self, id: &str, bounds: Aabb) -> usize {
+        let class = spawner_class(id);
+        self.entities
+            .borrow()
+            .iter()
+            .filter(|(k, b)| spawner_class(k) == class && b.intersects(bounds))
             .count()
     }
 }
@@ -529,13 +558,13 @@ pub fn main() -> sunrise_client::Result<()> {
     let facts = BlockFacts::load(root, registry)?;
     let data = MobData::load(
         &sunrise_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        &facts,
-    );
+        facts.states.len(),
+    )?;
     let defaults = sunrise_world::item_defaults::read(root)?;
     let items = Items::catalog(root, &PackOverlay::NONE, &defaults)?;
     // Trial spawner rewards: the loot tables and the configs.
     let loot = if input.contains("mode=trial") || input.contains("mode=vault") {
-        sunrise_client::mobs::trial_spawner::load_registry(root);
+        install_trial_spawner_configs(root);
         Some(std::sync::Arc::new(sunrise_world::loot::LootData::load(
             root,
             &PackOverlay::NONE,
@@ -550,17 +579,15 @@ pub fn main() -> sunrise_client::Result<()> {
     ))?;
     let structures = StructureSpawns::load(root);
     let collision = collisions::load(root, registry)?;
-    let entity_types: HashSet<String> = fs::read(root.join("entity-types.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| {
-            v.as_object().map(|o| {
-                o.keys()
-                    .map(|k| sunrise_client::command::args::normalize(k))
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    let builtin = sunrise_protocol::registry::Builtin::load(&root.join("registries.json"))?;
+    let ids = &builtin
+        .get("minecraft:entity_type")
+        .ok_or("missing entity type registry")?
+        .names;
+    let entity_types = SpawnerTypeFacts::load_registered(
+        root,
+        ids.iter().map(String::as_str).filter(|id| !id.is_empty()),
+    )?;
     let shared = Shared {
         facts: &facts,
         data: &data,
@@ -698,6 +725,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     .collect()
             })
             .unwrap_or_default();
+        let spawner_mode = get("mode", "chunk") == "spawner";
         // Case entities: (type, position, persistent).
         let mut case_entities = Vec::new();
         for e in indexed("e") {
@@ -763,7 +791,18 @@ pub fn main() -> sunrise_client::Result<()> {
                 case_entities
                     .iter()
                     .filter_map(|(id, p, _)| {
-                        let t = types.types.get(id)?;
+                        let Some(t) = types.types.get(id) else {
+                            // Spawner cases also place types that are not mobs (#6599), with
+                            // their type's box at their position.
+                            let (width, height) = entity_types
+                                .get(id)
+                                .filter(|_| spawner_mode)?
+                                .entity_dimensions();
+                            return Some((
+                                id.clone(),
+                                spawn_box(p[0], p[1], p[2], width as f32, height as f32),
+                            ));
+                        };
                         // Entity.setPos (a shulker sits at its block's centre).
                         let p = sunrise_client::mobs::spawner::entity_position(t.species, *p);
                         Some((
@@ -787,11 +826,7 @@ pub fn main() -> sunrise_client::Result<()> {
         let mut spawn = |l: &World, r: &SpawnRequest, _: &mut LegacyRandom| -> Option<Spawned> {
             let bounds = neutral_box(l, r);
             l.entities.borrow_mut().push((r.entity.to_owned(), bounds));
-            Some(Spawned {
-                bounds,
-                school: true,
-                cluster_size: None,
-            })
+            Some(Spawned { school: true })
         };
         let mode = get("mode", "chunk");
         if mode == "spawner" {
@@ -905,6 +940,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     chunk,
                     [v[0], v[1], v[2]],
                     &mut spawn,
+                    &mut |_, _, vanilla| vanilla,
                     &mut trace,
                 );
             } else {
@@ -919,6 +955,7 @@ pub fn main() -> sunrise_client::Result<()> {
                         &categories,
                         chunk,
                         &mut spawn,
+                        &mut |_, _, vanilla| vanilla,
                         &mut trace,
                     );
                 }
@@ -953,9 +990,14 @@ fn spawner_case(
         let mut spawned = std::collections::VecDeque::new();
         let mut spawn =
             |l: &World, _: &mut LegacyRandom, r: &SpawnerSpawn| -> Option<SpawnerAdded> {
-                let t = l.s.types.types.get(r.id)?;
+                let mob = l.s.types.types.get(r.id);
+                // A type that is not a mob (#6599) has its type's box.
+                let (width, height) = match mob {
+                    Some(t) => (t.width, t.height),
+                    None => l.s.entity_types.get(r.id)?.entity_dimensions(),
+                };
                 let [x, y, z] = r.position;
-                let bounds = spawn_box(x, y, z, t.width as f32, t.height as f32);
+                let bounds = spawn_box(x, y, z, width as f32, height as f32);
                 l.entities.borrow_mut().push((r.id.to_owned(), bounds));
                 spawned.push_back(format!(
                     "{tick} spawn {} {} {} {} {}",
@@ -975,8 +1017,7 @@ fn spawner_case(
                 ));
                 Some(SpawnerAdded {
                     id: spawned.len() as u32,
-                    bounds,
-                    mob: true,
+                    mob: mob.is_some(),
                 })
             };
         spawner.server_tick(world, random, pos, &mut spawn, &mut events);
@@ -1462,4 +1503,34 @@ fn vault_events(
             )),
         }
     }
+}
+
+/// The root's own `trial_spawner` files as the world's registry (no packs in this fixture).
+fn install_trial_spawner_configs(root: &std::path::Path) {
+    use sunrise_client::mobs::trial_spawner::TrialConfigExt;
+    let base = root.join("data/minecraft/trial_spawner");
+    let mut configs = std::collections::HashMap::new();
+    let mut stack = vec![base.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let id = path.with_extension("");
+            let id = id
+                .strip_prefix(&base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let config = sunrise_client::mobs::trial_spawner::TrialConfig::decode(
+                &sunrise_client::scoreboard::json_to_tag(&value),
+            );
+            configs.insert(format!("minecraft:{id}"), config.unwrap());
+        }
+    }
+    sunrise_client::mobs::trial_spawner::install(configs);
 }

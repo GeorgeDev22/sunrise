@@ -160,7 +160,7 @@ fn row_at(state: &State, cursor: (f32, f32), size: (f32, f32)) -> Option<usize> 
     rows.get(row).copied()
 }
 /// A press on the screen: the search box, the list, or the scrollbar.
-pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
+pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool {
     let rows = state.rows();
     let (top, bottom, left, content) = list_area(size, rows.len());
     let field = search_box(size.0.ceil());
@@ -169,11 +169,13 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
         .scroll
         .press(cursor, left + ROW_WIDTH + 6.0, top, bottom, content)
     {
-        return;
+        return true;
     }
     if let Some(row) = row_at(state, cursor, size) {
         state.select(row);
+        return true;
     }
+    state.query_focused
 }
 /// The focus landed on the row at `cursor`: it is selected, and the search box no longer has the
 /// keys. Whether a row was there.
@@ -185,21 +187,24 @@ pub(super) fn focus_row(state: &mut State, cursor: (f32, f32), size: (f32, f32))
     state.select(row);
     true
 }
-pub(super) fn wheel(state: &mut State, delta: f32, cursor: (f32, f32), size: (f32, f32)) {
+pub(super) fn wheel(state: &mut State, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
     let rows = state.rows();
     let (top, bottom, _, content) = list_area(size, rows.len());
     if cursor.1 < top || cursor.1 >= bottom {
-        return;
+        return false;
     }
     state.scroll.wheel(delta, ROW_HEIGHT, top, bottom, content);
+    true
 }
-pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
+pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool {
     let rows = state.rows();
     let (top, bottom, _, content) = list_area(size, rows.len());
-    state.scroll.drag(cursor.1, top, bottom, content);
+    state.scroll.drag(cursor.1, top, bottom, content)
 }
-pub(super) fn release(state: &mut State) {
+pub(super) fn release(state: &mut State) -> bool {
+    let handled = state.scroll.held();
     state.scroll.release();
+    handled
 }
 /// Done and Cancel, 150 wide and 8 apart in the footer
 /// (`LinearLayout.horizontal().spacing(8)`); Done needs a biome.
@@ -210,15 +215,15 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         y: h.ceil() - 27.0,
         w: 150.0,
         label: lang::get_or(key, fallback),
+        text: Some(Text::translate(key, &[])),
         enabled,
         id,
         icon: None,
         trailing: None,
-        action: None,
     };
     vec![
-        b(x, "gui.done", "Done", state.selected().is_some(), 80).does(crate::widgets::Action::Done),
-        b(x + 158.0, "gui.cancel", "Cancel", true, 81).does(crate::widgets::Action::Cancel),
+        b(x, "gui.done", "Done", state.selected().is_some(), 80),
+        b(x + 158.0, "gui.cancel", "Cancel", true, 81),
     ]
 }
 /// The screen: the menu background, the title, the search box and the rows.

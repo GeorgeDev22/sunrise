@@ -17,6 +17,7 @@ const FLUIDS: usize = 5;
 
 fn air() -> Info {
     Info {
+        air: true,
         solid: false,
         full: false,
         permeable: true,
@@ -49,15 +50,25 @@ fn air() -> Info {
 /// `overlay` is true (glass, leaves).
 fn tables(overlay: bool) -> MeshTables {
     let water = Info {
+        air: false,
         fluid: FluidState::new(FluidKind::Water, 8, false),
         ..air()
     };
     MeshTables {
-        info: vec![air(), water, Info { overlay, ..air() }],
+        info: vec![
+            air(),
+            water,
+            Info {
+                air: false,
+                overlay,
+                ..air()
+            },
+        ],
         solid: vec![],
         full_faces: vec![],
         visibility: sunrise_world::block_render::FaceVisibility::empty(),
         water_still: 11,
+        connect_masks: Default::default(),
         water_flow: WATER_FLOW,
         water_overlay: WATER_OVERLAY,
         lava_still: 21,
@@ -86,7 +97,7 @@ fn faces(tables: &MeshTables, parts: &PartTables) -> [Vec<u16>; 6] {
         parts,
         (false, false, true, false),
         &pad,
-        0x3F76E4,
+        || 0x3F76E4,
         &mut mesh,
         [0, 0, 0],
         &super::visibility_plan::NoMasks,

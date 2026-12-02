@@ -165,6 +165,7 @@ fn rows_are_flat(bytes: &[u8]) -> bool {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
@@ -232,6 +233,7 @@ fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
@@ -239,7 +241,9 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     };
     // Software adapters need not preserve the sub-code precision this dither check measures.
     if gpu.0.adapter_info().device_type == wgpu::DeviceType::Cpu {
-        eprintln!("skipped: software adapter");
+        crate::gfx::test_gpu::skip_or_fail(
+            "HDR10 dither precision test requires a hardware adapter",
+        );
         return;
     }
     let mut hdr = float_hdr(&gpu, Output::Pq);
@@ -303,6 +307,7 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn scrgb_and_screenshots_get_no_dither() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
