@@ -72,12 +72,12 @@ console.log(JSON.stringify(eval(expression)));
             if configured:
                 variables.update({"NIGHTLY_LINUX_RUNNER": '"dyna-large"', "NIGHTLY_EXPORTERS_RUNNER": '"dyna-large"', "NIGHTLY_BOOKKEEPING_RUNNER": '"dyna-small"'})
             with self.subTest(configured=configured, disabled=disabled, trusted=trusted, dyna=dyna, blacksmith=blacksmith):
-                # Exporters: Dyna's runner for an untrusted build when it is configured, else GitHub's.
-                self.assertEqual(evaluate(expressions["exporters"], {}, trusted), "dyna-large" if override and not trusted else "ubuntu-latest")
+                # Exporters: private-data runner for an untrusted build whenever NIGHTLY_EXPORTERS_RUNNER is set.
+                self.assertEqual(evaluate(expressions["exporters"], {}, trusted), "dyna-large" if configured and not trusted else "ubuntu-latest")
                 expected_bookkeeping = "dyna-small" if override else ("ubuntu-latest" if disabled else ["self-hosted", "linux", "sunrise-light"])
                 self.assertEqual(evaluate(bookkeeping, {}, trusted), expected_bookkeeping)
-                self.assertEqual(evaluate(smoke_if, {}, trusted), not trusted and override)
-                if not trusted and override:
+                self.assertEqual(evaluate(smoke_if, {}, trusted), not trusted and configured)
+                if not trusted and configured:
                     self.assertEqual(evaluate(expressions["linux-smoke"], {}, trusted), "dyna-large")
                 for row in rows:
                     if row["name"] == "linux":
@@ -86,6 +86,9 @@ console.log(JSON.stringify(eval(expression)));
                     expected = RUNNERS[row["name"]][blacksmith == "off"]
                     with self.subTest(entry=row["name"]):
                         self.assertEqual(evaluate(expressions["build"], row, trusted), expected)
+        variables = {"SELF_HOSTED_CI": "off", "NIGHTLY_LINUX_RUNNER": '"ubuntu-latest"', "NIGHTLY_EXPORTERS_RUNNER": '"ubuntu-latest"'}
+        self.assertEqual(evaluate(expressions["exporters"], {}, False), "ubuntu-latest")
+        self.assertFalse(evaluate(smoke_if, {}, False))
         for repository, trusted, row in itertools.product(["sunrise-org/sunrise", "horizon-rust/horizon"], [False, True], rows):
             with self.subTest(repository=repository, trusted=trusted, entry=row["name"]):
                 if repository == "sunrise-org/sunrise":
