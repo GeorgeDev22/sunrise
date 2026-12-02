@@ -518,8 +518,8 @@ jobs:
   linux-smoke:
     name: smoke hosted Linux artifact
     needs: legs
-    if: ${{ !cancelled() && needs.legs.result == 'success' && !inputs.trusted && vars.DYNA_CI_SELF_HOSTED == 'true' && vars.NIGHTLY_LINUX_RUNNER != '' }}
-    # Dyna supplies private resources, never the libc used to compile shipped binaries.
+    if: ${{ !cancelled() && needs.legs.result == 'success' && !inputs.trusted && vars.NIGHTLY_LINUX_RUNNER != '' && vars.NIGHTLY_LINUX_RUNNER != '"ubuntu-latest"' }}
+    # Private-data runner supplies resources, never the libc used to compile shipped binaries.
     runs-on: ${{ fromJSON(vars.NIGHTLY_LINUX_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 20
     defaults:

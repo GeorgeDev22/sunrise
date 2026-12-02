@@ -230,7 +230,7 @@ class UntrustedBuildTests(unittest.TestCase):
         self.assertNotIn('"macOS"', self.game)
         self.assertNotIn('"macOS"', self.exporters)
         exporters = next(line for line in self.exporters.splitlines() if "runs-on:" in line and "NIGHTLY_EXPORTERS_RUNNER" in line)
-        self.assertIn("!inputs.trusted && vars.DYNA_CI_SELF_HOSTED == 'true' && vars.NIGHTLY_EXPORTERS_RUNNER", exporters)
+        self.assertIn("!inputs.trusted && vars.NIGHTLY_EXPORTERS_RUNNER", exporters)
 
     def test_a_trusted_build_never_reads_the_shared_sccache(self):
         both = self.game + self.exporters
