@@ -265,9 +265,8 @@ impl SteppedInterpolation {
         // setLastPositionAndRotation: the rotation setRot applied (setXRot clamps the
         // pitch, an angle that isn't finite is kept), so only the entity's own turns move
         // the steps later.
-        let mut placed = at;
-        placed.set_rot(at.yaw, at.pitch);
-        self.placed = placed;
+        self.placed.position = at.position;
+        self.placed.set_rot(at.yaw, at.pitch);
         Some(at)
     }
     /// `adjustInterpolationTargetFromDeltas`, at the start of `interpolate`:
@@ -286,11 +285,11 @@ impl SteppedInterpolation {
                 self.add_delta(moved);
             }
         }
-        // The client's yaw may be a whole turn from the handler's.
         self.add_rotation(
-            wrap_degrees(entity.yaw - self.placed.yaw),
+            entity.yaw - self.placed.yaw,
             entity.pitch - self.placed.pitch,
         );
+        self.placed = entity;
     }
     /// `InterpolationData.addDelta`: the target, every step left and the
     /// step being walked from move by `delta`.

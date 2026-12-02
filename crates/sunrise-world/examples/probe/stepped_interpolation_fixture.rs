@@ -6,6 +6,12 @@ use sunrise_world::stepped_interpolation::{
     Path, PosRot, RemotePlayerMotion, Start, SteppedInterpolation, mob_motion,
 };
 
+// Shulker.setPos centres the non-passenger on its block, including when
+// snapTo reapplies the position after recording the raw packet pose as old.
+fn shulker_position([x, y, z]: [f64; 3]) -> [f64; 3] {
+    [x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5]
+}
+
 pub fn main() {
     let args: Vec<String> = crate::args().collect();
     let input = std::fs::read_to_string(&args[1]).expect("input");
@@ -38,6 +44,9 @@ pub fn main() {
                     yaw: f[5].parse().expect("yaw"),
                     pitch: f[6].parse().expect("pitch"),
                 };
+                if shulker {
+                    entity.position = shulker_position(entity.position);
+                }
                 previous = PosRot::default();
                 "c"
             }
@@ -72,7 +81,7 @@ pub fn main() {
                 if shulker {
                     // moveOrInterpolateTo with NO_OP: setPos, then setRot.
                     if let Some(path) = &path {
-                        entity.position = path.end();
+                        entity.position = shulker_position(path.end());
                     }
                     if let Some((yaw, pitch)) = rotation {
                         entity.set_rot(yaw, pitch);
@@ -114,6 +123,9 @@ pub fn main() {
                 entity.set_y_rot(f[4].parse().expect("yaw"));
                 entity.set_x_rot(f[5].parse().expect("pitch"));
                 previous = entity;
+                if shulker {
+                    entity.position = shulker_position(entity.position);
+                }
                 "y"
             }
             "tick" => {
