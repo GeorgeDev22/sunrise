@@ -7,17 +7,21 @@ use wgpu::{TextureFormat as T, util::DeviceExt};
 pub(super) const SIZE: [u32; 2] = [16, 16];
 
 pub(super) struct Gpu {
-    adapter: wgpu::Adapter,
+    pub(super) adapter: wgpu::Adapter,
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
 }
 impl Gpu {
     pub(super) fn new() -> Option<Self> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        Self::with_features(wgpu::Features::empty())
+    }
+    /// [`Self::new`], also turning on those of `features` the adapter has, as the game's device
+    /// does.
+    pub(super) fn with_features(features: wgpu::Features) -> Option<Self> {
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: adapter.limits(),
-            required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
+            required_features: adapter.features() & (wgpu::Features::FLOAT32_FILTERABLE | features),
             ..Default::default()
         }))
         .expect("GPU device required: setup failure is not a contract pass");
@@ -54,24 +58,19 @@ impl Gpu {
         world: World<'_>,
         inputs: sunrise_shaders::GameInputs,
     ) -> PackPost {
-        use std::io::{Cursor, Write};
-        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, contents) in files {
-            zip.start_file(
-                format!("shaders/{name}"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zip.write_all(contents.as_bytes()).unwrap();
-        }
-        let pack = sunrise_shaders::Pack::from_zip_bytes(
-            "original-depth-fixture",
-            zip.finish().unwrap().into_inner(),
-        )
-        .unwrap();
-        let mut macros = sunrise_shaders::Macros::standard();
-        let (properties, _) = sunrise_shaders::read_properties(&pack, &mut macros);
-        let post = sunrise_shaders::load_post(&pack, "", &properties, &macros, &inputs);
+        self.load_with(files, world, inputs, sunrise_shaders::Macros::standard())
+            .0
+    }
+    /// [`Self::load`] with `macros` as the game's load starts with them, and the notes
+    /// `read_properties` gives for the pack's feature flags.
+    pub(super) fn load_with(
+        &self,
+        files: Vec<(String, String)>,
+        world: World<'_>,
+        inputs: sunrise_shaders::GameInputs,
+        macros: sunrise_shaders::Macros,
+    ) -> (PackPost, Vec<String>) {
+        let (post, feature_notes) = pack_of("original-depth-fixture", files, &inputs, macros);
         assert!(
             post.programs.iter().any(|p| p.name == "final"),
             "{:?}",
@@ -92,7 +91,7 @@ impl Gpu {
             "{:?}",
             built.notes
         );
-        built
+        (built, feature_notes)
     }
     pub(super) fn clear(
         &self,
@@ -137,6 +136,31 @@ impl Gpu {
         frame: &Frame<'_>,
         terrain: &mut TerrainDraw<'_>,
     ) -> Vec<[u8; 4]> {
+        self.render_with_boundaries(
+            post,
+            color,
+            depth,
+            frame,
+            terrain,
+            (
+                Default::default(),
+                |_: &mut wgpu::CommandEncoder, _: WorldBoundary<'_>| false,
+            ),
+        )
+    }
+
+    pub(super) fn render_with_boundaries(
+        &self,
+        post: &mut PackPost,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        frame: &Frame<'_>,
+        terrain: &mut TerrainDraw<'_>,
+        (boundaries, boundary): (
+            WorldBoundaries,
+            impl FnMut(&mut wgpu::CommandEncoder, WorldBoundary<'_>) -> bool,
+        ),
+    ) -> Vec<[u8; 4]> {
         let screen = self.texture(T::Rgba8Unorm);
         let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let read = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -155,10 +179,13 @@ impl Gpu {
             &screen,
             frame,
             &Default::default(),
+            Default::default(),
             SIZE,
             SIZE,
             &[],
             terrain,
+            boundaries,
+            boundary,
             &std::sync::atomic::AtomicBool::new(false),
             super::super::in_flight::poll_live,
         )
@@ -193,6 +220,29 @@ impl Gpu {
             })
             .collect()
     }
+}
+
+pub(super) fn pack_of(
+    pack_name: &str,
+    files: Vec<(String, String)>,
+    inputs: &sunrise_shaders::GameInputs,
+    mut macros: sunrise_shaders::Macros,
+) -> (sunrise_shaders::Post, Vec<String>) {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, contents) in files {
+        zip.start_file(
+            format!("shaders/{name}"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(contents.as_bytes()).unwrap();
+    }
+    let pack = sunrise_shaders::Pack::from_zip_bytes(pack_name, zip.finish().unwrap().into_inner())
+        .unwrap();
+    let (properties, feature_notes) = sunrise_shaders::read_properties(&pack, &mut macros);
+    let post = sunrise_shaders::load_post(&pack, "", &properties, &macros, inputs);
+    (post, feature_notes)
 }
 
 fn all_pixels(pixels: &[[u8; 4]], expected: [u8; 4], name: &str) {
@@ -345,6 +395,7 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
                 material_maps: false,
                 ids: None,
                 cull: false,
+                pages: false,
             }),
             block_ids: &[],
             sprite_rects: &[],
@@ -431,6 +482,7 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
 }
 
 #[test]
+#[ignore = "daily"]
 fn hand_is_in_depth1_and_excluded_from_depth2() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -444,6 +496,7 @@ fn hand_is_in_depth1_and_excluded_from_depth2() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn depth2_only_without_hand_excludes_water() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -457,6 +510,7 @@ fn depth2_only_without_hand_excludes_water() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn depth1_only_without_hand_excludes_water_control() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -470,6 +524,7 @@ fn depth1_only_without_hand_excludes_water_control() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn water_only_program_populates_both_opaque_snapshots() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -480,6 +535,7 @@ fn water_only_program_populates_both_opaque_snapshots() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn deferred_depth2_only_excludes_hand() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -493,6 +549,7 @@ fn deferred_depth2_only_excludes_hand() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn deferred_depth1_contains_hand_control() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -506,6 +563,7 @@ fn deferred_depth1_contains_hand_control() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn direct_fragment_gets_world_depth_control() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -516,6 +574,7 @@ fn direct_fragment_gets_world_depth_control() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn attached_compute_gets_world_depth() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -526,6 +585,7 @@ fn attached_compute_gets_world_depth() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn compute_only_gets_world_depth_control() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -536,6 +596,7 @@ fn compute_only_gets_world_depth_control() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn earlier_compute_child_gets_world_depth() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -546,6 +607,7 @@ fn earlier_compute_child_gets_world_depth() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn attached_compute_depth1_without_hand_excludes_water() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -559,6 +621,7 @@ fn attached_compute_depth1_without_hand_excludes_water() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn attached_compute_depth2_without_hand_excludes_water() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -572,6 +635,7 @@ fn attached_compute_depth2_without_hand_excludes_water() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn attached_compute_preserves_distinct_hand_snapshots() {
     let _gpu = crate::gfx::test_gpu::lock();
     check(
@@ -593,22 +657,26 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         first_person: true,
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
-        water_plane: None,
         weather: &[],
         weather_time: crate::weather::Time::new(0, 0.0),
         camera: glam::DVec3::new(0.5, 100.0, 0.5),
         yaw: 0.0,
         pitch: 0.0,
+        roll: 0.0,
         fov_degrees: 90.0,
+        cull_fov_degrees: 90.0,
         bob: glam::Mat4::IDENTITY,
+        view_transform: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        shadow_distance: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
         title: true,
+        sky_pass: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -621,7 +689,6 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -630,6 +697,7 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         glint_ticks: 0.0,
         nether_lighting: false,
         entities: &[],
+        explicit_particles: None,
         static_block_entities: &[],
         visible_static_block_entity_sections: &[],
         static_block_entity_stats: crate::block_entity_render::StaticCacheFrameStats::default(),
@@ -776,6 +844,7 @@ fn shadow_depth_map_reads(
                 atlas: None,
                 ids: None,
                 cull: false,
+                pages: false,
                 material_maps: false,
             }),
             block_ids: &[],
@@ -808,6 +877,7 @@ fn shadow_depth_map_reads(
 }
 
 #[test]
+#[ignore = "daily"]
 fn shadow_depth_is_read_linearly_through_a_plain_sampler() {
     let _gpu = crate::gfx::test_gpu::lock();
     // Iris 1.11.7 filters both (probe packs of our own; the PR has the readings).
@@ -817,6 +887,7 @@ fn shadow_depth_is_read_linearly_through_a_plain_sampler() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn shadow_depth_reads_filter_directly_and_with_a_texel_offset() {
     let _gpu = crate::gfx::test_gpu::lock();
     // texture2D on the sampler itself, and textureOffset one texel to the right: both a quarter
@@ -836,6 +907,7 @@ fn shadow_depth_reads_filter_directly_and_with_a_texel_offset() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn shadow_depth_filter_weights_are_256ths_as_in_our_iris_readings() {
     let _gpu = crate::gfx::test_gpu::lock();
     // The map is at the far plane but for texel (8, 8), which is nearer. Reads between texels
@@ -871,6 +943,7 @@ fn shadow_depth_filter_weights_are_256ths_as_in_our_iris_readings() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn shadowtex_nearest_settings_read_the_nearest_texel() {
     let _gpu = crate::gfx::test_gpu::lock();
     for (line, expected) in [

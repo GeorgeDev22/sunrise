@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::agg::{MAX_KEYS, MAX_NODES};
 use super::*;
-use crate::sampler::test_support::{cpu_count, cpu_hz, ensure, first_passing_run};
+use crate::sampler::test_support::{cpu_count, ensure, first_passing_run};
 use crate::sampler::{self, Context, Kind, Record};
 use crate::unwind::MAX_FRAMES;
 
@@ -64,14 +64,15 @@ fn config(wall: bool) -> Config {
 
 /// Runs `body` on a thread opted in as `name`, profiled for exactly its duration.
 fn profiled(name: &'static str, config: Config, body: fn()) -> (Profile, Status) {
-    cpu_hz();
     let (ready, wait) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
+    let (done_tx, done) = mpsc::channel();
     let worker = thread::spawn(move || {
         assert!(sampler::sampled_thread(name));
         ready.send(()).unwrap();
         start.recv().unwrap();
         body();
+        let _ = done_tx.send(());
     });
     wait.recv().unwrap();
     let session = super::start(Config {
@@ -81,8 +82,7 @@ fn profiled(name: &'static str, config: Config, body: fn()) -> (Profile, Status)
     .expect("start profiling");
     go.send(()).unwrap();
     let mut mid = session.status();
-    while !worker.is_finished() {
-        thread::sleep(Duration::from_millis(20));
+    while done.recv_timeout(Duration::from_millis(20)) == Err(mpsc::RecvTimeoutError::Timeout) {
         mid = session.status();
     }
     worker.join().unwrap();

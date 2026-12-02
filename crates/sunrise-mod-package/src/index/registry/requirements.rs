@@ -1,7 +1,8 @@
 //! Advisory check of the packaged Cargo requirements against the pinned game's crates.io versions.
 use super::{Entry, Kind, Review, hex64, read_regular};
 use crate::index::{MAX_FILE, sha256};
-use semver::{Comparator, Op, Prerelease, Version, VersionReq};
+use crate::native_route::game_registry_pin_conflicts;
+use semver::{Prerelease, Version, VersionReq};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek};
@@ -51,6 +52,11 @@ impl Review {
                 let Ok(package) = crate::Package::read_zip(&mut zip) else {
                     continue;
                 };
+                // The game's reader skips source entries unread, so they are bounded here,
+                // before `manifest_conflicts` inflates any.
+                if crate::Package::check_source_bounds(&mut zip).is_err() {
+                    continue;
+                }
                 let Some(native) = package.manifest.native else {
                     continue;
                 };
@@ -118,7 +124,9 @@ fn manifest_conflicts<R: Read + Seek>(
         let Ok(file) = zip.by_name(&name) else {
             continue;
         };
-        let size = file.size(); // Package::read_zip already bounded the source entries.
+        // `check_source_bounds` bounded the declared size; one byte more shows an entry that
+        // inflates past what it declares.
+        let size = file.size();
         let mut text = String::new();
         if file.take(size + 1).read_to_string(&mut text).is_err() || text.len() as u64 != size {
             continue;
@@ -176,7 +184,7 @@ fn manifest_conflicts<R: Read + Seek>(
             }
             let compatible: Vec<_> = game
                 .iter()
-                .filter(|pin| overlaps_caret(&requirement, pin))
+                .filter(|pin| accepts_another_on_line(&requirement, pin))
                 .map(Version::to_string)
                 .collect();
             if !compatible.is_empty() {
@@ -209,21 +217,19 @@ fn local_path(dir: &Path, path: &str) -> Option<PathBuf> {
     Some(inside)
 }
 
-/// Without the registry index, check whether any version could satisfy both requirements.
-fn overlaps_caret(requirement: &VersionReq, pin: &Version) -> bool {
-    let game = Comparator {
-        op: Op::Caret,
-        major: pin.major,
-        minor: Some(pin.minor),
-        patch: Some(pin.patch),
-        pre: pin.pre.clone(),
+/// Without the registry index, check whether the requirement accepts a version that a build
+/// would have to put in place of the game's pin.
+fn accepts_another_on_line(requirement: &VersionReq, pin: &Version) -> bool {
+    let matches = |version: Version| {
+        game_registry_pin_conflicts(pin, &version) && requirement.matches(&version)
     };
-    let matches = |version: Version| game.matches(&version) && requirement.matches(&version);
-    // The first matching stable version must be on or immediately after a comparison boundary.
-    // Partial comparators cover a whole major or minor; advance the last specified component.
-    std::iter::once(&game)
-        .chain(&requirement.comparators)
-        .any(|cmp| {
+    // The first matching stable version is the lowest of the pin's major or minor, the release
+    // of a prerelease pin, or on or immediately after a comparison boundary. Partial comparators cover a whole major or minor;
+    // advance the last specified component.
+    matches(Version::new(pin.major, 0, 0))
+        || matches(Version::new(pin.major, pin.minor, 0))
+        || matches(Version::new(pin.major, pin.minor, pin.patch))
+        || requirement.comparators.iter().any(|cmp| {
             let (major, minor, patch) = (cmp.major, cmp.minor.unwrap_or(0), cmp.patch.unwrap_or(0));
             let next = cmp
                 .patch
@@ -249,4 +255,35 @@ fn overlaps_caret(requirement: &VersionReq, pin: &Version) -> bool {
                             })
                         }))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_conflicts;
+    use semver::Version;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Cursor, Write};
+
+    #[test]
+    fn a_manifest_that_inflates_past_its_declared_size_is_not_read() {
+        let read = "[dependencies]\nzip = \"=9.0.0\"\n";
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        archive.start_file("Cargo.toml", stored).unwrap();
+        archive
+            .write_all(format!("{read}# more\n").as_bytes())
+            .unwrap();
+        let mut bytes = archive.finish().unwrap().into_inner();
+        // Declare only the first lines' size, in the local header and the central directory.
+        let declared = (read.len() as u32).to_le_bytes();
+        for (signature, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let start = bytes.windows(4).position(|w| w == signature).unwrap();
+            bytes[start + at..start + at + 4].copy_from_slice(&declared);
+        }
+        let pins = BTreeMap::from([("zip".to_owned(), BTreeSet::from([Version::new(9, 1, 3)]))]);
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.by_name("Cargo.toml").unwrap().size(), read.len() as u64);
+        assert_eq!(manifest_conflicts(&mut zip, &pins), BTreeSet::new());
+    }
 }

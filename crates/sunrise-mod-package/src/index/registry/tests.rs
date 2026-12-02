@@ -1,10 +1,9 @@
-//! A registry checkout holding the sample index's mod, modpack and shader pack
+//! A registry checkout holding the sample index's mod and modpack
 //! builds the sample index (`tests/index/index-v1.json`) exactly.
 use super::*;
 
 const SMOD: &str = "cb6e658445269b2a4d2eb104e83e4b993586bc2e56814fd56454244139f08364";
 const SPACK: &str = "ca9a0207d5a9df142962a2dd7563a639eea6774e7f144b6ef239eb6eaf753f58";
-const SSHADER: &str = "a23c5fe9fd173243704dd51160f20f35927c6e0060c5541ce1823f25db8c7961";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/index")
@@ -66,26 +65,6 @@ file = "cozy-1.0.0.spack"
 sha256 = "ca9a0207d5a9df142962a2dd7563a639eea6774e7f144b6ef239eb6eaf753f58"
 "#;
 
-const GLOW: &str = r#"id = "glow"
-kind = "shader"
-name = "Soft Glow"
-summary = "A post-processing pass over the world."
-description = "A soft bloom drawn over the world after it renders, in Sunrise's own shader format."
-categories = ["bloom"]
-icon = "icons/glow.png"
-authors = ["Sunrise"]
-owners = ["ludovic111"]
-license = "MIT"
-source = "https://github.com/horizon-rust/horizon-mods"
-
-[[versions]]
-version = "1.0.0"
-published = "2026-10-26"
-game = "26.3"
-file = "glow-1.0.0.sshader"
-sha256 = "a23c5fe9fd173243704dd51160f20f35927c6e0060c5541ce1823f25db8c7961"
-"#;
-
 const REVOKED_TOML: &str = r#"[[revoked]]
 id = "bad_mod"
 sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -116,16 +95,11 @@ impl Scratch {
         let s = Scratch(dir);
         s.write("mods/coords_hud.toml", &hud_entry());
         s.write("mods/cozy.toml", COZY);
-        s.write("mods/glow.toml", GLOW);
         s.write("revoked.toml", REVOKED_TOML);
-        for icon in ["coords_hud", "cozy", "glow"] {
+        for icon in ["coords_hud", "cozy"] {
             s.write_bytes(&format!("icons/{icon}.png"), &png(128, 128));
         }
-        for (name, hash) in [
-            ("coords_hud-0.1.0.smod", SMOD),
-            ("cozy-1.0.0.spack", SPACK),
-            ("glow-1.0.0.sshader", SSHADER),
-        ] {
+        for (name, hash) in [("coords_hud-0.1.0.smod", SMOD), ("cozy-1.0.0.spack", SPACK)] {
             std::fs::copy(fixtures().join(name), s.0.join("files").join(hash)).unwrap();
         }
         s
@@ -167,7 +141,7 @@ fn builds_the_sample_index() {
     let s = Scratch::new("sample");
     let built = s.build().unwrap();
     let sample = sample();
-    assert_eq!(built.projects, sample.projects[..3]);
+    assert_eq!(built.projects, sample.projects[..2]);
     assert_eq!(built.revoked, sample.revoked);
     assert_eq!(built.generated, sample.generated);
     // What it writes reads back.
@@ -176,13 +150,13 @@ fn builds_the_sample_index() {
 
 #[test]
 fn a_stable_source_file_has_its_kinds_extension() {
-    let mut entry: Entry = toml::from_str(GLOW).unwrap();
-    entry.source = "https://github.com/author/glow".into();
+    let mut entry: Entry = toml::from_str(COZY).unwrap();
+    entry.source = "https://github.com/author/cozy".into();
     let mut row = entry.versions[0].clone();
     row.sunrise = Some("26.3-0.1.0".into());
-    let asset = "https://github.com/author/glow/releases/download/v1.0.0/glow-1.0.0";
-    row.file = format!("{asset}.sshader");
-    assert_eq!(entry.source_file_name(&row), Ok("glow-1.0.0.sshader"));
+    let asset = "https://github.com/author/cozy/releases/download/v1.0.0/cozy-1.0.0";
+    row.file = format!("{asset}.spack");
+    assert_eq!(entry.source_file_name(&row), Ok("cozy-1.0.0.spack"));
     row.file = format!("{asset}.smod");
     assert!(entry.source_file_name(&row).is_err());
     entry.kind = Kind::Other("future-pack".into());
@@ -332,7 +306,11 @@ fn lists_every_problem_of_a_registry() {
         "{errors:?}"
     );
     assert!(has("coords_hud 0.1.0: the project has a key"), "{errors:?}");
-    // A shader entry is taken now, and checked like the others.
+    // A shader entry is refused as its kind, and its file is checked like the others.
+    assert!(
+        has("glow: the registry doesn't take shader yet"),
+        "{errors:?}"
+    );
     assert!(
         has("glow 1.0.0: the file isn't the one its sha256 names"),
         "{errors:?}"
@@ -350,7 +328,7 @@ fn lists_every_problem_of_a_registry() {
         has("other: its icon \"icons/coords_hud.png\""),
         "{errors:?}"
     );
-    assert_eq!(errors.len(), 7, "{errors:?}");
+    assert_eq!(errors.len(), 8, "{errors:?}");
 }
 
 #[test]
@@ -773,6 +751,7 @@ fn write_requirement_review_game_lock(sdk_data: &Path) {
         ("log", "0.4.34"),
         ("parser", "3.1.0"),
         ("zero", "0.0.1"),
+        ("zero_pre", "0.0.1-alpha.1"),
     ] {
         lock.push_str(&format!(
             "[[package]]\nname='{name}'\nversion='{version}'\nsource='{CRATES_IO}'\n"
@@ -788,7 +767,7 @@ fn native_requirement_review_warns_on_an_edited_row_and_follows_target_path_depe
     write_requirement_review_game_lock(sdk.path());
     let old = package_for_requirement_review(
         files.path(),
-        "[package]\nname='coords_hud'\nversion='0.1.0'\n[dependencies]\nsyn='3.0.10'\n\
+        "[package]\nname='coords_hud'\nversion='0.1.0'\n[dependencies]\nsyn='3.0.10'\nolder={package='parser',version='=3.0.9'}\nzero_pre='0.0.*'\n\
          [target.'cfg(unix)'.build-dependencies]\nhelper={path='src/helper'}\n",
         "[package]\nname='helper'\nversion='0.1.0'\n[dev-dependencies]\n\
          other_json={package='serde_json',version='=1.0.154'}\nlog='>0.4.34, <0.5'\n",
@@ -809,9 +788,13 @@ fn native_requirement_review_warns_on_an_edited_row_and_follows_target_path_depe
         review.errors.is_empty() && review.notes.is_empty(),
         "{review:?}"
     );
-    assert_eq!(review.warnings.len(), 3, "{review:?}");
+    assert_eq!(review.warnings.len(), 5, "{review:?}");
     for (warning, (manifest, name, req, pins)) in review.warnings.iter().zip([
+        // Below the game's pin on its line: a build could only use it by moving the pin back.
+        ("Cargo.toml", "parser", "=3.0.9", "3.1.0"),
         ("Cargo.toml", "syn", "3.0.10", "3.0.5, 3.0.6"),
+        // A prerelease pin shares its line with its own release.
+        ("Cargo.toml", "zero_pre", "0.0.*", "0.0.1-alpha.1"),
         ("src/helper/Cargo.toml", "log", ">0.4.34, <0.5", "0.4.34"),
         ("src/helper/Cargo.toml", "serde_json", "=1.0.154", "1.0.151"),
     ]) {
@@ -826,7 +809,7 @@ fn native_requirement_review_warns_on_an_edited_row_and_follows_target_path_depe
             assert!(warning.contains(fact), "missing {fact}: {warning}");
         }
     }
-    assert!(!review.warnings[0].contains("2.0.119"), "{review:?}");
+    assert!(!review.warnings[1].contains("2.0.119"), "{review:?}");
 
     // A valid archive at the wrong digest path must not be attributed to the edited row.
     let mut wrong_hash = head[0].clone();
@@ -962,9 +945,12 @@ fn page_fields_and_screenshots_reach_the_index() {
 #[test]
 fn only_open_kinds_are_taken() {
     assert!(open(&Kind::Mod).is_ok() && open(&Kind::ResourcePack).is_ok());
-    assert!(open(&Kind::Shader).is_ok() && open(&Kind::ShaderPack).is_ok());
-    assert!(open(&Kind::DataPack).is_ok());
+    assert!(open(&Kind::ShaderPack).is_ok() && open(&Kind::DataPack).is_ok());
     assert!(open(&Kind::Other("world".into())).is_err());
+    assert_eq!(
+        open(&Kind::Other("shader".into())),
+        Err("the registry doesn't take shader yet".into())
+    );
     let mut submit: Entry = toml::from_str(COZY).unwrap();
     let dir = std::env::temp_dir();
     let src = Sources {
@@ -1447,4 +1433,31 @@ fn the_screenshot_rule_covers_new_projects_new_versions_and_exempts_libraries() 
     update.categories = vec!["library".into()];
     update.kind = Kind::Modpack;
     assert!(screenshot_required(None, &update));
+}
+
+#[test]
+fn registry_refuses_sunrise_prefix_for_third_party_mods() {
+    let mut entry: Entry = toml::from_str(&hud_entry()).unwrap();
+    entry.id = "sunrise_fake".into();
+    let dir = std::env::temp_dir();
+    let src = Sources {
+        registry: &dir,
+        files: &dir,
+        release: super::super::FILE_HOST,
+        site: "https://x.test/",
+        generated: String::new(),
+        releases: None,
+        nightly: None,
+        binary_checks: None,
+    };
+    let errors = project(&entry, &src).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.contains("is reserved")),
+        "{errors:?}"
+    );
+    let field_errors = entry.check_fields();
+    assert!(
+        field_errors.iter().any(|e| e.contains("is reserved")),
+        "{field_errors:?}"
+    );
 }

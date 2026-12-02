@@ -1,10 +1,13 @@
 //! The client ticks of what a server's client tracks as projectiles and area effect clouds.
-use sunrise_client::arrows::{ArrowEvent, ArrowScene};
 use sunrise_client::items::ItemStack;
 use sunrise_client::join_seq::JoinList;
-use sunrise_client::particles::{ParticleEngine, ParticleOptions, ParticleType};
+use sunrise_client::particles::{ParticleEngine, ParticleLevel, ParticleOptions, ParticleType};
 use sunrise_client::projectiles::{Hit, Projectile, ProjectileKind, ProjectileWorld};
-use sunrise_core::{geometry::Vec3, random::RandomSource};
+use sunrise_core::{
+    geometry::{Vec3, trig},
+    random::{LegacyRandom, RandomSource},
+};
+use sunrise_sim::entities::arrows::{ArrowEvent, ArrowScene, tick_client};
 
 /// An `AreaEffectCloud` a server tracks: what its client tick reads.
 pub struct RemoteCloud {
@@ -13,6 +16,7 @@ pub struct RemoteCloud {
     pub radius: f32,
     pub waiting: bool,
     pub particle: ParticleOptions,
+    pub random: LegacyRandom,
 }
 
 /// `AreaEffectCloud.DEFAULT_PARTICLE`: a white entity effect.
@@ -25,12 +29,14 @@ pub fn default_cloud_particle() -> ParticleOptions {
 /// (an entity effect stays still).
 pub fn cloud_client_tick(
     particles: &mut ParticleEngine,
+    level: &ParticleLevel<'_>,
     at: [f64; 3],
     radius: f32,
     waiting: bool,
     particle: &ParticleOptions,
+    random: &mut LegacyRandom,
 ) {
-    if waiting && particles.random().next_boolean() {
+    if waiting && random.next_boolean() {
         return;
     }
     let (count, spread) = if waiting {
@@ -42,34 +48,35 @@ pub fn cloud_client_tick(
         )
     };
     for _ in 0..count {
-        let r = particles.random();
+        let r = &mut *random;
         let angle = r.next_float() * std::f32::consts::TAU;
         let distance = r.next_float().sqrt() * spread;
         let at = [
-            at[0] + f64::from(angle.cos() * distance),
+            at[0] + f64::from(trig::cos(f64::from(angle)) * distance),
             at[1],
-            at[2] + f64::from(angle.sin() * distance),
+            at[2] + f64::from(trig::sin(f64::from(angle)) * distance),
         ];
+        let default;
         let (options, velocity) = if particle.ty == ParticleType::EntityEffect {
-            let default = waiting && r.next_boolean();
-            let options = if default {
-                default_cloud_particle()
+            let options = if waiting && r.next_boolean() {
+                default = default_cloud_particle();
+                &default
             } else {
-                particle.clone()
+                particle
             };
             (options, [0.0; 3])
         } else if waiting {
-            (particle.clone(), [0.0; 3])
+            (particle, [0.0; 3])
         } else {
             let v = [
                 (0.5 - r.next_double()) * 0.15,
                 f64::from(0.01f32),
                 (0.5 - r.next_double()) * 0.15,
             ];
-            (particle.clone(), v)
+            (particle, v)
         };
-        // `addAlwaysVisibleParticle`.
-        particles.add_with(&options, at, velocity, false, true);
+        // The no-flag overload: always-show thinning, without a limiter override.
+        particles.add_always_visible_with_level(level, options, at, velocity);
     }
 }
 
@@ -110,8 +117,8 @@ pub fn projectile_kind(kind: &str) -> Option<ProjectileKind> {
 pub fn remote_bullet_tick(p: &mut Projectile, w: &impl ProjectileWorld) {
     p.set_old_pos_and_rot();
     p.age += 1;
-    let from = p.position;
-    p.position = p.position.add_vector(p.velocity);
+    let from = p.core.position;
+    p.core.position = p.core.position.add_vector(p.core.velocity);
     p.bubble_columns_along(w, from);
     p.bubble_surfaces.clear();
 }
@@ -132,12 +139,12 @@ pub fn remote_projectile_step(
 ) {
     match p.kind {
         ProjectileKind::Arrow { .. } => {
-            let _ = sunrise_client::arrows::tick_client(p, arrow_scene);
+            let _ = tick_client(p, arrow_scene);
             if let Some(a) = p.arrow.as_mut() {
                 arrow_events.extend(
                     std::mem::take(&mut a.events)
                         .into_iter()
-                        .map(|event| (p.position, event)),
+                        .map(|event| (p.core.position, event)),
                 );
             }
         }
@@ -148,7 +155,7 @@ pub fn remote_projectile_step(
 
 pub fn remote_projectile_tick(p: &mut Projectile, w: &impl ProjectileWorld) {
     if !matches!(p.tick_remote(w).1, Hit::None) {
-        p.velocity = Vec3::ZERO;
+        p.core.velocity = Vec3::ZERO;
     }
 }
 
@@ -173,7 +180,7 @@ pub fn remote_projectile_item(
 ) {
     if let Some(i) = projectiles
         .iter()
-        .position(|p| p.id == id && p.kind.is_item_fireball())
+        .position(|p| p.core.id == id && p.kind.is_item_fireball())
     {
         projectiles.update(i, |p| p.set_item(stack));
     }
@@ -183,7 +190,7 @@ pub fn remote_projectile_item(
 /// projectile (`AbstractHurtingProjectile`) accelerates by, found by id;
 /// anything else is ignored.
 pub fn remote_projectile_power(projectiles: &mut JoinList<Projectile, false>, id: i32, power: f64) {
-    if let Some(i) = projectiles.iter().position(|p| p.id == id as u32)
+    if let Some(i) = projectiles.iter().position(|p| p.core.id == id as u32)
         && matches!(
             projectiles[i].kind,
             ProjectileKind::SmallFireball

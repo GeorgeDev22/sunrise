@@ -13,11 +13,12 @@ import json
 import os
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 NEIGHBOUR_PALETTE = [
     'stone', 'dirt', 'grass_block', 'water', 'lava', 'sand', 'oak_log', 'oak_planks', 'farmland', 'snow', 'snow_block',
@@ -197,6 +198,8 @@ def describe_case(case, facts):
     parts = [case['mode'], facts.describe(next(c[3] for c in case['cells'] if c[:3] == pos))]
     if case['mode'] == 'shape':
         parts.append(f'dir={case["dir"]} neighbor={facts.describe(case["neighbor"])}')
+    if case.get('block_entities'):
+        parts.append('block_entities=' + json.dumps(case['block_entities'], separators=(',', ':')))
     if case['mode'] == 'neighbor':
         parts.append(f'from={case["from"]}')
     if case.get('light') not in (None, [15, 0]):

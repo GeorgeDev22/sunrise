@@ -27,13 +27,10 @@ import subprocess
 import sys
 import time
 
-try:
-    from . import lab, test_rust_parity as base
-    from .test_dedicated_server_parity import CONSOLE_LINE, Server, free_port, wait_ticks, write_server_dir
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from test_dedicated_server_parity import CONSOLE_LINE, Server, free_port, wait_ticks, write_server_dir
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.test_dedicated_server_parity import CONSOLE_LINE, Server, free_port, wait_ticks, write_server_dir
 
 NAME = 'server-level-lifetime-parity'
 LEVELS = (('overworld', 'minecraft:overworld'), ('nether', 'minecraft:the_nether'), ('end', 'minecraft:the_end'))
@@ -45,12 +42,15 @@ IDLE_TICKS = 400
 
 def say_payloads(server, start, barrier, timeout):
     """Read the console's `say` payloads only up to the command queue barrier."""
+    # SayCommand broadcasts unsigned console chat; MinecraftServer.logChatMessage
+    # writes the trust tag before the decorated sender. Sunrise logs it the same way.
+    prefix = '[Not Secure] [Server] '
     server.console(f'say {barrier}')
-    server.wait_for(rf': \[Server\] {re.escape(barrier)}$', timeout=timeout, after=start)
+    server.wait_for(rf': {re.escape(prefix + barrier)}$', timeout=timeout, after=start)
     payloads = []
     for line in server.lines[start:]:
-        if (match := CONSOLE_LINE.match(line)) and match[2].startswith('[Server] '):
-            payload = match[2].removeprefix('[Server] ')
+        if (match := CONSOLE_LINE.match(line)) and match[2].startswith(prefix):
+            payload = match[2].removeprefix(prefix)
             if payload == barrier:
                 return payloads
             payloads.append(payload)
@@ -142,7 +142,8 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client'], cwd=lab.ROOT,
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME],
+                   cwd=lab.ROOT,
                    check=True, capture_output=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))

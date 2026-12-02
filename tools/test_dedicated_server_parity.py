@@ -70,16 +70,11 @@ import tempfile
 import time
 import zlib
 
-try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
-    from .integration_env import game_environment, run_game
-    from .lab import free_port  # the other server harnesses import it from here
-except ImportError:
-    from integration_env import game_environment, run_game
-    import lab
-    import oracle_harness as oh
-    import test_rust_parity as base
-    from lab import free_port
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as oh, test_rust_parity as base
+from tools.integration_env import game_environment, run_game
+from tools.lab import free_port  # the other server harnesses import it from here
 
 NAME = 'dedicated-server-parity'
 SEED = 12345
@@ -455,7 +450,7 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-sourcepath',
                    lab.ROOT / 'mods/sunrise/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client'], build,
+    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME], build,
                   'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))

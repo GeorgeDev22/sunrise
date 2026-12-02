@@ -41,7 +41,8 @@ pub use buffet::State as BuffetEditor;
 pub use create_world::{DIFFICULTIES, WorldOptions};
 pub use flat::{FlatLayer, FlatSettings, State as FlatEditor};
 pub use onboarding::Onboarding;
-use preset_buttons::ADDED_IDS;
+use preset_buttons::{ADDED_IDS, CREDITS_KEY, credits_notice};
+use preset_editors::PresetEditorFactories;
 use world_toast::WorldToast;
 
 /// SelectWorldScreen's `HeaderAndFooterLayout(8 + 9 + 8 + 20 + 4, 60)`.
@@ -171,72 +172,8 @@ pub enum StemIssue {
     Experimental,
 }
 
-#[derive(Clone, Debug)]
-pub struct WorldEntry {
-    pub folder: String,
-    pub name: String,
-    /// `GameType`: 0 survival, 1 creative, 2 adventure, 3 spectator.
-    pub game_mode: i32,
-    pub hardcore: bool,
-    pub modified: std::time::SystemTime,
-    pub commands: bool,
-    pub version: String,
-    /// `LevelSummary.isLocked`: another running copy has the world open.
-    pub locked: bool,
-    /// `LevelSummary.CorruptedLevelSummary`: level.dat did not read, so the row
-    /// only knows its folder and offers recovery instead of play.
-    pub corrupted: bool,
-    /// `LevelSummary.isCompatible` false: the saved game version's name, for a world
-    /// from another series.
-    pub incompatible: Option<String>,
-    /// `LevelSummary.requiresFileFixing`: opening the world upgrades its files first.
-    pub file_fixing: bool,
-    /// `BackupStatus.DOWNGRADE`: a newer version saved the world.
-    pub downgrade: bool,
-    /// `LevelSummary.isExperimental`: an experimental feature flag is enabled.
-    pub experimental: bool,
-}
-impl WorldEntry {
-    /// `LevelSummary.isCompatible`: the saved series is this build's.
-    fn compatible(&self) -> bool {
-        self.incompatible.is_none()
-    }
-    /// `LevelSummary.isDisabled`.
-    fn disabled(&self) -> bool {
-        self.locked || !self.compatible()
-    }
-    /// `LevelSummary.primaryActionActive`: a corrupted world offers recovery.
-    fn can_play(&self) -> bool {
-        self.corrupted || !self.disabled()
-    }
-    /// `LevelSummary.canEdit` and `canRecreate`.
-    fn can_edit(&self) -> bool {
-        !self.corrupted && !self.disabled() && !self.file_fixing
-    }
-    /// `BackupStatus.shouldBackup`: the world needs its files fixed or comes from
-    /// a newer version.
-    fn should_backup(&self) -> bool {
-        self.file_fixing || self.downgrade
-    }
-    /// `CorruptedLevelSummary`: named after its folder, nothing else known.
-    fn corrupted(folder: String, modified: std::time::SystemTime) -> Self {
-        Self {
-            name: folder.clone(),
-            folder,
-            game_mode: 0,
-            hardcore: false,
-            modified,
-            commands: false,
-            version: String::new(),
-            locked: false,
-            corrupted: true,
-            incompatible: None,
-            file_fixing: false,
-            downgrade: false,
-            experimental: false,
-        }
-    }
-}
+pub use crate::save::{WorldEntry, list_worlds};
+
 /// The AlertScreen an `Error` shows in place of the access failure.
 #[derive(Clone, Copy, Debug)]
 pub enum Alert {
@@ -334,6 +271,11 @@ pub enum Mode {
         /// An AlertScreen, not the access failure.
         alert: Option<Alert>,
     },
+    /// `CreateWorldScreen.applyNewPackConfig`'s ConfirmScreen when the selected packs fail to
+    /// load: Back reopens the Data Packs screen with the selection it had, Reset with the default.
+    PackValidationFailed {
+        return_to: Box<Mode>,
+    },
     Multiplayer(crate::multiplayer::Screen),
     Realms(crate::realms::Screen),
     /// SafetyScreen: the warning before the first Multiplayer click, with its
@@ -364,8 +306,7 @@ pub enum Mode {
     /// A registered preset editor over an unchanged copy of Create World.
     CreatePreset {
         parent: Box<Mode>,
-        editor: mod_api::PresetEditor,
-        dimensions: RefCell<sunrise_core::nbt::Tag>,
+        session: preset_editors::PresetEditorSession,
     },
     /// AccessibilityOnboardingScreen: the first screen of a first launch.
     Onboarding(Onboarding),
@@ -402,6 +343,8 @@ pub enum Action {
     },
     Connect {
         address: String,
+        /// The saved server list row's name, when the join came from that row.
+        name: Option<String>,
         lan: bool,
         realm: bool,
     },
@@ -411,10 +354,36 @@ pub enum Action {
         selected: Vec<String>,
     },
 }
+/// Identity of a widget focused by game-level keyboard/controller navigation on a [`Title`] screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavFocus {
+    Button(u8),
+    CreateField(u8),
+}
+
+/// Focus and input-mode state passed explicitly into [`Title::draw_with_items`] for widget tooltips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TooltipFocus {
+    pub nav: Option<NavFocus>,
+    pub keyboard_input: bool,
+}
+
+/// The account fetches' result (`Title::poll_account`), once they finish.
+static ACCOUNT_STATUS: std::sync::OnceLock<crate::ban_notice::AccountStatus> =
+    std::sync::OnceLock::new();
+
+/// `Minecraft.allowsMultiplayer()`: true until the account's attributes say otherwise.
+pub fn account_allows_multiplayer() -> bool {
+    ACCOUNT_STATUS
+        .get()
+        .is_none_or(crate::ban_notice::AccountStatus::allows_multiplayer)
+}
+
 pub struct Title {
     rule_registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
-    /// The screen shown. Code here changes it through `set_mode`.
+    /// The screen shown. Code here changes it through `set_mode` or `activate_mode`.
     pub mode: Mode,
+    mode_activation: u64,
     /// Set by the game while a mod listens to the screen hooks: `set_mode` then leaves
     /// a new screen in `requested` for the game to announce
     /// (`screen_opening`) and apply, so a mod's answer can keep it shut.
@@ -430,6 +399,7 @@ pub struct Title {
     additional_data_packs: std::sync::Arc<[std::sync::Arc<crate::datapack::DataPack>]>,
     /// Game supplies this when screen hooks are available, even with no mod data.
     preset_data: Option<std::sync::Arc<crate::datapack::DataPack>>,
+    preset_editors: std::sync::Arc<PresetEditorFactories>,
     pub started: std::time::Instant,
     search: String,
     search_focused: bool,
@@ -476,7 +446,6 @@ pub struct Title {
     /// A Realm's checked address, once the Realms screen's join came back.
     connect_request: Option<String>,
     /// EditWorldScreen's and WorldOpenFlows' `SystemToast` and its slide.
-    toast: Option<crate::toasts::SystemToast>,
     pending_toast: Option<WorldToast>,
     icons: RefCell<std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>>,
     splash: Option<String>,
@@ -490,6 +459,9 @@ pub struct Title {
     pub onboarding_finished: bool,
     /// Focused button id, for keyboard navigation.
     pub focused_button: Option<u8>,
+    /// Cached `WorldCreationUiState.findResultFolder` result, recomputed on Create World entry and
+    /// name edits rather than per render frame.
+    create_result_folder: String,
     /// CreateWorldScreen's Experiments screen, over Create New World.
     experiments: RefCell<Option<experiments::ExperimentsScreen>>,
     /// ConfirmExperimentalFeaturesScreen, over Create New World.
@@ -499,25 +471,44 @@ pub struct Title {
     preparing: bool,
     /// The confirm screen's Back: the Data Packs screen reopens.
     reopen_data_packs: bool,
+    /// The selection the Data Packs screen reopens with when it is not the Create screen's own
+    /// (`WorldDataConfiguration.DEFAULT` after Reset).
+    reopen_selected: Option<Vec<String>>,
+    /// The selection before the read that validates a new one (`dataPack.validation.working`);
+    /// `None` while the read is the Create screen's first.
+    pack_validation: Option<(Vec<String>, PackScreen)>,
+    /// The screen the failed selection came from, for the confirm's answer.
+    pack_validation_from: PackScreen,
+    /// Last mouse click on a world row (`WorldListEntry.mouseClicked` 250 ms double-click).
+    last_world_click: Option<(usize, std::time::Instant)>,
+}
+/// The screen whose Done started a selection change: `onAbort` reopens it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PackScreen {
+    DataPacks,
+    Experiments,
 }
 pub(crate) struct Button {
     x: f32,
     y: f32,
     w: f32,
     label: String,
+    /// Structured label when the button comes from a translation key, preserving
+    /// translation identity for the widget collector and override table.
+    text: Option<Text>,
     enabled: bool,
     id: u8,
     icon: Option<(&'static str, f32)>,
     /// `SpriteIconButton.TextAndIcon`: the icon at the right end, the text
     /// centred in the room left of it.
     trailing: Option<(&'static str, f32)>,
-    /// Its job on the screen, for the controller (`widgets::Action`).
-    action: Option<crate::widgets::Action>,
 }
 impl Button {
-    fn does(mut self, action: crate::widgets::Action) -> Self {
-        self.action = Some(action);
-        self
+    fn display_text(&self) -> std::borrow::Cow<'_, Text> {
+        match &self.text {
+            Some(text) => std::borrow::Cow::Borrowed(text),
+            None => std::borrow::Cow::Owned(Text::literal(&self.label)),
+        }
     }
     /// `AbstractButton.extractDefaultLabel`: the label centred with a 2 px
     /// margin, and slid inside the button when it does not fit
@@ -526,152 +517,33 @@ impl Button {
     /// label on Create World, hi_in's Join Server in the Multiplayer footer).
     /// A button with a `trailing` icon is `SpriteIconButton.TextAndIcon`, whose
     /// label keeps clear of the icon: see [`Button::draw_label_at`].
+    #[cfg(test)]
     fn draw_label(&self, batch: &mut HudBatch, atlas: &HudAtlas, color: u32) {
         self.draw_label_at(batch, atlas, color, crate::hud_overlays::now_ms());
     }
 
-    /// [`Button::draw_label`] at `now_ms`. `SpriteIconButton.TextAndIcon`
-    /// (`extractContents`) hands the label to `acceptScrolling` with `left`
-    /// at the button's x plus 2, `right` at its x plus width minus the
-    /// sprite's width minus 4, and `centerX` at its x plus half its width: the
-    /// label slides inside that box when wider, and one that fits is moved
-    /// left until it ends where the icon's room begins. A plain button takes
-    /// its centre from the midpoint of the unreserved content bounds.
-    /// Controller glyph room narrows the fit and clip bounds, not the centre.
+    #[cfg(test)]
     fn draw_label_at(&self, batch: &mut HudBatch, atlas: &HudAtlas, color: u32, now_ms: i64) {
-        let room = if self.action.is_some() && self.enabled {
-            crate::widgets::action_glyph_room()
-        } else {
-            0.0
-        };
-        let left = self.x + 2.0;
-        let (center_x, right) = match self.trailing {
-            Some((_, size)) => (
-                self.x + (self.w / 2.0).floor(),
-                self.x + self.w - size - 4.0,
-            ),
-            None => {
-                let right = self.x + self.w - 2.0;
-                // `acceptScrollingWithDefaultCenter`: truncate the midpoint toward zero.
-                (((left + right) / 2.0).trunc(), right)
-            }
-        };
-        crate::ui::scrolling_text_around_at(
+        crate::ui::button_label_at(
             batch,
             atlas,
+            [self.x, self.y, self.w, 20.0],
             &Text::literal(&self.label),
-            center_x,
-            left + room,
-            right,
-            self.y,
-            self.y + 20.0,
-            now_ms,
-            color,
+            crate::ui::ButtonLabelLayout {
+                room: 0.0,
+                trailing_width: self.trailing.map(|(_, size)| size),
+                offset: None,
+                now_ms,
+                color,
+                glyph_scale: 1.0,
+            },
         );
     }
 }
 
-/// Java String.hashCode for text seeds (WorldOptions.parseSeed).
+/// WorldOptions.parseSeed.
 pub fn parse_seed(text: &str) -> Option<i64> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
-    }
-    Some(t.parse::<i64>().unwrap_or_else(|_| {
-        i64::from(
-            t.encode_utf16()
-                .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c))),
-        )
-    }))
-}
-/// The latest `LastPlayed` kept: the end of year 9999, in milliseconds. A later time does not fit a
-/// Windows `SystemTime`, and adding it panics.
-const MAX_LAST_PLAYED_MILLIS: u64 = 253_402_300_799_000;
-
-/// The time a world's `LastPlayed` (milliseconds since the epoch) names, clamped so that a damaged
-/// or hostile `level.dat` cannot panic the world list.
-fn last_played(millis: u64) -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis.min(MAX_LAST_PLAYED_MILLIS))
-}
-
-pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
-    let since_epoch = |time: std::time::SystemTime| {
-        time.duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-    };
-    // Sorted by the time as saved: the clamped time shown would make far-off ones tie.
-    let mut worlds: Vec<(std::time::Duration, WorldEntry)> = std::fs::read_dir(saves)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            // findLevelCandidates: a folder with a level.dat or a level.dat_old.
-            let file = |name: &str| std::fs::metadata(path.join(name)).ok().filter(|m| m.is_file());
-            // getFileModificationTime: level.dat's, else level.dat_old's.
-            let file = file("level.dat").or_else(|| file("level.dat_old"))?;
-            let modified = file.modified().unwrap_or(std::time::UNIX_EPOCH);
-            let folder = e.file_name().to_string_lossy().into_owned();
-            // readLevelSummary reads level.dat alone; when it fails the world is
-            // still listed, as a CorruptedLevelSummary named after its folder.
-            let level = Level::read_summary(&path);
-            let root = crate::save::read_dat(&path.join("level.dat"));
-            let (Some(level), Some(root)) = (level, root) else {
-                return Some((since_epoch(modified), WorldEntry::corrupted(folder, modified)));
-            };
-            let data = root.get("Data")?;
-            let (played, modified) = match data.get("LastPlayed") {
-                Some(sunrise_core::nbt::Tag::Long(millis)) if *millis >= 0 => {
-                    (std::time::Duration::from_millis(*millis as u64), last_played(*millis as u64))
-                }
-                _ => (since_epoch(modified), modified),
-            };
-            Some((played, WorldEntry {
-                folder,
-                name: level.name,
-                game_mode: level.game_mode,
-                hardcore: level.hardcore,
-                modified,
-                commands: matches!(data.get("allowCommands"), Some(sunrise_core::nbt::Tag::Byte(v)) if *v != 0),
-                version: data.get("Version").and_then(|v| v.get("Name"))
-                    .and_then(|v| match v { sunrise_core::nbt::Tag::String(s) => Some(s.to_string_lossy()), _ => None })
-                    .unwrap_or_else(|| lang::get_or("selectWorld.versionUnknown", "Unknown")),
-                locked: crate::save::SessionLock::is_locked(&path),
-                corrupted: false,
-                incompatible: crate::save::incompatible_version(&path),
-                file_fixing: crate::save::needs_file_fixes(&path),
-                downgrade: crate::save::downgraded_from(&path).is_some(),
-                experimental: experimental_features(data),
-            }))
-        })
-        .collect();
-    worlds.sort_by_key(|(played, _)| std::cmp::Reverse(*played));
-    worlds.into_iter().map(|(_, world)| world).collect()
-}
-/// `FeatureFlags.isExperimental` of `LevelStorageSource.parseFeatureFlagsFromSummary`:
-/// level.dat's `enabled_features` name a known flag other than `minecraft:vanilla`
-/// (unknown names are dropped).
-fn experimental_features(data: &sunrise_core::nbt::Tag) -> bool {
-    const EXPERIMENTAL: [&str; 3] = [
-        "minecraft:trade_rebalance",
-        "minecraft:redstone_experiments",
-        "minecraft:minecart_improvements",
-    ];
-    let Some(sunrise_core::nbt::Tag::List(flags)) = data.get("enabled_features") else {
-        return false;
-    };
-    flags.iter().any(|flag| {
-        let sunrise_core::nbt::Tag::String(name) = flag else {
-            return false;
-        };
-        let name = name.to_string_lossy();
-        let id = if name.contains(':') {
-            name
-        } else {
-            format!("minecraft:{name}")
-        };
-        EXPERIMENTAL.contains(&id.as_str())
-    })
+    sunrise_server_files::seed_text::parse_seed(&text.encode_utf16().collect::<Vec<u16>>())
 }
 /// LevelSummary.createInfo: a hardcore world's mode in red (CommonColors.RED),
 /// else `gameMode.` + its GameType name, then commands and the version.
@@ -798,6 +670,7 @@ impl Mode {
             Self::Recover { .. } => "world_recover",
             Self::Recovered { .. } => "world_recovered",
             Self::Error { .. } => "error",
+            Self::PackValidationFailed { .. } => "pack_validation_failed",
             Self::Multiplayer(screen) => screen.id(),
             Self::MultiplayerWarning { .. } => "multiplayer_warning",
             Self::Onboarding(_) => "onboarding",
@@ -808,8 +681,8 @@ impl Mode {
 
 impl Title {
     /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
-    /// different id waits in `requested` for the game; the same screen again
-    /// (its id unchanged) is applied at once.
+    /// different id waits in `requested` for the game; a screen of the same
+    /// kind (its id unchanged) is applied at once.
     pub fn set_mode(&mut self, mut mode: Mode) {
         if let Mode::Create { options, .. } = &mut mode {
             options.set_additional_data_packs(self.additional_data_packs.clone());
@@ -819,8 +692,37 @@ impl Title {
             self.requested = Some(mode);
         } else {
             self.requested = None;
-            self.mode = mode;
+            self.activate_mode(mode);
         }
+    }
+    /// Apply a mode already accepted by the game (or one that bypasses the gate).
+    pub fn activate_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.mode_activation = self.mode_activation.wrapping_add(1);
+        self.last_world_click = None;
+        self.refresh_create_result_folder();
+    }
+    /// Recompute the cached Create New World target folder from the current name (`findResultFolder`).
+    pub fn refresh_create_result_folder(&mut self) {
+        if let Mode::Create { name, .. } = &self.mode {
+            self.create_result_folder = self.target_folder(name);
+        }
+    }
+    /// Resolve a screen-space point to the [`Title`] widget identity at that point.
+    pub fn nav_focus_at(&self, w: f32, h: f32, pos: (f32, f32)) -> Option<NavFocus> {
+        if let Mode::Create { options, .. } = &self.mode
+            && let Some(field) = create_world::field_at(w, h, options.tab, pos)
+        {
+            return Some(NavFocus::CreateField(field));
+        }
+        self.buttons(w, h)
+            .into_iter()
+            .find(|b| crate::ui::hovered(pos, b.x, b.y, b.w, 20.0))
+            .map(|b| NavFocus::Button(b.id))
+    }
+    /// Which activation is shown, independent of the screen's layout or id.
+    pub fn mode_activation(&self) -> u64 {
+        self.mode_activation
     }
     /// The screen `set_mode` left for the game to announce and apply.
     pub fn take_requested(&mut self) -> Option<Mode> {
@@ -862,7 +764,9 @@ impl Title {
                     options.rules.rebind_registry(registry.clone())
                 }
                 Mode::CreatePreset { parent, .. } => rebind(parent, registry),
-                Mode::Error { return_to, .. } => rebind(return_to, registry),
+                Mode::Error { return_to, .. } | Mode::PackValidationFailed { return_to } => {
+                    rebind(return_to, registry)
+                }
                 _ => {}
             }
         }
@@ -899,6 +803,7 @@ impl Title {
         Self {
             rule_registry: crate::gamerules::rule_registry(),
             mode,
+            mode_activation: 0,
             gated: false,
             requested: None,
             last_server: String::new(),
@@ -907,6 +812,7 @@ impl Title {
             resources: resources.to_owned(),
             additional_data_packs: std::sync::Arc::from([]),
             preset_data: None,
+            preset_editors: PresetEditorFactories::installed(),
             started: now,
             search: String::new(),
             search_focused: false,
@@ -931,7 +837,6 @@ impl Title {
             erase_check: Cell::new([0.0; 4]),
             open_request: None,
             connect_request: None,
-            toast: None,
             pending_toast: None,
             icons: RefCell::new(std::collections::HashMap::new()),
             splash: choose_splash(splashes, splash_index, (today.month(), today.day())),
@@ -940,10 +845,15 @@ impl Title {
             rules: RefCell::new(None),
             onboarding_finished: false,
             focused_button: None,
+            create_result_folder: String::new(),
             experiments: RefCell::new(None),
             confirm_experiments: RefCell::new(None),
             preparing: false,
             reopen_data_packs: false,
+            reopen_selected: None,
+            pack_validation: None,
+            pack_validation_from: PackScreen::DataPacks,
+            last_world_click: None,
         }
     }
     /// Retain additional repository sources across world-creation screens.
@@ -1035,7 +945,7 @@ impl Title {
             // opened from (the configuration screen, or the list for a new Realm).
             let mut screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
             screen.cancel_create_world(request);
-            self.mode = Mode::Realms(screen);
+            self.activate_mode(Mode::Realms(screen));
             return;
         }
         if self.create_return_to_main {
@@ -1045,7 +955,7 @@ impl Title {
         }
     }
     /// A press on the superflat screens: their list, share box or buttons.
-    fn flat_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) {
+    fn flat_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) -> bool {
         match hit {
             Some(70) => {
                 if let Mode::CreateFlat { flat, .. } = &mut self.mode {
@@ -1071,24 +981,26 @@ impl Title {
             }
             None => {
                 if let Mode::CreateFlat { flat, .. } = &mut self.mode {
-                    flat::click(flat, (x, y), size);
+                    return flat::click(flat, (x, y), size);
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        hit.is_some()
     }
     /// A press on the single-biome screen: its search box, list or buttons.
-    fn buffet_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) {
+    fn buffet_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) -> bool {
         match hit {
             Some(80) => self.close_buffet(true),
             Some(81) => self.close_buffet(false),
             None => {
                 if let Mode::CreateBuffet { buffet, .. } = &mut self.mode {
-                    buffet::click(buffet, (x, y), size);
+                    return buffet::click(buffet, (x, y), size);
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        hit.is_some()
     }
     /// Return to Create New World, keeping (`apply`) the chosen biome
     /// (`CreateBuffetWorldScreen`'s Done and Cancel).
@@ -1162,6 +1074,7 @@ impl Title {
     /// filled in after the data packs changed (`openCreateWorldScreen`).
     pub fn finish_preparing(&mut self) {
         self.preparing = false;
+        self.pack_validation = None;
         if !matches!(self.mode, Mode::Create { .. }) {
             self.set_mode(self.new_world());
         }
@@ -1220,9 +1133,56 @@ impl Title {
                     &self.additional_data_packs,
                 ));
         } else {
-            self.set_data_packs(ids);
-            self.preparing = true;
+            self.apply_data_packs(ids, PackScreen::DataPacks);
         }
+    }
+    /// `applyNewPackConfig`: the selection applies and its data is read again, the old selection
+    /// kept for a failed read.
+    fn apply_data_packs(&mut self, ids: Vec<String>, from: PackScreen) {
+        self.pack_validation = Some((self.data_packs(), from));
+        self.set_data_packs(ids);
+        self.preparing = true;
+    }
+    /// The read of a new selection failed: the Create screen has the old selection back, and
+    /// `dataPack.validation.failed` asks where to go. False when the read was not a selection's.
+    pub fn pack_validation_failed(&mut self) -> bool {
+        let Some((previous, from)) = self.pack_validation.take() else {
+            return false;
+        };
+        self.preparing = false;
+        self.set_data_packs(previous);
+        self.pack_validation_from = from;
+        let return_to = Box::new(self.mode.clone());
+        self.set_mode(Mode::PackValidationFailed { return_to });
+        true
+    }
+    /// The confirm's answer (`onAbort`): Back reopens the Data Packs screen with the selection it
+    /// had, Reset with the default.
+    fn answer_pack_validation(&mut self, back: bool) {
+        let Mode::PackValidationFailed { return_to } = &self.mode else {
+            return;
+        };
+        let create = *return_to.clone();
+        self.set_mode(create);
+        let selected = if back {
+            self.data_packs()
+        } else {
+            vec!["vanilla".to_owned()]
+        };
+        match self.pack_validation_from {
+            PackScreen::DataPacks => {
+                self.reopen_data_packs = true;
+                self.reopen_selected = (!back).then_some(selected);
+            }
+            PackScreen::Experiments => self.open_experiments(&selected),
+        }
+    }
+    /// `CreateWorldScreen.openExperimentsScreen`: the feature packs the jar ships, switched on
+    /// or off as `selected` has them.
+    fn open_experiments(&mut self, selected: &[String]) {
+        let flags =
+            experiments::repository_flags(&self.resources, selected, &self.additional_data_packs);
+        *self.experiments.get_mut() = Some(experiments::ExperimentsScreen::new(flags));
     }
     /// Whether the confirm screen declined: the Data Packs screen reopens.
     pub fn take_reopen_data_packs(&mut self) -> bool {
@@ -1237,7 +1197,9 @@ impl Title {
         let (dir, selected) = match &self.mode {
             Mode::Create { options, .. } => (
                 options.pack_dir.clone().unwrap_or_default(),
-                options.data_packs.clone(),
+                self.reopen_selected
+                    .take()
+                    .unwrap_or_else(|| options.data_packs.clone()),
             ),
             _ => (Default::default(), Vec::new()),
         };
@@ -1292,7 +1254,7 @@ impl Title {
         Some((row as usize, (x - left - 2.0, y - content_y)))
     }
     /// The pointer moved with the button held (`mouseDragged`).
-    pub fn drag(&mut self, cursor: (f32, f32), size: (f32, f32)) {
+    pub fn drag(&mut self, cursor: (f32, f32), size: (f32, f32)) -> bool {
         if let Some(rules) = self.rules.get_mut() {
             return rules.drag(cursor.1, size.1.ceil());
         }
@@ -1303,66 +1265,65 @@ impl Title {
             return screen.drag(cursor.1, size);
         }
         if let Mode::CreateFlat { flat, .. } = &mut self.mode {
-            flat::drag(flat, cursor, size);
-            return;
+            return flat::drag(flat, cursor, size);
         }
         if let Mode::CreateBuffet { buffet, .. } = &mut self.mode {
-            buffet::drag(buffet, cursor, size);
-            return;
+            return buffet::drag(buffet, cursor, size);
         }
-        if self.drag_missing_mods(cursor, size) {
-            return;
+        if matches!(self.mode, Mode::MissingMods { .. }) {
+            return self.drag_missing_mods(cursor, size);
         }
         if let Mode::Select { worlds, .. } = &self.mode {
             let (top, bottom, _, content) = self.world_list(worlds, size);
             let mut scroll = self.scroll.get();
-            scroll.drag(cursor.1, top, bottom, content);
+            let handled = scroll.drag(cursor.1, top, bottom, content);
             self.scroll.set(scroll);
+            return handled;
         }
+        false
     }
     /// The button was released (`onRelease`).
-    pub fn release(&mut self) {
+    pub fn release(&mut self) -> bool {
+        let mut handled = false;
         if let Some(rules) = self.rules.get_mut() {
-            rules.release();
+            handled |= rules.release();
         }
         if let Mode::Realms(screen) = &mut self.mode {
-            screen.release();
+            handled |= screen.release();
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
-            screen.release(&self.saves);
+            handled |= screen.release(&self.saves);
         }
         if let Mode::CreateFlat { flat, .. } = &mut self.mode {
-            flat::release(flat);
+            handled |= flat::release(flat);
         }
         if let Mode::CreateBuffet { buffet, .. } = &mut self.mode {
-            buffet::release(buffet);
+            handled |= buffet::release(buffet);
         }
-        self.scroll.get_mut().release();
+        let scroll = self.scroll.get_mut();
+        handled |= scroll.held();
+        scroll.release();
+        handled
     }
-    /// Mouse wheel over the classic world and server lists, or cycle buttons. Returns true if a button was cycled.
+    /// Mouse wheel over the classic world and server lists, or cycle buttons. Returns true if a child accepted it.
     pub fn scroll_worlds(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
         if let Some(rules) = self.rules.get_mut() {
-            rules.wheel(delta, size.1.ceil());
-            return false;
+            return rules.wheel_at(delta, cursor.1, size.1.ceil());
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
-            screen.wheel(delta, cursor, size);
-            return false;
+            return screen.wheel(delta, cursor, size);
         }
         if let Mode::Realms(screen) = &mut self.mode {
-            screen.wheel(delta, cursor, size);
-            return false;
+            return screen.wheel(delta, cursor, size);
         }
         if let Mode::CreateFlat { flat, .. } = &mut self.mode {
-            flat::wheel(flat, delta, cursor, size);
-            return false;
+            return flat::wheel(flat, delta, cursor, size);
         }
         if let Mode::CreateBuffet { buffet, .. } = &mut self.mode {
-            buffet::wheel(buffet, delta, cursor, size);
-            return false;
+            return buffet::wheel(buffet, delta, cursor, size);
         }
-        if self.wheel_missing_mods(delta, size) {
-            return false;
+        if matches!(self.mode, Mode::MissingMods { .. }) {
+            return self.wheel_missing_mods(delta, cursor.1, size);
         }
         // CycleButton.mouseScrolled reads only the vertical wheel.
         if let Mode::Create {
@@ -1371,8 +1332,15 @@ impl Title {
             && delta != 0.0
         {
             let (w, h) = size;
-            let buttons =
-                create_world::buttons(w, h, *creative, options, self.preset_data.is_some());
+            let buttons = create_world::buttons(
+                w,
+                h,
+                *creative,
+                options,
+                self.preset_data
+                    .is_some()
+                    .then_some(self.preset_editors.as_ref()),
+            );
             if let Some(b) = buttons.iter().find(|b| {
                 b.enabled
                     && cursor.0 >= b.x
@@ -1395,7 +1363,7 @@ impl Title {
         let mut scroll = self.scroll.get();
         scroll.wheel(delta, ROW_HEIGHT / 2.0, top, bottom, content);
         self.scroll.set(scroll);
-        false
+        true
     }
     pub fn failed(&mut self, error: impl std::fmt::Display) {
         let return_to = Box::new(self.mode.clone());
@@ -1411,26 +1379,7 @@ impl Title {
         let (title, message) = self.pending_toast.take()?.text();
         Some(crate::toasts::SystemToast::new(title, Some(message)))
     }
-    /// Apply a toast accepted by the game's toast admission hook.
-    pub fn apply_toast(&mut self, toast: crate::toasts::SystemToast) {
-        self.toast = Some(toast);
-    }
-    /// `ToastManager.update` for the system toast: slides it in, keeps it
-    /// for 5 s times the notification display time, slides it out. The
-    /// sound of a new visibility (`Toast.Visibility`), if any.
-    pub fn update_toast(&mut self, multiplier: f32) -> Option<&'static str> {
-        let (sound, finished) = self.toast.as_mut()?.update(f64::from(multiplier));
-        if finished {
-            self.toast = None;
-        }
-        sound.map(|show| {
-            if show {
-                "minecraft:ui.toast.in"
-            } else {
-                "minecraft:ui.toast.out"
-            }
-        })
-    }
+
     /// The server list's narration of LAN worlds found since the last call
     /// (`JoinMultiplayerScreen.tick`'s `updateNetworkServers`).
     pub fn lan_found_narrations(&self, size: (f32, f32)) -> Vec<Text> {
@@ -1438,10 +1387,6 @@ impl Title {
             Mode::Multiplayer(screen) => screen.lan_found_narrations(size),
             _ => Vec::new(),
         }
-    }
-    /// Whether the system toast holds the `ToastManager`'s first slot.
-    pub fn has_toast(&self) -> bool {
-        self.toast.is_some()
     }
     /// The world a finished backup made before its upgrade opens next.
     /// The Realms screen's workers: a join that came back connects (`GetServerDetailsTask`
@@ -1458,6 +1403,7 @@ impl Title {
         let address = self.connect_request.take()?;
         Some(Action::Connect {
             address,
+            name: None,
             lan: false,
             realm: true,
         })
@@ -1573,7 +1519,7 @@ impl Title {
         if !stem_asked {
             let issue = if crate::save::is_old_customized_world(&dir) {
                 Some(StemIssue::Customized)
-            } else if crate::save::world_gen_unstable(&dir) {
+            } else if crate::save::world_gen_unstable(&dir, &crate::save::world_data_packs(&dir)) {
                 Some(StemIssue::Experimental)
             } else {
                 None
@@ -1884,9 +1830,6 @@ impl Title {
             seed,
             creative,
             day_time: 0,
-            health: 20.0,
-            food: 20,
-            saturation: 5.0,
             ..Level::default()
         };
         level.hardcore = options.hardcore;
@@ -1908,7 +1851,7 @@ impl Title {
         };
         let mut screen = crate::realms::Screen::with_saves(Some(self.saves.clone()));
         screen.start_create_world_upload(request, world);
-        self.mode = Mode::Realms(screen);
+        self.activate_mode(Mode::Realms(screen));
         Action::None
     }
     /// The folder a new world named `name` gets (`findResultFolder`).
@@ -2080,6 +2023,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     join(&[&get("recover_world.done.title", "Recovery done"), &message]),
                 )
             }
+            Mode::PackValidationFailed { .. } => ScreenInfo::new(
+                "pack_validation_failed",
+                get(
+                    "dataPack.validation.failed",
+                    "Failed to validate selected data packs!",
+                ),
+            ),
             Mode::Error { message, alert, .. } => {
                 let title = match alert {
                     Some(Alert::Incompatible) => {
@@ -2156,13 +2106,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             7 => icon("accessibility.onboarding.accessibility.button.narration"),
             _ => Narratable::button(b.label.clone(), rect, b.enabled),
         };
-        // TitleScreen.init adds the icon row after Minecraft Realms and before
-        // Options... and Quit Game, which Sunrise draws first.
-        narratable.order(match b.id {
-            5..=7 => 1,
-            2 | 3 => 2,
-            _ => 0,
-        })
+        // `main_buttons` already lists widgets in `TitleScreen.init` order:
+        // Singleplayer, Multiplayer, Realms, added buttons, icon row, Options..., Quit Game.
+        narratable
     }
 
     /// The `Tooltip` vanilla sets on a button of the open screen, as its key:
@@ -2252,6 +2198,25 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         changed
     }
+    /// Whether the active title screen hosts a vanilla `TabNavigationBar`
+    /// (`CreateWorldScreen`, `RealmsConfigureWorldScreen`), whose `Ctrl+Tab`
+    /// runs before `Screen.keyPressed`'s focus Tab navigation.
+    pub fn has_tab_bar(&self) -> bool {
+        !self.preparing
+            && self.rules.borrow().is_none()
+            && self.experiments.borrow().is_none()
+            && self.confirm_experiments.borrow().is_none()
+            && matches!(self.mode, Mode::Create { .. } | Mode::Realms(_))
+    }
+    /// Whether the multiplayer server list (`JoinMultiplayerScreen` /
+    /// `ServerSelectionList`) is open, where `Shift+ArrowUp`/`Shift+ArrowDown`
+    /// reorders saved servers before focus arrow navigation.
+    pub fn is_multiplayer_list(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Multiplayer(crate::multiplayer::Screen::List { .. })
+        )
+    }
     /// `TabNavigationBar.keyPressed`: with Ctrl held, a digit picks a tab and
     /// Tab steps to the next one, or to the previous with Shift. `None` for a
     /// key the bar leaves alone, so a digit still reaches the field; otherwise
@@ -2309,6 +2274,12 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// The action and whether to play `AbstractWidget.playButtonClickSound`.
     /// Navigation buttons can return `Action::None` while still sounding.
     pub fn click(&mut self, x: f32, y: f32, size: (f32, f32)) -> (Action, bool) {
+        let (action, sound, _) = self.click_with_outcome(x, y, size);
+        (action, sound)
+    }
+
+    /// A left press: the action, button sound, and whether a screen widget took it.
+    pub fn click_with_outcome(&mut self, x: f32, y: f32, size: (f32, f32)) -> (Action, bool, bool) {
         self.remember_direct_address();
         // The game rules take the press in `press_rules`, which has the atlas.
         if self.rules.get_mut().is_some()
@@ -2316,40 +2287,69 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             || self.confirm_experiments.get_mut().is_some()
             || self.preparing
         {
-            return (Action::None, false);
+            return (Action::None, false, false);
         }
         let (w, h) = (size.0.ceil(), size.1.ceil());
         // MenuTabBar: a new tab clears the focus and clicks.
         if let Some(tab) = create_world::tab_at(w, (x, y))
             && matches!(self.mode, Mode::Create { .. })
         {
-            return (Action::None, self.select_create_tab(tab));
+            let selected = self.select_create_tab(tab);
+            return (Action::None, selected, selected);
         }
         // The SafetyScreen's box toggles where it was last drawn.
         if let Mode::MultiplayerWarning { check } = &mut self.mode {
             let [bx, by, bw, bh] = self.warning_check.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 *check = !*check;
-                return (Action::None, true);
+                return (Action::None, true, true);
             }
         }
         if let Mode::OptimizeConfirm { erase_cache, .. } = &mut self.mode {
             let [bx, by, bw, bh] = self.erase_check.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 *erase_cache = !*erase_cache;
-                return (Action::None, true);
+                return (Action::None, true, true);
             }
         }
         if matches!(self.mode, Mode::Main) {
-            let [bx, by, bw, bh] = self.credits_button.get();
-            if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
-                return (Action::Credits, true);
+            let credits_text = Text::translate(CREDITS_KEY, &[]);
+            if let Some([bx, by, bw, bh]) = crate::widgets::resolve_engine_input(
+                crate::widgets::WidgetBucket::Button,
+                Some(&credits_text),
+                None,
+                0,
+                self.credits_button.get(),
+                true,
+            ) && (bx..bx + bw).contains(&x)
+                && (by..by + bh).contains(&y)
+            {
+                return (Action::Credits, true, true);
             }
         }
+        let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let hit = self
             .buttons(w, h)
             .into_iter()
-            .find(|b| b.enabled && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + 20.0)
+            .find(|b| {
+                let label = b.display_text();
+                let key = crate::widgets::stable_key_from_text(label.as_ref());
+                let occ = {
+                    let c = counts.entry(key).or_insert(0);
+                    let cur = *c;
+                    *c = cur.saturating_add(1);
+                    cur
+                };
+                crate::widgets::resolve_engine_input(
+                    crate::widgets::WidgetBucket::Button,
+                    Some(label.as_ref()),
+                    None,
+                    occ,
+                    [b.x, b.y, b.w, 20.0],
+                    b.enabled,
+                )
+                .is_some_and(|[bx, by, bw, bh]| x >= bx && x < bx + bw && y >= by && y < by + bh)
+            })
             .map(|b| b.id);
         if hit.is_some() {
             self.focused_button = hit;
@@ -2358,20 +2358,22 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             self.focused_button = None;
         }
         if matches!(self.mode, Mode::CreateBuffet { .. }) {
-            self.buffet_click(x, y, (w, h), hit);
+            let handled = self.buffet_click(x, y, (w, h), hit);
             self.drop_button_focus_for_field(hit);
-            return (Action::None, hit.is_some());
+            return (Action::None, hit.is_some(), handled);
         }
         if matches!(self.mode, Mode::CreateFlat { .. }) {
-            self.flat_click(x, y, (w, h), hit);
+            let handled = self.flat_click(x, y, (w, h), hit);
             self.drop_button_focus_for_field(hit);
-            return (Action::None, hit.is_some());
+            return (Action::None, hit.is_some(), handled);
         }
-        let action = self.click_action(x, y, (w, h), hit);
+        let mut handled = hit.is_some();
+        let action = self.click_action(x, y, (w, h), hit, &mut handled);
         self.drop_button_focus_for_field(hit);
         // World list selection is silent; launching its selected entry sounds.
         let sound = hit.is_some() || matches!(action, Action::Play { .. });
-        (action, sound)
+        let handled = handled || !matches!(action, Action::None);
+        (action, sound, handled)
     }
     /// A click that misses every button and leaves an edit box focused moves the focus
     /// to that box (`Screen.setFocused`): a focused button must not keep reacting to
@@ -2381,7 +2383,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             self.focused_button = None;
         }
     }
-    fn click_action(&mut self, x: f32, y: f32, (w, h): (f32, f32), hit: Option<u8>) -> Action {
+    fn click_action(
+        &mut self,
+        x: f32,
+        y: f32,
+        (w, h): (f32, f32),
+        hit: Option<u8>,
+        handled: &mut bool,
+    ) -> Action {
         if matches!(self.mode, Mode::CreatePreset { .. }) {
             if let Some(94 | 95) = hit {
                 self.close_preset_editor(hit == Some(94));
@@ -2390,15 +2399,19 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         if hit == Some(26)
             && self.preset_data.is_some()
-            && let Mode::Create { options, .. } = &self.mode
-            && let Some(editor) = preset_editors::editor(options.preset_id())
-            && let Some(dimensions) = options.editor_dimensions()
+            && let Mode::Create { seed, options, .. } = &self.mode
+            && self.preset_editors.has_editor(options.preset_id())
         {
-            self.set_mode(Mode::CreatePreset {
-                parent: Box::new(self.mode.clone()),
-                editor,
-                dimensions: RefCell::new(dimensions),
-            });
+            if let Some(sunrise_core::nbt::Tag::Compound(dimensions)) = options.editor_dimensions()
+                && let Ok(Some(session)) =
+                    self.preset_editors
+                        .open_session(options.preset_id(), dimensions, seed)
+            {
+                self.set_mode(Mode::CreatePreset {
+                    parent: Box::new(self.mode.clone()),
+                    session,
+                });
+            }
             return Action::None;
         }
         match (&mut self.mode, hit) {
@@ -2442,8 +2455,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Main, Some(8)) => {
                 // The upload screen lists the game's own worlds (`saves`).
-                self.mode =
-                    Mode::Realms(crate::realms::Screen::from_title(Some(self.saves.clone())));
+                self.activate_mode(Mode::Realms(crate::realms::Screen::from_title(Some(
+                    self.saves.clone(),
+                ))));
                 Action::None
             }
             (Mode::Realms(screen), hit) => {
@@ -2452,14 +2466,17 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 // from the buttons.
                 if screen.take_list_click() {
                     self.focused_button = None;
+                    *handled = true;
                 }
+                *handled |= !matches!(&outcome, crate::realms::Outcome::None);
                 match outcome {
                     crate::realms::Outcome::Back => {
-                        self.mode = Mode::Main;
+                        self.activate_mode(Mode::Main);
                         Action::None
                     }
                     crate::realms::Outcome::Connect(address) => Action::Connect {
                         address,
+                        name: None,
                         lan: false,
                         realm: true,
                     },
@@ -2470,7 +2487,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         // upload into the Realm's slot instead of a local world.
                         self.realms_create = Some(request);
                         self.create_return_to_main = false;
-                        self.mode = self.new_world();
+                        self.activate_mode(self.new_world());
                         Action::None
                     }
                     crate::realms::Outcome::None => Action::None,
@@ -2485,8 +2502,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     self.set_mode(Mode::Main);
                     Action::None
                 }
-                crate::multiplayer::Outcome::Connect { address, lan } => Action::Connect {
+                crate::multiplayer::Outcome::Connect { address, name, lan } => Action::Connect {
                     address,
+                    name,
                     lan,
                     realm: false,
                 },
@@ -2499,6 +2517,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 crate::multiplayer::Outcome::Copy(text, back) => {
                     self.open_multiplayer(*back);
                     Action::CopyText(text)
+                }
+                // A Realm's Disconnected screen: `createDisconnectScreen`'s callback is the
+                // Realms screen the connection came from.
+                crate::multiplayer::Outcome::Realms => {
+                    self.activate_mode(Mode::Realms(crate::realms::Screen::from_title(Some(
+                        self.saves.clone(),
+                    ))));
+                    Action::None
                 }
                 crate::multiplayer::Outcome::None | crate::multiplayer::Outcome::Open(_) => {
                     Action::None
@@ -2655,7 +2681,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 self.set_mode(Mode::Main);
                 Action::None
             }
-            (Mode::MissingMods { .. }, None) => self.press_missing_mods((x, y), (w, h)),
+            (Mode::MissingMods { .. }, None) => {
+                *handled = self.press_missing_mods((x, y), (w, h));
+                Action::None
+            }
             (Mode::Select { .. }, None) => {
                 self.search_focused =
                     (21.0..41.0).contains(&y) && (x - (w / 2.0).floor()).abs() < 100.0;
@@ -2668,6 +2697,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     .get_mut()
                     .press((x, y), left + ROW_WIDTH + 8.0, top, bottom, content)
                 {
+                    *handled = true;
                     return Action::None;
                 }
                 let Mode::Select { worlds, selected } = &self.mode else {
@@ -2680,15 +2710,26 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         Some((index, world.clone(), rel))
                     });
                 if let Some((index, world, (rx, ry))) = chosen {
-                    // WorldListEntry.mouseClicked: the icon joins at once.
+                    *handled = true;
+                    // WorldListEntry.mouseClicked: the icon joins at once; clicking the
+                    // rest of an already-selected row joins only on a double click (250 ms),
+                    // not on a single click after keyboard/controller focus selected it.
                     let on_icon = (0.0..32.0).contains(&rx) && (0.0..32.0).contains(&ry);
+                    let double_click = *selected == Some(index)
+                        && self.last_world_click.is_some_and(|(last, at)| {
+                            last == index && at.elapsed() < std::time::Duration::from_millis(250)
+                        });
                     // WorldListEntry.canInteract: only a world that can be played joins.
-                    if (on_icon || *selected == Some(index)) && world.can_play() {
+                    if (on_icon || double_click) && world.can_play() {
+                        self.last_world_click = None;
                         return self.play(world);
                     }
+                    self.last_world_click = Some((index, std::time::Instant::now()));
                     if let Mode::Select { selected, .. } = &mut self.mode {
                         *selected = Some(index);
                     }
+                } else {
+                    self.last_world_click = None;
                 }
                 Action::None
             }
@@ -2759,6 +2800,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 self.escape();
                 Action::None
             }
+            (Mode::PackValidationFailed { .. }, Some(id @ (104 | 105))) => {
+                self.answer_pack_validation(id == 104);
+                Action::None
+            }
             (Mode::Error { return_to, .. }, Some(39)) => {
                 let back = *return_to.clone();
                 self.set_mode(back);
@@ -2782,7 +2827,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     options,
                 },
                 Some(26),
-            ) if options.world_type == crate::save::WorldPreset::SingleBiomeSurface => {
+            ) if options.custom_preset.is_none()
+                && options.world_type == crate::save::WorldPreset::SingleBiomeSurface =>
+            {
                 let buffet = buffet::State::new(&self.resources, &options.single_biome);
                 let mode = Mode::CreateBuffet {
                     name: name.clone(),
@@ -2805,8 +2852,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     options,
                 },
                 Some(26),
-            ) => {
-                let flat = flat::State::new(&self.resources, options.flat_settings.clone());
+            ) if options.custom_preset.is_none()
+                && options.world_type == crate::save::WorldPreset::Flat =>
+            {
+                let overrides =
+                    options.selected_overrides(&self.resources, self.preset_data.as_deref());
+                let flat =
+                    flat::State::new(&self.resources, options.flat_settings.clone(), &overrides);
                 let mode = Mode::CreateFlat {
                     name: name.clone(),
                     seed: seed.clone(),
@@ -2830,12 +2882,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             // CreateWorldScreen.openExperimentsScreen: the feature packs the
             // jar ships, switched on or off.
             (Mode::Create { options, .. }, Some(30)) => {
-                let flags = experiments::repository_flags(
-                    &self.resources,
-                    &options.data_packs,
-                    &options.additional_data_packs,
-                );
-                *self.experiments.get_mut() = Some(experiments::ExperimentsScreen::new(flags));
+                let selected = options.data_packs.clone();
+                self.open_experiments(&selected);
                 Action::None
             }
             (Mode::Create { .. }, Some(21)) => self.create_or_upload(),
@@ -2863,6 +2911,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Action::None
             }
             _ => Action::None,
+        }
+    }
+    /// Whether a text field currently has focus on the title screen or any of
+    /// its subscreens (read-only equivalent of `has_caret_field() || focused_field().is_some()`).
+    pub fn has_text_field_focused(&self) -> bool {
+        if let Some(rules) = self.rules.borrow().as_ref() {
+            return rules.typing();
+        }
+        match &self.mode {
+            Mode::Select { .. } => self.search_focused,
+            Mode::Edit { focused: true, .. } => true,
+            Mode::Create { focus, .. } => matches!(*focus, 0 | 1),
+            Mode::Multiplayer(screen) => screen.has_focused_text(),
+            Mode::Realms(screen) => screen.has_focused_text(),
+            Mode::CreateFlat { flat, .. } => flat.page == flat::Page::Presets && flat.share_focused,
+            Mode::CreateBuffet { buffet, .. } => buffet.query_focused,
+            _ => false,
         }
     }
     /// The focused text field, its id and maximum length (copy and paste).
@@ -2899,6 +2964,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         self.caret.get_mut().edit(id, value, max, f);
         if *value != before {
             self.search_changed();
+            if id == WORLD_NAME {
+                self.refresh_create_result_folder();
+            }
         }
         true
     }
@@ -2938,7 +3006,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         });
     }
     /// The focused field's box on screen.
-    fn focused_rect(&self, (w, h): (f32, f32)) -> Option<[f32; 4]> {
+    pub fn focused_rect(&self, (w, h): (f32, f32)) -> Option<[f32; 4]> {
         let x = (w / 2.0).floor() - 100.0;
         match &self.mode {
             Mode::Select { .. } if self.search_focused => Some([x, 21.0, 200.0, 20.0]),
@@ -2955,40 +3023,44 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
     }
     /// A left press after `click` focused a field: the cursor goes under the
-    /// pointer (`EditBox.onClick`).
+    /// pointer (`EditBox.onClick`). Returns `true` when the click hit the
+    /// focused field.
     pub fn press_field(
         &mut self,
         atlas: &HudAtlas,
         (x, y): (f32, f32),
         size: (f32, f32),
         shift: bool,
-    ) {
+    ) -> bool {
         let (w, h) = (size.0.ceil(), size.1.ceil());
         if self.rules.get_mut().is_some() {
-            return;
+            return false;
         }
         let Some(rect @ [fx, fy, fw, fh]) = self.focused_rect((w, h)) else {
-            return;
+            return false;
         };
         if !crate::ui::hovered((x, y), fx, fy, fw, fh) {
-            return;
+            return false;
         }
         if let Some(field) = caret_field(&mut self.mode, self.search_focused, &mut self.search) {
             self.caret.get_mut().press(atlas, field, rect, x, shift);
+            return true;
         }
+        false
     }
     /// The pointer moved with the button held (`EditBox.onDrag`).
-    pub fn drag_field(&mut self, atlas: &HudAtlas, x: f32) {
+    pub fn drag_field(&mut self, atlas: &HudAtlas, x: f32) -> bool {
         if self.rules.get_mut().is_some() {
-            return;
+            return false;
         }
         if let Some(field) = caret_field(&mut self.mode, self.search_focused, &mut self.search) {
-            self.caret.get_mut().drag(atlas, field, x);
+            return self.caret.get_mut().drag(atlas, field, x);
         }
+        false
     }
     /// The button was released: drags stop selecting.
-    pub fn release_field(&mut self) {
-        self.caret.get_mut().release();
+    pub fn release_field(&mut self) -> bool {
+        self.caret.get_mut().release()
     }
     /// Clipboard replacements also invalidate a selection in the filtered list.
     pub fn search_changed(&mut self) {
@@ -3038,6 +3110,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 crate::realms::Outcome::Connect(address) => (
                     Action::Connect {
                         address,
+                        name: None,
                         lan: false,
                         realm: true,
                     },
@@ -3051,8 +3124,29 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if let Some(id) = self.focused_button {
             let (w, h) = size;
             let buttons = self.buttons(w, h);
-            if let Some(b) = buttons.into_iter().find(|b| b.id == id && b.enabled) {
-                let action = self.click_action(b.x, b.y, (w, h), Some(id));
+            let mut counts: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            if let Some(b) = buttons.into_iter().find(|b| {
+                let label = b.display_text();
+                let key = crate::widgets::stable_key_from_text(label.as_ref());
+                let occ = {
+                    let c = counts.entry(key).or_insert(0);
+                    let cur = *c;
+                    *c = cur.saturating_add(1);
+                    cur
+                };
+                b.id == id
+                    && crate::widgets::resolve_engine_input(
+                        crate::widgets::WidgetBucket::Button,
+                        Some(label.as_ref()),
+                        None,
+                        occ,
+                        [b.x, b.y, b.w, 20.0],
+                        b.enabled,
+                    )
+                    .is_some()
+            }) {
+                let action = self.click_action(b.x, b.y, (w, h), Some(id), &mut true);
                 return (action, true);
             }
             return (Action::None, false);
@@ -3066,13 +3160,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &self.mode {
             Mode::Multiplayer(screen) => match screen.confirm() {
-                crate::multiplayer::Outcome::Connect { address, lan } => {
+                crate::multiplayer::Outcome::Connect { address, name, lan } => {
                     if matches!(screen, crate::multiplayer::Screen::Direct { .. }) {
                         crate::multiplayer::remember_direct_join(&self.saves, &address);
                     }
                     (
                         Action::Connect {
                             address,
+                            name,
                             lan,
                             realm: false,
                         },
@@ -3409,6 +3504,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             return false;
         };
         self.search_focused = false;
+        self.last_world_click = None;
         if let Mode::Select { selected, .. } = &mut self.mode {
             *selected = Some(index);
         }
@@ -3426,13 +3522,37 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         self.rules.borrow().is_some().hash(&mut hasher);
         hasher.finish()
     }
+
+    /// Distinguishes sub-screens and overlays that share a `Title` `Mode::id()`.
+    pub fn sub_page_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.rules.borrow().is_some().hash(&mut hasher);
+        self.preparing.hash(&mut hasher);
+        self.pack_validation.is_some().hash(&mut hasher);
+        self.confirm_experiments
+            .borrow()
+            .is_some()
+            .hash(&mut hasher);
+        self.experiments.borrow().is_some().hash(&mut hasher);
+        match &self.mode {
+            Mode::CreateFlat { flat, .. } => std::mem::discriminant(&flat.page).hash(&mut hasher),
+            Mode::Realms(screen) => screen.subscreen_key().hash(&mut hasher),
+            _ => {}
+        }
+        hasher.finish()
+    }
     /// The keyboard's focus left a text field for another widget: the field
     /// loses the keys (`EditBox.setFocused(false)`).
     pub fn blur_field(&mut self) {
+        if let Some(rules) = self.rules.get_mut().as_mut() {
+            rules.blur_fields();
+        }
         match &mut self.mode {
             Mode::Select { .. } => self.search_focused = false,
             Mode::Edit { focused, .. } => *focused = false,
             Mode::Create { focus, .. } => *focus = 2,
+            Mode::CreateBuffet { buffet, .. } => buffet.query_focused = false,
             _ => {}
         }
     }
@@ -3477,6 +3597,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// A left press on the game rules (they need the atlas for text): whether
     /// it lands on a button, for its sound.
     pub fn press_rules(&mut self, atlas: &HudAtlas, cursor: (f32, f32), size: (f32, f32)) -> bool {
+        self.press_rules_with_outcome(atlas, cursor, size).0
+    }
+
+    /// The rules screen's sound and handled result; text inputs may take a silent press.
+    pub fn press_rules_with_outcome(
+        &mut self,
+        atlas: &HudAtlas,
+        cursor: (f32, f32),
+        size: (f32, f32),
+    ) -> (bool, bool) {
         let size = (size.0.ceil(), size.1.ceil());
         if self.confirm_experiments.borrow().is_some() {
             let click = self
@@ -3491,7 +3621,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         .as_mut()
                         .unwrap()
                         .details = true;
-                    return true;
+                    return (true, true);
                 }
                 Some(confirm_experiments::Click::Proceed) => {
                     let pending = self
@@ -3503,10 +3633,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     // their data is read again (`applyNewPackConfig`'s load
                     // screen).
                     if let Some(pending) = pending {
-                        self.set_data_packs(pending);
-                        self.preparing = true;
+                        self.apply_data_packs(pending, PackScreen::DataPacks);
                     }
-                    return true;
+                    return (true, true);
                 }
                 Some(confirm_experiments::Click::Back) => {
                     let screen = self.confirm_experiments.borrow();
@@ -3524,9 +3653,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         self.confirm_experiments.borrow_mut().take();
                         self.reopen_data_packs = true;
                     }
-                    return true;
+                    return (true, true);
                 }
-                None => return false,
+                None => return (false, false),
             }
         }
         if self.experiments.borrow().is_some() {
@@ -3547,12 +3676,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     {
                         f.enabled = !f.enabled;
                     }
-                    return true;
+                    return (true, true);
                 }
                 Some(experiments::Click::Outcome(outcome)) => {
                     // ExperimentsScreen.onDone: the other packs keep their
                     // order, the selected features are appended in reverse
                     // screen order. Cancel drops the switches.
+                    let previous = self.data_packs();
                     if outcome == experiments::Outcome::Done
                         && let Mode::Create { options, .. } = &mut self.mode
                         && let Some(flags) = self.experiments.borrow().as_ref().map(|s| {
@@ -3573,22 +3703,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     // `applyNewPackConfig`'s load screen: the data is read
                     // again for the packs the screen picked (Done only).
                     if outcome == experiments::Outcome::Done {
+                        self.pack_validation = Some((previous, PackScreen::Experiments));
                         self.preparing = true;
                     }
-                    return true;
+                    return (true, true);
                 }
-                None => return false,
+                None => return (false, false),
             }
         }
         let Some(rules) = self.rules.get_mut() else {
-            return false;
+            return (false, false);
         };
         let sound = rules.clicks_button(atlas, cursor, size);
-        let exit = rules.click(atlas, cursor, size);
+        let (exit, handled) = rules.click(atlas, cursor, size);
         if let Some(exit) = exit {
             self.close_rules(exit);
         }
-        sound
+        (sound, handled)
     }
     /// WorldCreationGameRulesScreen's exit callback: Done keeps the edited
     /// rules (`setGameRules`), Cancel drops them.
@@ -3617,12 +3748,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// `allowsMultiplayer` and queues `Gui.addInitialScreens`' ban notices, which open
     /// as soon as the title is showing.
     fn poll_account(&mut self) {
-        use crate::ban_notice::{AccountStatus, initial_notices};
-        use std::sync::{
-            OnceLock,
-            atomic::{AtomicBool, Ordering},
-        };
-        static STATUS: OnceLock<AccountStatus> = OnceLock::new();
+        use crate::ban_notice::initial_notices;
+        use std::sync::atomic::{AtomicBool, Ordering};
         static STARTED: AtomicBool = AtomicBool::new(false);
         static QUEUED: AtomicBool = AtomicBool::new(false);
         let Some(session) = crate::auth::current() else {
@@ -3633,13 +3760,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             let spawned = std::thread::Builder::new()
                 .name("Account status".into())
                 .spawn(move || {
-                    let _ = STATUS.set(crate::auth::fetch_account_status(&session));
+                    let _ = ACCOUNT_STATUS.set(crate::auth::fetch_account_status(&session));
                 });
             if spawned.is_err() {
                 log::warn!("Sunrise: could not start the account status fetch");
             }
         }
-        let Some(status) = STATUS.get() else {
+        let Some(status) = ACCOUNT_STATUS.get() else {
             return;
         };
         self.allows_multiplayer = status.allows_multiplayer();
@@ -3711,6 +3838,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 let folder = world.folder.clone();
                 self.return_to_list(Some(&folder));
             }
+            // ConfirmScreen.keyPressed: Escape runs the callback with false, Reset.
+            Mode::PackValidationFailed { .. } => self.answer_pack_validation(false),
             Mode::Error { return_to, .. } => self.set_mode(*return_to.clone()),
             Mode::CreateFlat { .. } => {
                 if matches!(&self.mode, Mode::CreateFlat { flat, .. } if flat.page == flat::Page::Presets)
@@ -4388,50 +4517,5 @@ mod classic_tests {
                     .any(|v| v.color == rgba(255, 255, 0, 255))
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod last_played_tests {
-    use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
-    use sunrise_core::nbt::Tag;
-
-    /// A `LastPlayed` too far ahead for a Windows `SystemTime` is clamped to the end of year 9999
-    /// instead of panicking the Singleplayer list; an ordinary one is kept as it is.
-    #[test]
-    fn a_last_played_too_far_ahead_is_clamped_not_a_panic() {
-        let end = UNIX_EPOCH + Duration::from_millis(253_402_300_799_000);
-        assert_eq!(last_played(i64::MAX as u64), end);
-        assert_eq!(last_played(1_000_000_000_000_000), end);
-        assert_eq!(last_played(253_402_300_799_000), end);
-        assert_eq!(
-            last_played(1_700_000_000_000),
-            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000)
-        );
-    }
-
-    #[test]
-    fn worlds_played_past_the_clamp_keep_the_newest_first() {
-        let saves =
-            std::env::temp_dir().join(format!("sunrise-last-played-order-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&saves);
-        // Both later than the clamp, the older one first in the folder.
-        for (folder, millis) in [("A", i64::MAX - 1), ("B", i64::MAX)] {
-            crate::save::write_dat(
-                &saves.join(folder).join("level.dat"),
-                Tag::compound([(
-                    "Data",
-                    Tag::compound([
-                        ("LevelName", Tag::String("Twin".into())),
-                        ("LastPlayed", Tag::Long(millis)),
-                    ]),
-                )]),
-            )
-            .unwrap();
-        }
-        let folders: Vec<String> = list_worlds(&saves).into_iter().map(|w| w.folder).collect();
-        assert_eq!(folders, ["B", "A"]);
-        std::fs::remove_dir_all(&saves).unwrap();
     }
 }

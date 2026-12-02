@@ -10,31 +10,29 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import lab
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness
 
 
 def snapshot_tests(build):
     """Run the prepared-resource hurt, landing, world lifetime and wire cases.
 
-    One package per Cargo run, as other harnesses select them: in one run, sunrise-client-lib's lib test and rlib
-    compiled beside sunrise-client's lib test, 15.6 GiB at once, and a 16 GiB parity runner killed it (signal 9,
-    main, run 43884739298). Apart, the larger, sunrise-client's with its rlib, peaks at 11.5 GiB."""
-    stdout = output = ""
+    One Cargo run per package: sunrise-sim's lib test, then the gameplay and sunrise-client fixtures from their own
+    binary (lab.parity_fixtures()), never the sunrise-client lib test, whose rustc a parity runner cannot hold (#4896)."""
+    stdout = ""
     # Tests that run their cases in child processes (native_entity_refs::tests::run_fresh_cases) pass the
     # prepared resources down by this variable; the scratch homes keep the runs out of a player's folders.
     env = lab.game_env(SUNRISE_TEST_RESOURCES=lab.RESOURCES.resolve())
     # Written out whole: CI's named-harness step finds the lib tests to build first by these literal arguments.
-    for command in (
-        ["cargo", "test", "--locked", "-p", "sunrise-client-lib", "--lib", "datapack_damage_", "--", "--include-ignored"],
-        ["cargo", "test", "--locked", "-p", "sunrise-client", "--lib", "datapack_damage_", "--", "--include-ignored"],
+    for name, command in (
+        ("snapshot-tests-sim",
+         ["cargo", "test", "--locked", "-p", "sunrise-sim", "--lib", "datapack_damage_", "--", "--include-ignored"]),
+        ("snapshot-tests-fixtures", [lab.parity_fixtures(), "datapack_damage_", "--include-ignored"]),
     ):
-        run = subprocess.run(command, cwd=lab.ROOT, env=env, text=True, capture_output=True)
-        stdout += run.stdout
-        output += run.stdout + run.stderr
-        (build / "snapshot-tests.log").write_text(output)
-        if run.returncode:
-            print(output)
-        run.check_returncode()
+        stdout += oracle_harness.run_tests(command, build, name, timeout=3600, env=env)
     passed = re.findall(r"^test (\S*datapack_damage_\S*) \.\.\. ok$", stdout, re.MULTILINE)
     expected = {
         "datapack_damage_new_world_drops_a_removed_resource_root_definition",
@@ -48,7 +46,7 @@ def snapshot_tests(build):
         "datapack_damage_lazy_wire_load_caches_after_all_packs_are_removed",
         "datapack_damage_registry_reload_keeps_wire_ids_and_reloads_tags_before_future_join",
     }
-    assert expected <= {name.rsplit("::", 1)[-1] for name in passed}, output
+    assert expected <= {name.rsplit("::", 1)[-1] for name in passed}, f"see {build}/snapshot-tests-*.log"
     return passed
 
 
@@ -85,10 +83,12 @@ def main():
                lab.ROOT / "crates/sunrise-world/examples/damage_catalog_probe.rs",
                lab.ROOT / "crates/sunrise-world/src/damage_source.rs",
                lab.ROOT / "crates/sunrise-world/src/damage_source/resources.rs",
-               lab.ROOT / "crates/sunrise-client/src/health/datapack_tests.rs",
-               lab.ROOT / "crates/sunrise-client/src/landing.rs",
-               lab.ROOT / "crates/sunrise-client/src/lan/data.rs",
-               lab.ROOT / "crates/sunrise-client/src/game/network/lan/mod.rs"]
+               lab.ROOT / "crates/sunrise-sim/src/health/datapack_tests.rs",
+               lab.ROOT / "crates/sunrise-sim/src/motion/hurt_tests.rs",
+               lab.ROOT / "crates/sunrise-sim/src/motion.rs",
+               lab.ROOT / "crates/sunrise-sim/src/landing.rs",
+               lab.ROOT / "crates/sunrise-sim/src/lan/data.rs",
+               lab.ROOT / "crates/sunrise-gameplay/src/game/network/lan/mod.rs"]
     hashes = {str(p.relative_to(lab.ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     libraries = sorted((args.game_dir / "libraries/server").rglob("*.jar"))
     jar = args.game_dir / "jars/server-game.jar"

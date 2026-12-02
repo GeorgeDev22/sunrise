@@ -1,7 +1,7 @@
 //! `LivingEntityRenderer.submit` for an invisible body its viewer still sees.
 use super::{
-    Atlas, Mob, Part, RenderDataSource, Species, base_transform, body_color, render_visible,
-    render_with_hidden,
+    Atlas, FrameDraw, Mob, RenderDataSource, Species, WornLayer, base_transform, body_color,
+    render_visible, render_with_frame,
 };
 use crate::mesher::Vertex;
 
@@ -9,7 +9,9 @@ use crate::mesher::Vertex;
 /// team that sees friendly invisibles, so the body it cannot show as visible
 /// draws `forceTransparent`: `RenderTypes.entityTranslucentCull` at `baseColor`
 /// 654311423, `ARGB.multiply`ed with `getModelTint` (`body_color`), and its
-/// layers draw as they would for a visible body.
+/// layers draw as they would for a visible body. Exception: an invisible
+/// illusioner (`IllusionerRenderer.isBodyVisible` is always true) draws its
+/// four mirror images in the normal opaque render type via [`render_with_frame`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_seen_invisible(
     m: &Mob,
@@ -18,31 +20,28 @@ pub fn render_seen_invisible(
     atlas: Atlas,
     light: u32,
     data: &dyn RenderDataSource,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
-    hidden: mod_api::HiddenParts,
-    parts: Option<&mut Option<mod_api::PosedParts>>,
+    extra: &[WornLayer<'_>],
+    frame: &mut FrameDraw<'_>,
     out: &mut Vec<Vertex>,
 ) {
     // `IllusionerRenderer.isBodyVisible` is true always: an invisible illusioner
     // draws its mirrors in the normal render type, not a translucent body.
     if m.species() == Species::Illusioner {
-        render_with_hidden(
-            m, alpha, camera, atlas, light, data, extra, hidden, parts, out,
-        );
+        render_with_frame(m, alpha, camera, atlas, light, data, extra, frame, out);
         return;
     }
     let tint = (body_color(m, alpha) & 0x00FF_FFFF) | 0x2600_0000;
     render_visible(
         m,
         alpha,
-        base_transform(m, alpha, camera),
+        Some(camera),
+        [base_transform(m, alpha, camera)],
         atlas,
         light,
         data,
         extra,
         Some(tint),
-        hidden,
-        parts,
+        frame,
         out,
         None,
     );

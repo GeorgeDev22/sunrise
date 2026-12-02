@@ -1,5 +1,4 @@
 //! The `items` hook: declarations the mod API generator reads (see `hooks/mod.rs`).
-// catalog-order: 0153
 
 pub trait Hooks {
     /// Declare items in code once at startup on each side, before resources load.
@@ -11,14 +10,23 @@ pub trait Hooks {
     /// packages; duplicates across layers and declarations into a `side = "server"`
     /// package's namespace are refused.
     /// `register` returns a typed `DeclarationError` for invalid IDs or fields.
-    /// The game records the refusal and stops startup even if you ignore the error.
+    /// The game records the refusal and stops startup even if a returning listener ignores it.
+    /// A panic discards this listener's declarations and diagnostics without rejecting startup.
+    /// Bare item IDs use the submitting mod ID; valid explicit names retain their namespace.
     #[hook(
+        target = "sunrise_gameplay_common::game::native_hooks::base::native_items",
+        receiver = "associated",
+        dispatch = "flat",
         side = "both",
         contract = "collect",
         out = "items",
         context = "registration",
         neoforge = "RegisterEvent",
-        version = 3
+        version = 5
     )]
-    fn items();
+    fn items(
+        items: &mut dyn FnMut(
+            mod_api::Answered<mod_api::Item>,
+        ) -> Result<(), mod_api::DeclarationError>,
+    );
 }

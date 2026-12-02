@@ -1,5 +1,4 @@
 //! Per-Part cadence of a registered effect.
-// catalog-order: 0062
 
 pub trait Hooks {
     /// `MobEffect.shouldApplyEffectTickThisTick` for this Part's effect.
@@ -24,5 +23,6 @@ pub trait Hooks {
         tick_count: i32,
         amplifier: i32,
         apply: &mut bool,
+        #[engine] make_call: impl FnOnce(EffectKey, i32) -> ApplyEffectTickCall<'_>,
     );
 }

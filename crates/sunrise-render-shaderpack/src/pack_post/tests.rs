@@ -48,6 +48,131 @@ fn shadow_cache_key_tracks_world_and_time_changes() {
     );
 }
 
+#[test]
+fn shadow_uniforms_hash_tracks_mod_frame_uniforms_and_previous_values() {
+    use std::hash::Hasher;
+
+    let hash_one = |uniforms: &[(Option<usize>, String, u32)],
+                    mod_uniforms: &[(usize, bool, u32)],
+                    frame_uniforms: &[crate::pack_uniforms::Value],
+                    mod_table: &ModUniformTable| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        execution::hash_pass_uniforms(
+            "shadowcomp",
+            uniforms,
+            mod_uniforms,
+            frame_uniforms,
+            mod_table,
+            &mut hasher,
+        );
+        hasher.finish()
+    };
+
+    let decls = [
+        ModUniformDecl {
+            name: "uFloat".into(),
+            ty: ModUniformType::Float,
+            previous_name: Some("prevUFloat".into()),
+        },
+        ModUniformDecl {
+            name: "uInt".into(),
+            ty: ModUniformType::Int,
+            previous_name: None,
+        },
+        ModUniformDecl {
+            name: "uVec2".into(),
+            ty: ModUniformType::Vec2,
+            previous_name: None,
+        },
+        ModUniformDecl {
+            name: "uVec3".into(),
+            ty: ModUniformType::Vec3,
+            previous_name: None,
+        },
+        ModUniformDecl {
+            name: "uVec4".into(),
+            ty: ModUniformType::Vec4,
+            previous_name: None,
+        },
+        ModUniformDecl {
+            name: "uMat3".into(),
+            ty: ModUniformType::Mat3,
+            previous_name: None,
+        },
+        ModUniformDecl {
+            name: "uMat4".into(),
+            ty: ModUniformType::Mat4,
+            previous_name: None,
+        },
+    ];
+    let mut table = ModUniformTable::new(&decls);
+    table.advance_frame();
+
+    let all_mod = [
+        (0, false, 64),
+        (1, false, 68),
+        (2, false, 72),
+        (3, false, 80),
+        (4, false, 96),
+        (5, false, 112),
+        (6, false, 160),
+    ];
+    let baseline = hash_one(&[], &all_mod, &[], &table);
+
+    let variants = [
+        ("uFloat", ModUniformValue::Float(0.25)),
+        ("uFloat", ModUniformValue::Float(-0.0)),
+        ("uInt", ModUniformValue::Int(7)),
+        ("uVec2", ModUniformValue::Vec2([0.0, 1.0])),
+        ("uVec3", ModUniformValue::Vec3([0.0, 0.0, 1.0])),
+        ("uVec4", ModUniformValue::Vec4([0.0, 0.0, 0.0, 1.0])),
+        (
+            "uMat3",
+            ModUniformValue::Mat3([[0.0; 3], [0.0; 3], [0.0, 0.0, 2.0]]),
+        ),
+        (
+            "uMat4",
+            ModUniformValue::Mat4([[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 3.0]]),
+        ),
+    ];
+    for (name, next) in variants {
+        let mut t = ModUniformTable::new(&decls);
+        assert!(t.set(name, next));
+        t.advance_frame();
+        assert_ne!(
+            hash_one(&[], &all_mod, &[], &t),
+            baseline,
+            "{name} = {next:?} must change the shadow uniform hash"
+        );
+    }
+
+    // Previous-frame alias tracking: frame 1 sets current = prev = 0.25; frame 2 updates current
+    // to 0.75 while prev stays 0.25; frame 3 advances prev to 0.75; frame 4 stays steady.
+    let mut hist = ModUniformTable::new(&decls);
+    let curr_only = [(0, false, 64)];
+    let prev_only = [(0, true, 64)];
+    assert!(hist.set("uFloat", ModUniformValue::Float(0.25)));
+    hist.advance_frame();
+    let curr_f1 = hash_one(&[], &curr_only, &[], &hist);
+    let prev_f1 = hash_one(&[], &prev_only, &[], &hist);
+
+    assert!(hist.set("uFloat", ModUniformValue::Float(0.75)));
+    hist.advance_frame();
+    let curr_f2 = hash_one(&[], &curr_only, &[], &hist);
+    let prev_f2 = hash_one(&[], &prev_only, &[], &hist);
+    assert_ne!(curr_f2, curr_f1, "current changed on frame 2");
+    assert_eq!(prev_f2, prev_f1, "previous stayed 0.25 on frame 2");
+
+    hist.advance_frame();
+    let curr_f3 = hash_one(&[], &curr_only, &[], &hist);
+    let prev_f3 = hash_one(&[], &prev_only, &[], &hist);
+    assert_eq!(curr_f3, curr_f2, "current stayed 0.75 on frame 3");
+    assert_ne!(prev_f3, prev_f2, "previous advanced to 0.75 on frame 3");
+
+    hist.advance_frame();
+    assert_eq!(hash_one(&[], &prev_only, &[], &hist), prev_f3);
+}
+
 /// Two textures with a sampler each become two textures sharing one sampler variable.
 #[test]
 fn samplers_of_a_kind_share_one_variable() {
@@ -207,6 +332,7 @@ fn sampler_names() {
 /// A pack's pipelines are made together on several threads: each lands in its pass's slot,
 /// and one wgpu refuses comes back by name (the pack is then built a program at a time).
 #[test]
+#[ignore = "daily"]
 fn pipelines_compile_together_and_a_refused_one_is_named() {
     let _gpu = crate::test_gpu::lock();
     let Some((_adapter, device, _queue)) = optional_device() else {
@@ -254,6 +380,7 @@ fn pipelines_compile_together_and_a_refused_one_is_named() {
 /// #3525: naga's SPIR-V writer panicked on Photon's gbuffers programs as the pipeline was
 /// made. Such a panic skips the pass, as a validation error does, and the device goes on.
 #[test]
+#[ignore = "daily"]
 fn a_shader_compiler_panic_skips_the_pass() {
     let _gpu = crate::test_gpu::lock();
     let Some((_adapter, device, _queue)) = optional_device() else {
@@ -283,6 +410,7 @@ fn a_shader_compiler_panic_skips_the_pass() {
 /// them flips that buffer; later ones, and `final`, read the buffer (Super Duper Vanilla,
 /// Bliss, SEUS PTGI HRR). Another stage's flips don't release it.
 #[test]
+#[ignore = "daily"]
 fn a_custom_texture_over_a_buffer_ends_when_its_stage_flips_it() {
     let _gpu = crate::test_gpu::lock();
     let Some((adapter, device, _queue)) = optional_device() else {
@@ -319,6 +447,7 @@ fn a_custom_texture_over_a_buffer_ends_when_its_stage_flips_it() {
         wgpu::ShaderStages::FRAGMENT,
     );
     let stand_ins = std::cell::RefCell::new(Vec::new());
+    let mismatches = std::cell::RefCell::new(std::collections::HashSet::new());
     let pack = Resources {
         textures: &textures,
         images: &[],
@@ -333,6 +462,14 @@ fn a_custom_texture_over_a_buffer_ends_when_its_stage_flips_it() {
         stand_ins: &stand_ins,
         shadow_linear: 0,
         jobs: None,
+        mod_depth_targets: &[],
+        mod_uniforms: &[],
+        display_uniforms: false,
+        mod_uniform_mismatches: &mismatches,
+        mod_depth_target: std::cell::Cell::new(None),
+        depth_compare: std::cell::Cell::new(wgpu::CompareFunction::LessEqual),
+        mod_depth_bias: Default::default(),
+        mod_vertex: Default::default(),
     };
     let reads = |group: Group| {
         let (_, samplers, ..) = bindings(
@@ -363,6 +500,7 @@ fn a_custom_texture_over_a_buffer_ends_when_its_stage_flips_it() {
 /// game's; a raw texture there, a PNG over `gaux2` or `noisetex`, and a `customTexture` PNG
 /// were bound.
 #[test]
+#[ignore = "daily"]
 fn a_png_under_a_name_of_its_own_is_not_bound() {
     let _gpu = crate::test_gpu::lock();
     let Some((adapter, device, _queue)) = optional_device() else {
@@ -411,6 +549,7 @@ fn a_png_under_a_name_of_its_own_is_not_bound() {
         wgpu::ShaderStages::FRAGMENT,
     );
     let stand_ins = std::cell::RefCell::new(Vec::new());
+    let mismatches = std::cell::RefCell::new(std::collections::HashSet::new());
     let pack = Resources {
         textures: &textures,
         images: &[],
@@ -425,6 +564,14 @@ fn a_png_under_a_name_of_its_own_is_not_bound() {
         shadow_linear: 0,
         jobs: None,
         packed: [None; BUFFERS],
+        mod_depth_targets: &[],
+        mod_uniforms: &[],
+        display_uniforms: false,
+        mod_uniform_mismatches: &mismatches,
+        mod_depth_target: std::cell::Cell::new(None),
+        depth_compare: std::cell::Cell::new(wgpu::CompareFunction::LessEqual),
+        mod_depth_bias: Default::default(),
+        mod_vertex: Default::default(),
     };
     let (_, samplers, ..) = bindings(
         device.features(),
@@ -455,6 +602,7 @@ fn a_png_under_a_name_of_its_own_is_not_bound() {
 /// (observed with a probe pack). Its pass is kept, the image bound to a stand-in of its
 /// declared format, zero again before each pass even after one stored into it.
 #[test]
+#[ignore = "daily"]
 fn an_image_without_an_entry_reads_zero() {
     let _gpu = crate::test_gpu::lock();
     use wgpu::TextureViewDimension as D;
@@ -490,6 +638,7 @@ fn an_image_without_an_entry_reads_zero() {
         wgpu::ShaderStages::FRAGMENT,
     );
     let stand_ins = std::cell::RefCell::new(Vec::new());
+    let mismatches = std::cell::RefCell::new(std::collections::HashSet::new());
     let pack = Resources {
         textures: &[],
         images: &[],
@@ -504,6 +653,14 @@ fn an_image_without_an_entry_reads_zero() {
         stand_ins: &stand_ins,
         shadow_linear: 0,
         jobs: None,
+        mod_depth_targets: &[],
+        mod_uniforms: &[],
+        display_uniforms: false,
+        mod_uniform_mismatches: &mismatches,
+        mod_depth_target: std::cell::Cell::new(None),
+        depth_compare: std::cell::Cell::new(wgpu::CompareFunction::LessEqual),
+        mod_depth_bias: Default::default(),
+        mod_vertex: Default::default(),
     };
     let mut notes = Vec::new();
     let (.., images) = bindings(
@@ -565,160 +722,33 @@ fn an_image_without_an_entry_reads_zero() {
 /// holds (Iris 1.11.7, probed: 0.25 over 0.75 with SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO and
 /// a source alpha of 0.25 reads 0.625).
 #[test]
+#[ignore = "daily"]
 fn a_composite_program_blends_onto_its_buffer() {
-    let _gpu = crate::test_gpu::lock();
-    let instance = crate::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-        return;
-    };
-    // A pass's pipeline layout has six bind group slots.
-    let desc = wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else {
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("hz-composite-blend-{}", std::process::id()));
-    let shaders = dir.join("shaders");
-    std::fs::create_dir_all(&shaders).unwrap();
-    let file = |name: &str, text: &str| std::fs::write(shaders.join(name), text).unwrap();
-    file(
-        "composite.vsh",
-        "#version 120\nvoid main() { gl_Position = ftransform(); }\n",
-    );
-    file(
-        "composite.fsh",
-        "#version 120\n/* DRAWBUFFERS:3 */\n\
-         void main() { gl_FragData[0] = vec4(0.25, 0.25, 1.0, 0.25); }\n",
-    );
-    let pack = sunrise_shaders::Pack::open(&dir).unwrap();
-    let properties = sunrise_shaders::Properties::parse(
+    use super::blend_target_tests::{VSH, draw, program};
+
+    let p = program(
+        &[
+            ("composite.vsh", VSH),
+            (
+                "composite.fsh",
+                "#version 120\n/* DRAWBUFFERS:3 */\n\
+                 void main() { gl_FragData[0] = vec4(0.25, 0.25, 1.0, 0.25); }\n",
+            ),
+        ],
         "blend.composite = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n",
-        &sunrise_shaders::Macros::default(),
+        "composite",
     );
-    let mut post = sunrise_shaders::load_post(
-        &pack,
-        "",
-        &properties,
-        &sunrise_shaders::Macros::standard(),
-        &Default::default(),
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-    let program = post.programs.remove(0);
-    let buffers = crate::pack_images::Buffers::new(
-        &device,
-        Default::default(),
-        Default::default(),
-        wgpu::ShaderStages::FRAGMENT,
-    );
-    let stand_ins = std::cell::RefCell::new(Vec::new());
-    let pack = Resources {
-        textures: &[],
-        images: &[],
-        left_out: &[],
-        buffers: &buffers,
-        indices: None,
-        gpu: Gpu::of(&adapter, device.features()),
-        storable: 0,
-        rgb: 0,
-        packed: [None; BUFFERS],
-        released: std::cell::Cell::new(("", 0)),
-        stand_ins: &stand_ins,
-        shadow_linear: 0,
-        jobs: None,
-    };
-    let draws = crate::pack_draw::DrawUniforms::new(&device);
-    let mut notes = Vec::new();
-    let pass = build_pass(
-        &device,
-        program,
-        &[T::Rgba8Unorm; BUFFERS],
-        None,
-        T::Rgba8Unorm,
-        &mut notes,
-        None,
-        &[],
-        &draws.layout,
-        &pack,
-        false,
-    )
-    .unwrap_or_else(|| panic!("the pass builds: {notes:?}"));
     // colortex3 holds (0.75, 0.5, 0.25, 0.5) before the pass.
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: 64,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: T::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let head = [64.0f32, 1.0, 1.0 / 64.0, 1.0];
-    queue.write_buffer(&pass.ubo, 0, bytemuck::cast_slice(&head));
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pass.layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: pass.ubo.as_entire_binding(),
-        }],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
     let before = wgpu::Color {
         r: 0.75,
         g: 0.5,
         b: 0.25,
         a: 0.5,
     };
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[attach(
-            &view,
-            wgpu::Operations {
-                load: wgpu::LoadOp::Clear(before),
-                store: wgpu::StoreOp::Store,
-            },
-        )],
-        ..Default::default()
-    });
-    {
-        // Loaded, as `PackPost::render` attaches a buffer a composite pass writes.
-        let load = wgpu::Operations {
-            load: wgpu::LoadOp::Load,
-            store: wgpu::StoreOp::Store,
-        };
-        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[attach(&view, load)],
-            ..Default::default()
-        });
-        rp.set_pipeline(pass.render());
-        rp.set_bind_group(0, &group, &[]);
-        rp.draw(0..6, 0..1);
-    }
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 256,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &read,
-            layout: wgpu::TexelCopyBufferLayout::default(),
-        },
-        texture.size(),
-    );
-    queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let texel: Vec<u8> = read.slice(..).get_mapped_range().unwrap()[..4].to_vec();
+    let Some(texels) = draw(p, &[T::Rgba8Unorm; BUFFERS], &[(T::Rgba8Unorm, before)]) else {
+        return;
+    };
+    let texel = &texels[0];
     // rgb = 0.25 × src + 0.75 × dst, alpha = the source's.
     let expected = [0.625, 0.4375, 0.4375, 0.25].map(|v: f32| v * 255.0);
     for (got, want) in texel.iter().zip(expected) {
@@ -727,4 +757,225 @@ fn a_composite_program_blends_onto_its_buffer() {
             "{texel:?} vs {expected:?}"
         );
     }
+}
+
+/// The GLSL image format qualifiers (GLSL 4.60, 4.4.6.2).
+const QUALIFIERS: [&str; 39] = [
+    "rgba32f",
+    "rgba16f",
+    "rg32f",
+    "rg16f",
+    "r11f_g11f_b10f",
+    "r32f",
+    "r16f",
+    "rgba16",
+    "rgb10_a2",
+    "rgba8",
+    "rg16",
+    "rg8",
+    "r16",
+    "r8",
+    "rgba16_snorm",
+    "rgba8_snorm",
+    "rg16_snorm",
+    "rg8_snorm",
+    "r16_snorm",
+    "r8_snorm",
+    "rgba32i",
+    "rgba16i",
+    "rgba8i",
+    "rg32i",
+    "rg16i",
+    "rg8i",
+    "r32i",
+    "r16i",
+    "r8i",
+    "rgba32ui",
+    "rgba16ui",
+    "rgb10_a2ui",
+    "rgba8ui",
+    "rg32ui",
+    "rg16ui",
+    "rg8ui",
+    "r32ui",
+    "r16ui",
+    "r8ui",
+];
+
+/// A 16-bit normalized qualifier binds the 16-bit float texture of its channels in that
+/// texture's format (#548, decision D-3), as `r11f_g11f_b10f` binds the `RGBA16F` stand-in;
+/// every other differing pair of a qualifier and a texture format a qualifier names is refused.
+#[test]
+fn only_16_bit_normalized_qualifiers_bind_their_float_texture() {
+    let formats: Vec<T> = QUALIFIERS
+        .iter()
+        .map(|q| image_format(q).expect(q))
+        .collect();
+    let mut taken = Vec::new();
+    for (q, &declared) in QUALIFIERS.iter().zip(&formats) {
+        for &texture in &formats {
+            if declared != texture && rebinds(declared, texture) {
+                taken.push((*q, texture));
+            }
+        }
+    }
+    assert_eq!(
+        taken,
+        [
+            ("r11f_g11f_b10f", T::Rgba16Float),
+            ("rgba16", T::Rgba16Float),
+            ("rg16", T::Rg16Float),
+            ("r16", T::R16Float),
+            ("rgba16_snorm", T::Rgba16Float),
+            ("rg16_snorm", T::Rg16Float),
+            ("r16_snorm", T::R16Float),
+        ]
+    );
+    // Never the reverse, nor between unorm and snorm.
+    assert!(!rebinds(T::Rgba16Float, T::Rgba16Unorm));
+    assert!(!rebinds(T::Rgba16Unorm, T::Rgba16Snorm));
+}
+
+/// The image `rebinds` binds as its float texture declares that format; one beside it of the
+/// same declared type bound in its own format keeps it, and a refused pair is never retyped.
+#[test]
+fn a_rebound_image_declares_its_textures_format_alone() {
+    let mut module = naga::front::glsl::Frontend::default()
+        .parse(
+            &naga::front::glsl::Options::from(naga::ShaderStage::Compute),
+            "#version 450\nlayout(local_size_x = 1) in;\n\
+             layout(set = 0, binding = 1, rgba16) uniform image2D a;\n\
+             layout(set = 0, binding = 2, rgba16) uniform image2D b;\n\
+             layout(set = 0, binding = 3, rgba8) uniform image2D c;\n\
+             layout(set = 0, binding = 4, rg16_snorm) uniform image2D d;\n\
+             void main() {\n\
+             imageStore(a, ivec2(0), imageLoad(b, ivec2(0)) + imageLoad(c, ivec2(0)) \
+             + imageLoad(d, ivec2(0)));\n\
+             imageStore(d, ivec2(0), vec4(2.0));\n}\n",
+        )
+        .unwrap();
+    let entry = |binding, format| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::ReadWrite,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    };
+    storage_formats_of(
+        &mut module,
+        &[
+            entry(1, T::Rgba16Float),
+            entry(2, T::Rgba16Unorm),
+            entry(3, T::Rgba16Float),
+            entry(4, T::Rg16Float),
+        ],
+    );
+    let declared = |binding| {
+        let var = module
+            .global_variables
+            .iter()
+            .find(|(_, v)| v.binding.is_some_and(|b| b.binding == binding))
+            .expect("declared")
+            .1;
+        match module.types[var.ty].inner {
+            naga::TypeInner::Image {
+                class: naga::ImageClass::Storage { format, .. },
+                ..
+            } => format,
+            ref other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(declared(1), naga::StorageFormat::Rgba16Float);
+    assert_eq!(declared(2), naga::StorageFormat::Rgba16Unorm);
+    assert_eq!(declared(3), naga::StorageFormat::Rgba8Unorm);
+    assert_eq!(declared(4), naga::StorageFormat::Rg16Float);
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("the retyped module is valid");
+}
+
+/// A rebound image gets a note naming its program, the image, its qualifier and the format it
+/// binds; an image in its qualifier's format gets none; a refused pair refuses the program.
+#[test]
+fn a_rebound_image_is_noted_and_an_exact_one_is_not() {
+    let rebound = image_binding(
+        "composite70",
+        "colorimg8",
+        "rgba16",
+        T::Rgba16Unorm,
+        T::Rgba16Float,
+    )
+    .expect("bound")
+    .expect("noted");
+    for name in ["composite70", "`colorimg8`", "rgba16", "Rgba16Float"] {
+        assert!(rebound.contains(name), "{name} in {rebound}");
+    }
+    assert_eq!(
+        image_binding(
+            "composite70",
+            "colorimg8",
+            "rgba16",
+            T::Rgba16Unorm,
+            T::Rgba16Unorm
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        image_binding(
+            "composite70",
+            "colorimg8",
+            "rgba16f",
+            T::Rgba16Float,
+            T::Rgba16Float
+        ),
+        Ok(None)
+    );
+    let refused = image_binding(
+        "composite70",
+        "colorimg5",
+        "rgba8",
+        T::Rgba8Unorm,
+        T::Rgba16Unorm,
+    )
+    .expect_err("refused");
+    assert!(refused.contains("`colorimg5`"), "{refused}");
+}
+
+/// A sampler of another class than its image's texture refuses the program with a note naming
+/// the program, the image, the sampler's type and the texture's format (#5223, decision D-6);
+/// one of the texture's class reads it.
+#[test]
+fn a_sampler_of_another_class_than_its_image_refuses_the_program() {
+    let float = wgpu::TextureSampleType::Float { filterable: false };
+    let uint = wgpu::TextureSampleType::Uint;
+    let refused = sampled_image(
+        "composite73_a",
+        "img_rtwImportance2D",
+        "usampler2D",
+        "rtwImportance2D",
+        T::R32Float,
+        float,
+    )
+    .expect_err("refused");
+    for name in [
+        "composite73_a",
+        "`img_rtwImportance2D`",
+        "usampler2D",
+        "R32Float",
+    ] {
+        assert!(refused.contains(name), "{name} in {refused}");
+    }
+    let read = |ty, format, sample_type| {
+        sampled_image("composite73_a", "img", ty, "img", format, sample_type)
+    };
+    assert_eq!(read("sampler2D", T::R32Float, float), Ok(()));
+    assert_eq!(read("usampler2D", T::R32Uint, uint), Ok(()));
+    assert!(read("sampler2D", T::R32Uint, uint).is_err());
+    assert!(read("isampler2D", T::R32Uint, uint).is_err());
 }

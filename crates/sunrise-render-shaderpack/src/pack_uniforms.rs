@@ -45,8 +45,11 @@ pub struct PackInputs {
     pub thunder: f32,
     /// The fluid at the camera: 0 none, 1 water, 2 lava, 3 powder snow.
     pub eye_in: i32,
+    /// The local player's blindness, 0 or 1, for Sunrise's own packs (`blindness` follows the
+    /// camera entity: [`ViewEntity`]).
     pub blindness: f32,
-    /// Block and sky light at the camera, 0..15.
+    /// Block and sky light at the camera, 0..15, for Sunrise's own packs (`eyeBrightness` reads
+    /// the camera entity's eye: [`ViewEntity`]).
     pub eye_light: [i32; 2],
     pub hide_gui: bool,
     /// The brightness option, 0..1.
@@ -80,8 +83,6 @@ pub struct PackInputs {
     /// times vanilla's 0.03 blocks a tick). Iris 1.11.7 gives it, though ShaderDoc doesn't list
     /// it: observed with a probe pack, three game times 0.03 apart per tick.
     pub cloud_time: f32,
-    /// The values native mods hand their packs (`frame.mods`, `native_shader_params`).
-    pub mod_params: [[f32; 4]; 8],
     /// The player's state, for Iris's status uniforms.
     pub status: PlayerStatus,
     /// The End flash: its intensity, 0..1 (0 outside the End), and its direction from the
@@ -90,9 +91,11 @@ pub struct PackInputs {
     pub end_flash_direction: Vec3,
     /// The dimension type's `ambient_light` (`ambientLight`).
     pub ambient_light: f32,
-    /// The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness):
-    /// `playerMood` and `constantMood`.
-    pub mood: f32,
+    /// `bossBattle`: the kind of boss event the client's boss bars show, 0 none, 1 custom,
+    /// 2 ender dragon, 3 wither, 4 raid (`BossOverlay::boss_battle`, decision D-12).
+    pub boss_battle: i32,
+    /// What the uniforms tied to the view read from the camera entity.
+    pub view: ViewEntity,
     /// Under `SUNRISE_STILL`, the world's ticks: the pack's clock (`frameTimeCounter`,
     /// `frameCounter`) instead of the wall clock and the frames drawn, and smoothed values
     /// (`wetness`, `eyeBrightnessSmooth`, `centerDepthSmooth`) at their targets.
@@ -170,6 +173,40 @@ pub struct PlayerStatus {
 const MAX_HUNGER: f32 = 20.0;
 const MAX_AIR: f32 = 300.0;
 const MAX_ARMOR: f32 = 50.0;
+
+/// The camera entity's (`Minecraft.getCameraEntity`: the local player, or the entity a
+/// spectator's click or the server's `SetCamera` attached the view to) values for the uniforms
+/// tied to the view (#3948). The lightmap's own night vision and darkness stay in `Frame`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewEntity {
+    /// It is a `LivingEntity`: `playerLookVector` is the zero vector otherwise.
+    pub living: bool,
+    /// `blindness`: 1 while it has the blindness effect, else 0.
+    pub blindness: f32,
+    /// `nightVision`: its night vision, 0..1.
+    pub night_vision: f32,
+    /// `darknessFactor`: its darkness effect's strength, 0..1.
+    pub darkness: f32,
+    /// `playerMood` and `constantMood`: the cave mood (`BiomeAmbientSoundsHandler`'s
+    /// moodiness), 0..1, while the camera entity is the local player; 0 otherwise.
+    pub mood: f32,
+    /// `eyeBrightness`: block and sky light at its eye, 0..15.
+    pub eye_light: [i32; 2],
+}
+
+impl Default for ViewEntity {
+    /// The local player with no effects, in the dark.
+    fn default() -> Self {
+        Self {
+            living: true,
+            blindness: 0.0,
+            night_vision: 0.0,
+            darkness: 0.0,
+            mood: 0.0,
+            eye_light: [0; 2],
+        }
+    }
+}
 
 /// One uniform's value: up to 16 floats or 3 integers.
 #[derive(Clone, Copy, Debug)]
@@ -379,6 +416,7 @@ pub const NAMES: &[&str] = &[
     "hasSkylight",
     "hasCeiling",
     "cloudTime",
+    "bossBattle",
     // Sunrise's own: Sunrise Extras' dynamic lights (`dynamic_light.rs`), nearest first: how
     // many, and each one's camera-relative position and light level (zeros past the count).
     "sunriseDynamicLightCount",
@@ -433,9 +471,58 @@ pub const NAMES: &[&str] = &[
     "sunriseWaterPatch29",
     "sunriseWaterPatch30",
     "sunriseWaterPatch31",
+    // Sunrise's own, served only with `SUNRISE_HDR` (#5827): [`DISPLAY`].
+    "sunriseHdr",
+    "sunriseHeadroom",
+    "sunrisePaperWhite",
+    "sunrisePeak",
+    "sunriseBlackLevel",
     "isElytraFlying",
     "cloudHeight",
 ];
+
+/// Sunrise's display uniforms (#5827 step 3), from [`Display`]: a program reads them only in a
+/// pack Sunrise serves its HDR extension to (`SUNRISE_HDR`, [`index_in`]). Elsewhere a program
+/// that declares one gets no value for it, as before the extension, and a custom uniform of
+/// that name binds instead. Custom uniforms' expressions don't read them.
+pub const DISPLAY: [&str; 5] = [
+    "sunriseHdr",
+    "sunriseHeadroom",
+    "sunrisePaperWhite",
+    "sunrisePeak",
+    "sunriseBlackLevel",
+];
+
+/// The display the frame is shown on, as Sunrise's HDR output shows it (#5827 step 3): the
+/// values of [`DISPLAY`]. The renderer fills it each frame (`EffectiveOutput::display`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Display {
+    /// `sunriseHdr`: the frame is shown in HDR (the layered float frame, HDR output on).
+    pub hdr: bool,
+    /// `sunriseHeadroom`: the peak over paper white, at least 1.
+    pub headroom: f32,
+    /// `sunrisePaperWhite`, `sunrisePeak` and `sunriseBlackLevel`, in nits.
+    pub paper_white: f32,
+    pub peak: f32,
+    pub black_level: f32,
+}
+
+impl Display {
+    /// SDR, or a frame that isn't the layered one: paper white is the peak, at 80 nits.
+    pub const SDR: Self = Self {
+        hdr: false,
+        headroom: 1.0,
+        paper_white: 80.0,
+        peak: 80.0,
+        black_level: 0.0,
+    };
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self::SDR
+    }
+}
 
 /// What programs that draw the game's geometry (gbuffers, shadow) read as `fogMode`,
 /// `fogShape` and `centerDepthSmooth`: no GLSL name can hold a dot, so no pack reads these
@@ -466,6 +553,8 @@ pub struct FrameUniforms {
     pub shadow: Shadow,
     /// The pack's smoothing half-lives in ticks (`sunrise_shaders::HALF_LIVES`).
     pub half_lives: [Option<f32>; 4],
+    /// This frame's display, for [`DISPLAY`] (`PackPost::run_frame` sets it).
+    pub display: Display,
 }
 
 impl Default for FrameUniforms {
@@ -484,6 +573,7 @@ impl Default for FrameUniforms {
             center_depth: None,
             shadow: Shadow::default(),
             half_lives: [None; 4],
+            display: Display::SDR,
         }
     }
 }
@@ -704,6 +794,28 @@ fn shadow_ortho(shadow: &Shadow) -> (Mat4, Mat4) {
     (projection, invert_affine(projection))
 }
 
+/// `shadowProjection` and its inverse for this frame: `shadow_ortho`'s, or the perspective
+/// `shadow_camera` gives with `shadowMapFov`.
+fn shadow_projection(frame: &Frame, shadow: &Shadow) -> (Mat4, Mat4) {
+    match shadow.fov {
+        Some(_) => {
+            let light = shadow_light(frame, shadow);
+            let (_, projection) = shadow_camera(light, frame.camera, shadow);
+            (projection, projection.inverse())
+        }
+        None => shadow_ortho(shadow),
+    }
+}
+
+/// The `shadowModelView` and `shadowProjection` a pack reads this frame, in that order, for a
+/// mod that draws into the shadow pass.
+pub fn shadow_view(frame: &Frame, shadow: &Shadow) -> (Mat4, Mat4) {
+    (
+        shadow_model_view(frame, shadow).0,
+        shadow_projection(frame, shadow).0,
+    )
+}
+
 /// JOML's `Matrix4f.invertAffine()`, operation by operation.
 fn invert_affine(m: Mat4) -> Mat4 {
     let g = |c: usize, r: usize| m.col(c)[r];
@@ -823,7 +935,7 @@ impl FrameUniforms {
         // match it bit for bit in our probes): fragments on a texel boundary of the shadow map
         // then read the same texel as in Iris (#8464).
         let (rotation, rotation_inverse) =
-            crate::joml::view_rotation_matrix(frame.yaw, frame.pitch);
+            crate::joml::view_rotation_matrix(frame.yaw, frame.pitch, frame.roll);
         let (view, view_inverse) = if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
             (rotation, rotation_inverse)
         } else {
@@ -845,11 +957,17 @@ impl FrameUniforms {
         // The player's, not the camera's: in a third-person view the camera is behind (or in
         // front of, turned around) the eye the pack lights from.
         let [yaw, pitch] = frame.eye_rotation.map(f32::to_radians);
-        let look = Vec3::new(
+        let forward = Vec3::new(
             -yaw.sin() * pitch.cos(),
             -pitch.sin(),
             yaw.cos() * pitch.cos(),
         );
+        // A camera entity that isn't living has no view vector to give (#3948).
+        let look = if inputs.view.living {
+            forward
+        } else {
+            Vec3::ZERO
+        };
 
         let to_view = |v: Vec3| view.transform_vector3(v);
         let sun_angle = day_fraction(frame.sky.sun_angle);
@@ -870,7 +988,7 @@ impl FrameUniforms {
             dry.unwrap_or(200.0)
         };
         self.wetness = smooth(self.wetness, inputs.rain, half_life * SECONDS_A_TICK, dt);
-        let eye = inputs.eye_light.map(|l| (l * 16) as f32);
+        let eye = inputs.view.eye_light.map(|l| (l * 16) as f32);
         if first_frame {
             self.wetness = inputs.rain;
             self.eye_smooth = eye;
@@ -904,14 +1022,7 @@ impl FrameUniforms {
             ),
             None => (frame.sky.fog_color, frame.distance * 0.9, frame.distance),
         };
-        let light = shadow_light(frame, &self.shadow);
-        let (shadow_projection, shadow_projection_inverse) = match self.shadow.fov {
-            Some(_) => {
-                let (_, projection) = shadow_camera(light, frame.camera, &self.shadow);
-                (projection, projection.inverse())
-            }
-            None => shadow_ortho(&self.shadow),
-        };
+        let (shadow_projection, shadow_projection_inverse) = shadow_projection(frame, &self.shadow);
         let (shadow_view, shadow_view_inverse) = shadow_model_view(frame, &self.shadow);
         let day_time = inputs.day_time.rem_euclid(24000) as i32;
         let world_day = inputs.day_time.div_euclid(24000);
@@ -943,7 +1054,8 @@ impl FrameUniforms {
                 // The camera is the eye in first person.
                 "eyePosition" => v3(frame.eye.as_vec3()),
                 "relativeEyePosition" => v3((frame.camera - frame.eye).as_vec3()),
-                "playerLookVector" | "playerBodyVector" => v3(look),
+                "playerLookVector" => v3(look),
+                "playerBodyVector" => v3(forward),
                 "firstPersonCamera" => Value::i(&[i32::from(frame.first_person)]),
                 "isRightHanded" => Value::i(&[i32::from(inputs.right_handed)]),
                 "is_on_ground" => Value::i(&[i32::from(inputs.on_ground)]),
@@ -976,7 +1088,7 @@ impl FrameUniforms {
                 "viewHeight" => Value::f(&[size[1] as f32]),
                 "aspectRatio" => Value::f(&[aspect]),
                 "near" => Value::f(&[0.05]),
-                // The chunk render distance, not the distant terrain's reach.
+                // The chunk render distance.
                 "far" => Value::f(&[frame.detail_distance]),
                 "rainStrength" => Value::f(&[inputs.rain]),
                 "wetness" => Value::f(&[self.wetness]),
@@ -1003,9 +1115,9 @@ impl FrameUniforms {
                 "blockEntityId" => Value::i(&[-1]),
                 "entityColor" => Value::f(&[0.0; 4]),
                 "isEyeInWater" => Value::i(&[inputs.eye_in]),
-                "blindness" => Value::f(&[inputs.blindness]),
-                "nightVision" => Value::f(&[frame.night_vision]),
-                "darknessFactor" => Value::f(&[frame.darkness.0]),
+                "blindness" => Value::f(&[inputs.view.blindness]),
+                "nightVision" => Value::f(&[inputs.view.night_vision]),
+                "darknessFactor" => Value::f(&[inputs.view.darkness]),
                 "darknessLightFactor" => Value::f(&[frame.darkness.1]),
                 "screenBrightness" => Value::f(&[inputs.brightness]),
                 "hideGUI" => Value::i(&[inputs.hide_gui as i32]),
@@ -1042,8 +1154,14 @@ impl FrameUniforms {
                 "cloudHeight" => Value::f(&[inputs.cloud_height]),
                 "cloudTime" => Value::f(&[inputs.cloud_time]),
                 "ambientLight" => Value::f(&[inputs.ambient_light]),
+                "bossBattle" => Value::i(&[inputs.boss_battle]),
                 // Iris 1.11.7 gave both the same value in every scene measured.
-                "playerMood" | "constantMood" => Value::f(&[inputs.mood]),
+                "playerMood" | "constantMood" => Value::f(&[inputs.view.mood]),
+                "sunriseHdr" => Value::i(&[i32::from(self.display.hdr)]),
+                "sunriseHeadroom" => Value::f(&[self.display.headroom]),
+                "sunrisePaperWhite" => Value::f(&[self.display.paper_white]),
+                "sunrisePeak" => Value::f(&[self.display.peak]),
+                "sunriseBlackLevel" => Value::f(&[self.display.black_level]),
                 // renderStage is NONE outside gbuffers draws.
                 _ => status_value(name, inputs).unwrap_or(Value::i(&[0])),
             }
@@ -1085,7 +1203,7 @@ impl FrameUniforms {
         self.values.truncate(NAMES.len());
         let values = &self.values;
         let builtin = |name: &str| {
-            let v = values.get(index(name)?)?;
+            let v = values.get(expression_index(name)?)?;
             let n = components(name);
             Some(match *v {
                 Value::F(f) => sunrise_shaders::Val::vector(&f.map(f64::from)[..n]),
@@ -1202,7 +1320,7 @@ fn components(name: &str) -> usize {
 /// What `name` gives custom uniforms before the first frame: zeros, at its size, so their
 /// shapes check out as on a frame (#9086).
 pub fn zero(name: &str) -> Option<sunrise_shaders::Val> {
-    index(name)?;
+    expression_index(name)?;
     Some(sunrise_shaders::Val::vector(&[0.0; 16][..components(name)]))
 }
 
@@ -1227,12 +1345,20 @@ const EXPRESSION_ONLY: [&str; 8] = [
     "is_wet",
 ];
 
+/// The position in [`NAMES`] of the value custom uniforms' expressions read as `name`: none for
+/// [`DISPLAY`].
+fn expression_index(name: &str) -> Option<usize> {
+    index(name).filter(|_| !DISPLAY.contains(&name))
+}
+
 /// The position in [`NAMES`] of the value a program reads as `name`, none for
-/// [`EXPRESSION_ONLY`]; `geometry`: the program draws the game's geometry (gbuffers, shadow),
-/// which reads its own fog mode and shape and no centre depth.
-pub fn index_in(name: &str, geometry: bool) -> Option<usize> {
+/// [`EXPRESSION_ONLY`], nor for [`DISPLAY`] unless `display` (the pack is served Sunrise's HDR
+/// extension); `geometry`: the program draws the game's geometry (gbuffers, shadow), which reads
+/// its own fog mode and shape and no centre depth.
+pub fn index_in(name: &str, geometry: bool, display: bool) -> Option<usize> {
     match name {
         n if EXPRESSION_ONLY.contains(&n) => None,
+        n if !display && DISPLAY.contains(&n) => None,
         "fogMode" if geometry => index(GBUFFERS_FOG_MODE),
         "fogShape" if geometry => index(GBUFFERS_FOG_SHAPE),
         "centerDepthSmooth" if geometry => index(GBUFFERS_CENTER_DEPTH),
@@ -1983,7 +2109,10 @@ pub(super) mod initial_history_tests {
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
             rain: 0.75,
-            eye_light: [3, 14],
+            view: ViewEntity {
+                eye_light: [3, 14],
+                ..Default::default()
+            },
             ..Default::default()
         };
         u.update(&f, &input, [800, 450]);
@@ -1993,7 +2122,7 @@ pub(super) mod initial_history_tests {
             _ => panic!("integer uniform expected"),
         }
         input.rain = 0.0;
-        input.eye_light = [0, 0];
+        input.view.eye_light = [0, 0];
         u.update(&f, &input, [800, 450]);
         assert!(float(&u, "wetness")[0] > 0.0);
         assert!(u.eye_smooth.iter().all(|v| *v > 0.0));
@@ -2004,8 +2133,7 @@ pub(super) mod initial_history_tests {
     #[ignore = "requires a host GPU; run with --ignored --nocapture"]
     fn core_matrix_inputs_render_provider_values() {
         let _gpu = crate::test_gpu::lock();
-        let instance = crate::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let adapter = crate::test_gpu::adapter().unwrap();
         eprintln!("Core matrix GPU: {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
@@ -2081,8 +2209,7 @@ pub(super) mod initial_history_tests {
     #[ignore = "daily"]
     fn core_normal_matrix_renders_the_view_rotation() {
         let _gpu = crate::test_gpu::lock();
-        let instance = crate::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let adapter = crate::test_gpu::adapter().unwrap();
         eprintln!("Normal matrix GPU: {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
@@ -2151,6 +2278,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             &preprocess(&pack, "gbuffers_line.fsh", &macros),
             Target::Buffers,
             &GbuffersInputs::default(),
+            naga::front::glsl::InterfaceLimits::WGPU_DEFAULT,
         )
         .unwrap();
         let mut bytes = vec![0; program.interface.uniform_size as usize];
@@ -2324,7 +2452,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
     fn programs_that_draw_geometry_read_their_own_fog_and_centre_depth() {
         let mut u = FrameUniforms::default();
         u.update(&test_frame(), &PackInputs::default(), [800, 450]);
-        let at = |name, geometry| index_in(name, geometry).unwrap();
+        let at = |name, geometry| index_in(name, geometry, false).unwrap();
         assert_eq!(int(&u, at("fogMode", true)), 9729);
         assert_eq!(int(&u, at("fogShape", true)), 1);
         assert_eq!(int(&u, at("fogMode", false)), 0);
@@ -2361,13 +2489,16 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             });
         };
         let mut input = PackInputs {
-            eye_light: [0, 15],
+            view: ViewEntity {
+                eye_light: [0, 15],
+                ..Default::default()
+            },
             frame_timing: Some(FrameTiming::nth(1, 0.0)),
             ..Default::default()
         };
         u.center_depth_raw = Some(1.0);
         u.update(&f, &input, [800, 450]);
-        input.eye_light = [0, 0];
+        input.view.eye_light = [0, 0];
         u.center_depth_raw = Some(0.0);
         after(&mut input, 0.1);
         u.update(&f, &input, [800, 450]);
@@ -2430,13 +2561,16 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         let f = test_frame();
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
-            eye_light: [0, 15],
+            view: ViewEntity {
+                eye_light: [0, 15],
+                ..Default::default()
+            },
             still_ticks: Some(47_811),
             ..Default::default()
         };
         u.center_depth_raw = Some(1.0);
         u.update(&f, &input, [800, 450]);
-        input.eye_light = [0, 0];
+        input.view.eye_light = [0, 0];
         input.rain = 1.0;
         u.center_depth_raw = Some(0.0);
         u.last = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
@@ -2498,7 +2632,10 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
             rain: 1.0,
-            eye_light: [0, 15],
+            view: ViewEntity {
+                eye_light: [0, 15],
+                ..Default::default()
+            },
             still_ticks: Some(47_811),
             frame_timing: Some(FrameTiming::nth(1, 1000.0)),
             ..Default::default()
@@ -2506,7 +2643,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         u.center_depth_raw = Some(1.0);
         u.update(&f, &input, [800, 450]);
         input.rain = 0.0;
-        input.eye_light = [0, 0];
+        input.view.eye_light = [0, 0];
         u.center_depth_raw = Some(0.0);
         // A second each: eyeBrightnessSmooth halves (1 s half-life),
         // centerDepthSmooth halves ten times (0.1 s), wetness falls by 0.5^(1/20) (20 s).
@@ -2522,6 +2659,103 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             }
             assert_eq!(float(&u, "centerDepthSmooth")[0], depth);
             assert!((float(&u, "wetness")[0] - wetness).abs() < 1e-6);
+        }
+    }
+
+    /// Sunrise's display uniforms (#5827 step 3) bind only in a pack served Sunrise's HDR
+    /// extension; nothing else a program reads changes with it.
+    #[test]
+    fn display_uniforms_bind_only_where_served() {
+        for geometry in [false, true] {
+            for name in DISPLAY {
+                assert!(index(name).is_some(), "{name} is one of NAMES");
+                assert_eq!(index_in(name, geometry, false), None, "{name} not served");
+                assert_eq!(index_in(name, geometry, true), index(name), "{name} served");
+            }
+            for name in NAMES.iter().filter(|n| !DISPLAY.contains(n)) {
+                assert_eq!(
+                    index_in(name, geometry, true),
+                    index_in(name, geometry, false),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// Each display uniform holds its own field of the frame's `Display`, as the type a program
+    /// declares it with: `sunriseHdr` an int, the others floats.
+    #[test]
+    fn display_uniforms_hold_the_frames_display() {
+        let mut u = FrameUniforms::default();
+        let f = test_frame();
+        let read = |u: &FrameUniforms| {
+            let at = |name| index(name).unwrap();
+            (
+                int(u, at("sunriseHdr")),
+                [
+                    float(u, "sunriseHeadroom")[0],
+                    float(u, "sunrisePaperWhite")[0],
+                    float(u, "sunrisePeak")[0],
+                    float(u, "sunriseBlackLevel")[0],
+                ],
+            )
+        };
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(read(&u), (0, [1.0, 80.0, 80.0, 0.0]), "SDR until set");
+        u.display = Display {
+            hdr: true,
+            headroom: 4.5,
+            paper_white: 250.0,
+            peak: 1125.0,
+            black_level: 0.25,
+        };
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(read(&u), (1, [4.5, 250.0, 1125.0, 0.25]));
+        u.display = Display::SDR;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(read(&u), (0, [1.0, 80.0, 80.0, 0.0]), "follows each frame");
+        let value = |name| u.values[index(name).unwrap()];
+        for (name, ty, kept) in [
+            ("sunriseHdr", "int", true),
+            ("sunriseHdr", "bool", true),
+            ("sunriseHdr", "float", false),
+            ("sunriseHeadroom", "float", true),
+            ("sunriseHeadroom", "int", false),
+            ("sunrisePeak", "vec2", false),
+        ] {
+            assert_eq!(value(name).read_as(name, ty), kept, "{name} as {ty}");
+        }
+    }
+
+    /// Custom uniforms' expressions read no display uniform, before the first frame or on one:
+    /// one that names it finds no such name, as before the extension.
+    #[test]
+    fn custom_expressions_read_no_display_uniform() {
+        for name in DISPLAY {
+            assert!(zero(name).is_none(), "{name}");
+            let properties = sunrise_shaders::Properties::parse(
+                &format!("uniform.float.a = {name}\nuniform.float.b = frameTime\n"),
+                &sunrise_shaders::Macros::standard(),
+            );
+            let mut custom = sunrise_shaders::Custom::parse(&properties);
+            custom.eval(0.0, &zero);
+            assert_eq!(custom.notes.len(), 1, "{name}: {:?}", custom.notes);
+            let mut u = FrameUniforms {
+                display: Display {
+                    hdr: true,
+                    headroom: 4.5,
+                    paper_white: 250.0,
+                    peak: 1125.0,
+                    black_level: 0.25,
+                },
+                ..Default::default()
+            };
+            u.update(&test_frame(), &PackInputs::default(), [800, 450]);
+            u.eval_custom(&mut custom);
+            assert!(
+                matches!(u.values[NAMES.len()], Value::F(v) if v[0] == 0.0),
+                "{name} reads nothing"
+            );
         }
     }
 
@@ -2632,8 +2866,8 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             "is_wet",
         ] {
             assert!(index(name).is_some(), "{name} reaches custom uniforms");
-            assert_eq!(index_in(name, false), None, "{name}");
-            assert_eq!(index_in(name, true), None, "{name}");
+            assert_eq!(index_in(name, false, false), None, "{name}");
+            assert_eq!(index_in(name, true, false), None, "{name}");
         }
         for name in [
             "is_burning",
@@ -2643,7 +2877,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             "is_sneaking",
             "is_sprinting",
         ] {
-            assert_eq!(index_in(name, false), index(name), "{name}");
+            assert_eq!(index_in(name, false, false), index(name), "{name}");
             assert!(index(name).is_some(), "{name}");
         }
     }
@@ -2729,7 +2963,10 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         };
         let mut inputs = PackInputs {
             rain: 1.0,
-            eye_light: [15, 15],
+            view: ViewEntity {
+                eye_light: [15, 15],
+                ..Default::default()
+            },
             frame_timing: Some(FrameTiming {
                 counter: 800,
                 elapsed: 99.0,
@@ -2742,7 +2979,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         f.camera = glam::DVec3::new(7.0, 12.0, -30.0);
         f.yaw = 77.0;
         inputs.rain = 0.25;
-        inputs.eye_light = [3, 8];
+        inputs.view.eye_light = [3, 8];
         inputs.frame_timing = None;
         uniforms.reset_history();
         uniforms.update(&f, &inputs, [16, 16]);
@@ -2772,6 +3009,52 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         }
     }
 
+    /// #3948: the uniforms tied to the view read the camera entity's values, not the lightmap's
+    /// night vision and darkness nor the local player's blindness and light at the camera, while
+    /// `darknessLightFactor` keeps the lightmap's. A camera entity that isn't living looks
+    /// nowhere; its body vector stays.
+    #[test]
+    fn the_view_uniforms_read_the_camera_entity() {
+        let mut frame = test_frame();
+        frame.pitch = 0.0;
+        frame.night_vision = 0.25;
+        frame.darkness = (0.5, 0.125);
+        let mut input = PackInputs {
+            blindness: 1.0,
+            eye_light: [3, 14],
+            view: ViewEntity {
+                living: true,
+                blindness: 0.0,
+                night_vision: 0.75,
+                darkness: 0.375,
+                mood: 0.0,
+                eye_light: [12, 5],
+            },
+            ..Default::default()
+        };
+        let mut u = FrameUniforms::default();
+        u.update(&frame, &input, [800, 450]);
+        assert_eq!(float(&u, "blindness")[0], 0.0);
+        assert_eq!(float(&u, "nightVision")[0], 0.75);
+        assert_eq!(float(&u, "darknessFactor")[0], 0.375);
+        assert_eq!(float(&u, "darknessLightFactor")[0], 0.125);
+        let ints = |u: &FrameUniforms, name: &str| match u.values[index(name).unwrap()] {
+            Value::I(v) => v,
+            _ => panic!("integer uniform expected"),
+        };
+        assert_eq!(&ints(&u, "eyeBrightness")[..2], &[192, 80]);
+        assert_eq!(&ints(&u, "eyeBrightnessSmooth")[..2], &[192, 80]);
+        assert_eq!(&float(&u, "playerLookVector")[..3], &[0.0, 0.0, 1.0]);
+        assert_eq!(&float(&u, "playerBodyVector")[..3], &[0.0, 0.0, 1.0]);
+
+        input.view.living = false;
+        input.view.blindness = 1.0;
+        u.update(&frame, &input, [800, 450]);
+        assert_eq!(float(&u, "blindness")[0], 1.0);
+        assert_eq!(&float(&u, "playerLookVector")[..3], &[0.0, 0.0, 0.0]);
+        assert_eq!(&float(&u, "playerBodyVector")[..3], &[0.0, 0.0, 1.0]);
+    }
+
     /// Iris 1.11.7 (probe pack): `ambientLight` is the dimension type's (0.1 in the Nether,
     /// 0.25 in the End), and `playerMood` and `constantMood` both the cave mood.
     #[test]
@@ -2779,7 +3062,10 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
         let mut u = FrameUniforms::default();
         let input = PackInputs {
             ambient_light: 0.25,
-            mood: 0.0235,
+            view: ViewEntity {
+                mood: 0.0235,
+                ..Default::default()
+            },
             ..Default::default()
         };
         u.update(&test_frame(), &input, [800, 450]);
@@ -2793,6 +3079,7 @@ in vec3 result; out vec4 color; void main() { color = vec4(result, 1.0); }",
             camera: glam::DVec3::new(0.5, 100.0, 0.5),
             yaw: 0.0,
             pitch: 10.0,
+            roll: 0.0,
             fov_degrees: 85.0,
             eye: glam::DVec3::ZERO,
             eye_rotation: [0.0; 2],
@@ -2879,6 +3166,9 @@ fn dynamic_light_index(name: &str) -> Option<usize> {
     (k < sunrise_render_core::MAX_DYNAMIC_LIGHTS).then_some(k)
 }
 
+#[cfg(test)]
+#[path = "pack_uniforms/boss_battle_test.rs"]
+mod boss_battle_test;
 #[cfg(test)]
 #[path = "pack_uniforms/ftransform_test.rs"]
 mod ftransform_test;

@@ -4,14 +4,14 @@
 
 pub mod joml;
 pub mod pack_atlas;
-pub mod pack_center_depth;
+pub(crate) mod pack_center_depth;
 pub mod pack_draw;
 pub mod pack_entities;
 pub mod pack_hand;
 pub mod pack_images;
 pub mod pack_lines;
 pub mod pack_post;
-pub mod pack_shadow;
+pub(crate) mod pack_shadow;
 pub mod pack_sky;
 pub mod pack_textures;
 pub mod pack_timing;
@@ -33,5 +33,6 @@ pub enum CelestialBody {
     EndFlash,
 }
 
-#[cfg(test)]
-pub(crate) mod test_gpu;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_gpu;

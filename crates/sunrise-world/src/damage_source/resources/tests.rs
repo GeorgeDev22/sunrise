@@ -124,10 +124,20 @@ fn reload_retains_tags_only_when_no_damage_tag_binds() {
     let tag = "minecraft:bypasses_armor";
     assert!(opened.in_tag(fall, tag));
 
-    let rejected = [file(
-        "tags/minecraft:damage_type/bypasses_armor",
-        json!({"replace":true,"values":["demo:missing"]}),
-    )];
+    let rejected = [
+        file(
+            "tags/minecraft:damage_type/bypasses_armor",
+            json!({"replace":true,"values":["demo:missing"]}),
+        ),
+        file(
+            "tags/neoforge:damage_type/is_poison",
+            json!({"replace":true,"values":["demo:missing"]}),
+        ),
+        file(
+            "tags/neoforge:damage_type/no_flinch",
+            json!({"replace":true,"values":["demo:missing"]}),
+        ),
+    ];
     let overlay = PackOverlay::new(&rejected);
     let reloaded = opened.reload_tags(&fixture.0, &overlay).unwrap();
     assert!(reloaded.in_tag(fall, tag));
@@ -222,6 +232,36 @@ fn invalid_top_definition_refuses_the_snapshot_without_mutating_base() {
 }
 
 #[test]
+fn an_overflowing_exhaustion_decodes_to_infinity_at_world_load() {
+    let f = Fixture::new();
+    let base = Catalog::load(&f.0, &PackOverlay::NONE).unwrap();
+    // json! cannot hold 1e400; write the literal as a pack would.
+    let files = [(
+        "damage_type/demo:heat".to_owned(),
+        vec![br#"{"message_id":"heat","scaling":"never","exhaustion":1e400}"#.to_vec()],
+    )];
+    let packed = base.with_packs(&f.0, &PackOverlay::new(&files)).unwrap();
+    let heat = packed.definition(packed.id("demo:heat").unwrap()).unwrap();
+    assert_eq!(heat.exhaustion, f32::INFINITY);
+    assert_eq!(heat.message_id, "heat");
+}
+
+#[test]
+fn conditions_still_skip_a_definition_with_an_overflowing_number() {
+    let f = Fixture::new();
+    let base = Catalog::load(&f.0, &PackOverlay::NONE).unwrap();
+    let files = [(
+        "damage_type/demo:heat".to_owned(),
+        vec![
+            br#"{"neoforge:conditions":[{"type":"neoforge:never"}],"message_id":"heat","scaling":"never","exhaustion":1e400}"#
+                .to_vec(),
+        ],
+    )];
+    let packed = base.with_packs(&f.0, &PackOverlay::new(&files)).unwrap();
+    assert!(packed.id("demo:heat").is_none());
+}
+
+#[test]
 fn conditions_skip_winning_definitions_before_decode_but_not_tag_layers() {
     let f = Fixture::new();
     f.write("data/demo/damage_type/heat.json", definition("root"));
@@ -250,13 +290,13 @@ fn conditions_skip_winning_definitions_before_decode_but_not_tag_layers() {
     assert!(catalog.id("demo:heat").is_none());
     // Definitions obey conditions; tags ignore them, including replace.
     assert_eq!(
-        catalog.tags["minecraft:bypasses_armor"],
-        std::collections::BTreeSet::from([catalog.id("minecraft:starve").unwrap()])
+        catalog
+            .tag_members("minecraft:bypasses_armor")
+            .collect::<Vec<_>>(),
+        ["minecraft:starve"]
     );
-    assert_eq!(
-        catalog.tags.get("demo:absent"),
-        Some(&std::collections::BTreeSet::new())
-    );
+    assert!(catalog.tags().any(|tag| tag == "demo:absent"));
+    assert_eq!(catalog.tag_members("demo:absent").count(), 0);
 }
 
 #[test]

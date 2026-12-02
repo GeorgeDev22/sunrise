@@ -7,21 +7,88 @@
 //! (crate::auth): the login joins the server through the session service and
 //! encrypts the connection (ClientHandshakePacketListenerImpl.handleHello).
 use crate::auth::AuthSession;
+mod client_inbox;
+
+#[cfg(test)]
+mod client_payload_test_support {
+    use crate::raw_payloads::connection::record_overhead;
+    use crate::raw_payloads::{Side, Transport};
+    use mod_api::{
+        Hooks, IPayloadContext, IPayloadHandler, ModEntry, PayloadBytes, PayloadId, Registrar,
+    };
+    use std::sync::Arc;
+    pub(super) const CHANNEL: &str = "raw_hub_probe:message";
+    struct Probe;
+    impl IPayloadHandler for Probe {
+        fn handle(
+            &self,
+            _: PayloadBytes,
+            _: &mut dyn IPayloadContext,
+        ) -> Result<(), mod_api::PayloadHandleError> {
+            Ok(())
+        }
+    }
+    #[mod_api::__subscriptions]
+    impl Hooks for Probe {
+        fn register(&self, registrar: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+            registrar
+                .payload_handlers()
+                .registrar("1")
+                .play_to_server(PayloadId(CHANNEL.into()), Arc::new(Probe));
+        }
+    }
+    pub(super) fn with_peer<R>(run: impl FnOnce(Arc<Transport>) -> R) -> R {
+        mod_platform::testing::with_mods(
+            vec![ModEntry::new("raw_hub_probe", Box::new(Probe))].into(),
+            || {
+                mod_platform::__private::part_tests::install_parts_fixture(
+                    mod_api::__private::mods(),
+                )
+                .unwrap();
+                let transport = Transport::capture(Side::Server, record_overhead(&[])).unwrap();
+                assert!(
+                    transport.local.owns(CHANNEL),
+                    "fixture declaration was not installed"
+                );
+                transport
+                    .accept(transport.local.manifest.entries())
+                    .unwrap();
+                transport.finish_configuration().unwrap();
+                run(transport)
+            },
+        )
+    }
+    pub(super) fn with_client<R>(run: impl FnOnce(Arc<Transport>) -> R) -> R {
+        mod_platform::testing::with_mods(
+            vec![ModEntry::new("raw_hub_probe", Box::new(Probe))].into(),
+            || {
+                mod_platform::__private::part_tests::install_parts_fixture(
+                    mod_api::__private::mods(),
+                )
+                .unwrap();
+                run(Transport::capture(Side::Client, record_overhead(&[])).unwrap())
+            },
+        )
+    }
+}
+pub use client_inbox::{ClientTask, ClientTasks};
+#[cfg(test)]
+#[path = "net/bundle_tests.rs"]
+mod bundle_tests;
 mod configuration;
 pub use configuration::ConfigurationTask;
 use configuration::{Action as ConfigurationAction, Configuration};
 mod held_packets;
-pub mod ingress;
+pub use crate::raw_payloads::ingress;
 mod known_packs;
 mod play_bundle;
 use known_packs::{fill_known_entries, select_known_packs};
-pub use play_bundle::{BundleStep, CompletedBundle};
+pub use play_bundle::{BundleMember, BundleStep, CompletedBundle};
 #[cfg(test)]
 #[path = "net/mod_packet_tests.rs"]
 mod mod_packet_tests;
-pub(crate) mod queued_writer;
-use queued_writer::QueuedWriter;
-pub use queued_writer::{PreparedPacket, PreparedPayload};
+use crate::raw_payloads::queued_writer::{PrepareRefusal, QueuedWriter, SendFailure};
+pub use crate::raw_payloads::queued_writer::{PreparedPacket, PreparedPayload};
 #[cfg(test)]
 use std::sync::mpsc::channel;
 use std::{
@@ -35,13 +102,15 @@ use std::{
 };
 use sunrise_protocol::{
     PROTOCOL_VERSION,
+    buf::Reader,
     connection::{ConnReader, Connection, Counters},
     crypto::{generate_secret, offline_uuid, server_hash},
+    item::{Names, NoNames},
     packets::{Empty, configuration as cfg, handshake, login, play},
     registry::Dynamic,
     rsa::RsaPublicKey,
     servers::parse_address,
-    text::{Language, plain, translatable},
+    text::{Language, plain, plain_with, translatable},
 };
 use {
     sunrise_core::nbt::{JavaString, Tag},
@@ -56,8 +125,7 @@ use sunrise_hooks::tunnel;
 /// connection (`TransferState`), so a proxy's backend switch keeps them.
 pub type Cookies = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-/// A recording of the session's packets: the tap a replay recorder plugs into. Replay recording is a
-/// platform feature (docs/layers.md, "Controllers, replays and UI pages"); the engine only
+/// A recording of the session's packets. The engine only
 /// hands it the packets: the network thread what it receives, the game thread what the client makes for
 /// the recording itself (its own movement, pose and swings).
 pub trait PacketRecorder: Send {
@@ -104,13 +172,13 @@ pub enum Event {
     QuietCommands,
     /// The server supports private custom recipe-book synchronization.
     CustomBooks,
-    /// The server samples far terrain for this client (`lod_net`).
-    FarTerrain(crate::lod_net::Offer),
     /// ClientConfigurationPacketListenerImpl.handleEnabledFeatures.
     Features(Vec<String>),
     /// Configuration finished: the play state begins with these registries.
     Joined {
         registries: Arc<Dynamic>,
+        datapacks: crate::datapack_net::Receiver,
+        custom_registries: crate::custom_registry_net::SyncedCustomRegistries,
         uuid: u128,
         name: String,
     },
@@ -119,9 +187,11 @@ pub enum Event {
     ObservePacket(Box<play::Clientbound>),
     /// A completed vanilla bundle, charged as one ingress record.
     Bundle(Box<CompletedBundle>),
+    /// Attachment sync decoded at ingress, with the original bytes for `client_packet`.
+    AttachmentSync(Box<sunrise_protocol::attachment_sync::StagedMessage>),
     /// An application payload or scheduled work, to run in a main transaction.
     RawPayload(Box<crate::raw_payloads::Incoming>),
-    /// A packet that failed to decode (skipped, like vanilla's skippable packets).
+    /// A standalone play packet that failed to decode and was skipped.
     DecodeError(String),
     /// The server sent us back to configuration (`ClientboundStartConfigurationPacket`):
     /// the game shows `ServerReconfigScreen` until the server logs it in again.
@@ -133,7 +203,11 @@ pub enum Event {
     /// Configuration finish commits the ACK and Play phase on main.
     FinishConfiguration(Box<configuration::FinishConfiguration>),
     /// The server sent us back to configuration and finished it again.
-    Reconfigured(Arc<Dynamic>),
+    Reconfigured {
+        registries: Arc<Dynamic>,
+        datapacks: crate::datapack_net::Receiver,
+        custom_registries: crate::custom_registry_net::SyncedCustomRegistries,
+    },
     /// ClientboundResourcePackPushPacket, in configuration or in play.
     PackPush(cfg::ResourcePackPush),
     /// ClientboundResourcePackPopPacket: one pack, or every pack.
@@ -155,9 +229,15 @@ pub enum Event {
     /// `ClientboundServerLinksPacket`: the links the pause menu's "Server
     /// Links..." lists (ClientCommonPacketListenerImpl.handleServerLinks).
     ServerLinks(Vec<cfg::ServerLink>),
+    /// `ClientboundCustomReportDetailsPacket`: what the server adds to this client's reports
+    /// (ClientCommonPacketListenerImpl.handleCustomReportDetails).
+    CustomReportDetails(Vec<(String, String)>),
     /// The connection ended. `from_server`: the server gave the reason (or
     /// the connection was refused for good), rather than the connection
-    /// failing.
+    /// failing. `after_login`: the protocol already left handshake/login for
+    /// configuration or play (`ClientCommonPacketListenerImpl.onDisconnect`,
+    /// which calls `Minecraft.disconnect`), rather than failing in
+    /// `ConnectScreen` or `ClientHandshakePacketListenerImpl`.
     Disconnected {
         reason: String,
         /// The reason's translation key, when it had one.
@@ -167,6 +247,7 @@ pub enum Event {
         /// (`ClientCommonPacketListenerImpl.createDisconnectionInfo`'s cause):
         /// the game writes its disconnect report.
         fault: Option<String>,
+        after_login: bool,
     },
 }
 
@@ -182,6 +263,7 @@ impl Event {
         match self {
             Self::Packet(_)
             | Self::ObservePacket(_)
+            | Self::AttachmentSync(_)
             | Self::RawPayload(_)
             | Self::Brand(_)
             | Self::PackPush(_)
@@ -190,6 +272,7 @@ impl Event {
             | Self::ClearDialog
             | Self::CodeOfConduct(_)
             | Self::ServerLinks(_)
+            | Self::CustomReportDetails(_)
             | Self::Reconfiguring(_)
             | Self::FinishConfiguration(_) => true,
             Self::Bundle(_)
@@ -198,14 +281,19 @@ impl Event {
             | Self::Transfer(_)
             | Self::Status(_)
             | Self::Joined { .. }
-            | Self::Reconfigured(_)
+            | Self::Reconfigured { .. }
             | Self::Features(_)
-            | Self::FarTerrain(_)
             | Self::CustomBooks
             | Self::QuietCommands
             | Self::DecodeError(_)
             | Self::Disconnected { .. } => false,
         }
+    }
+
+    /// Decode the engine payload at the play ingress boundary, before applying it.
+    pub fn decode_attachment_sync(payload: cfg::CustomPayload) -> sunrise_protocol::Result<Self> {
+        let message = sunrise_protocol::attachment_sync::decode_staged(payload)?;
+        Ok(Self::AttachmentSync(Box::new(message)))
     }
 
     // Layout-derived allowance for a frozen receiving vector, actor backlog,
@@ -230,41 +318,157 @@ impl Event {
             Self::Configuration(task) => task.owned_bytes(),
             Self::Cookie(task) => size_of::<CookieTask>() + task.cookie.owned_bytes(),
             Self::QuietCommands | Self::CustomBooks | Self::ClearDialog | Self::PackPop(_) => 0,
-            Self::FarTerrain(crate::lod_net::Offer {
-                distance: _,
-                in_flight: _,
-                per_second: _,
-            }) => 0,
             Self::Features(values) => values.owned_heap_bytes(),
             // configure only inserts/replaces before freezing these snapshots.
             Self::Joined {
                 registries,
-                uuid: _,
+                datapacks,
+                custom_registries,
                 name,
-            } => dynamic(registries).saturating_add(name.capacity()),
-            Self::Reconfigured(registries) => dynamic(registries),
+                ..
+            } => dynamic(registries)
+                .saturating_add(datapacks.owned_heap_bytes())
+                .saturating_add(custom_registries.owned_heap_bytes())
+                .saturating_add(name.capacity()),
+            Self::Reconfigured {
+                registries,
+                datapacks,
+                custom_registries,
+            } => dynamic(registries)
+                .saturating_add(datapacks.owned_heap_bytes())
+                .saturating_add(custom_registries.owned_heap_bytes()),
             Self::Packet(packet) | Self::ObservePacket(packet) => {
                 size_of::<play::Clientbound>() + packet.owned_heap_bytes()
             }
             Self::RawPayload(incoming) => size_of::<crate::raw_payloads::Incoming>()
                 .saturating_add(incoming.owned_heap_bytes()),
+            Self::AttachmentSync(message) => {
+                size_of_val(&**message).saturating_add(message.owned_heap_bytes())
+            }
             Self::PackPush(packet) => packet.owned_heap_bytes(),
             Self::ShowDialog { dialog, registries } => dialog
                 .owned_heap_bytes()
                 .saturating_add(dynamic(registries)),
             Self::Transfer(task) => size_of::<TransferTask>() + task.packet.host.capacity(),
             Self::ServerLinks(links) => links.owned_heap_bytes(),
+            Self::CustomReportDetails(details) => details.owned_heap_bytes(),
             Self::Disconnected {
                 reason,
                 key,
                 from_server: _,
                 fault,
+                after_login: _,
             } => reason
                 .capacity()
                 .saturating_add(key.owned_heap_bytes())
                 .saturating_add(fault.owned_heap_bytes()),
         };
         owned.saturating_add(Self::INGRESS_RECORD_OVERHEAD)
+    }
+}
+
+/// Staging margin for the client's ordered event union and its delivery record.
+pub(crate) const PAYLOAD_RECORD_OVERHEAD: usize =
+    crate::raw_payloads::connection::record_overhead(&[std::mem::size_of::<Event>()]);
+
+/// A client session's payload output: the queued writer and its ordered event
+/// stream, in the raw-payload rules' terms.
+pub(crate) struct PayloadOutput {
+    writer: Arc<Mutex<Option<QueuedWriter>>>,
+    configuring: Arc<AtomicBool>,
+    transport: Arc<crate::raw_payloads::Transport>,
+    events: ingress::Producer<Event>,
+}
+impl crate::raw_payloads::Output for PayloadOutput {
+    fn transport(&self) -> &Arc<crate::raw_payloads::Transport> {
+        &self.transport
+    }
+    fn side(&self) -> crate::raw_payloads::Side {
+        crate::raw_payloads::Side::Client
+    }
+    fn admit(
+        &self,
+        phase: sunrise_protocol::payload_negotiation::Phase,
+        id: &mod_api::PayloadId,
+    ) -> Result<Box<dyn crate::raw_payloads::Admission>, mod_api::PayloadSendError> {
+        if self.configuring.load(Ordering::Acquire)
+            != (phase == sunrise_protocol::payload_negotiation::Phase::Configuration)
+        {
+            return Err(mod_api::PayloadSendError::WrongProtocol(id.clone()));
+        }
+        let writer = self.writer.lock().unwrap().as_ref().cloned();
+        Ok(Box::new(WriterAdmission(
+            writer.ok_or(mod_api::PayloadSendError::Disconnected)?,
+        )))
+    }
+    fn disconnect(&self, reason: &crate::text::Text) {
+        let writer = self.writer.lock().unwrap();
+        let _ = self.events.send_terminal(Event::Disconnected {
+            reason: reason.plain(),
+            key: None,
+            from_server: false,
+            fault: None,
+            after_login: true,
+        });
+        if let Some(writer) = writer.as_ref() {
+            if self.configuring.load(Ordering::Acquire) {
+                writer.shutdown();
+            } else {
+                writer.close_after_pending();
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-payload-probe"))]
+    fn diagnostics(&self) -> Box<dyn Fn() -> String + Send + Sync> {
+        let writer = Arc::downgrade(&self.writer);
+        Box::new(move || {
+            let Some(writer) = writer.upgrade() else {
+                return "writer handle owner dropped".into();
+            };
+            match writer.try_lock() {
+                Ok(w) => {
+                    let current = w.clone();
+                    drop(w);
+                    current
+                        .map(|w| w.diagnostics())
+                        .unwrap_or_else(|| "writer absent".into())
+                }
+                Err(_) => "writer handle busy/poisoned".into(),
+            }
+        })
+    }
+}
+/// One captured client writer: preflight and the reservation use the same one.
+struct WriterAdmission(QueuedWriter);
+impl crate::raw_payloads::Admission for WriterAdmission {
+    fn framing(&self) -> sunrise_protocol::connection::Framing {
+        self.0.framing()
+    }
+    fn capacity(&self) -> usize {
+        self.0.payload_capacity()
+    }
+    fn accepts_packets(&self) -> bool {
+        self.0.accepts_packets()
+    }
+    fn prepare(
+        self: Box<Self>,
+        body: Vec<u8>,
+        id: &mod_api::PayloadId,
+    ) -> Result<Box<dyn crate::raw_payloads::PreparedSend>, mod_api::PayloadSendError> {
+        self.0
+            .prepare_payload(body, id)
+            .map(|prepared| Box::new(prepared) as Box<dyn crate::raw_payloads::PreparedSend>)
+    }
+}
+impl crate::raw_payloads::ClientEvent for Event {
+    fn raw_payload(incoming: crate::raw_payloads::Incoming) -> Self {
+        Self::RawPayload(Box::new(incoming))
+    }
+    fn into_raw_payload(self) -> crate::raw_payloads::Incoming {
+        let Self::RawPayload(incoming) = self else {
+            unreachable!("only a raw payload event is taken back")
+        };
+        *incoming
     }
 }
 
@@ -284,15 +488,15 @@ pub struct Session {
     pub cookies: Cookies,
     /// SUNRISE_NET_DEBUG=1 logs every packet sent from the game thread.
     debug: bool,
-    /// The far terrain requests waiting for the server (`lod_net`).
-    far: Arc<crate::lod_net::Inbox>,
     /// The recording running, if any.
     recorder: RecorderSlot,
     pings: PingSamples,
     /// This connection's number, new for each one ([`Session::serial`]).
     serial: u64,
-    /// Joined from the LAN list (`ServerData.Type.LAN`).
-    lan: bool,
+    /// The one payload output this session shares with every endpoint it hands out.
+    payload_output: std::sync::OnceLock<Arc<dyn crate::raw_payloads::Output>>,
+    /// `Connection.isMemoryConnection`: joined through memory (a world's own server), not a socket.
+    memory: bool,
 }
 /// The next [`Session::serial`].
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -301,30 +505,66 @@ fn next_serial() -> u64 {
 }
 use std::path::PathBuf;
 
+/// Mod-declared network inventories and client decode bounds captured for a client session:
+/// synced custom registries, synced data maps, and the receiving client's active block-state
+/// registry size. Production callers pass [`Self::installed`] with
+/// [`Self::with_block_state_count`]; loopback tests pass their own inventories.
+#[derive(Clone, Debug, Default)]
+pub struct LocalInventory {
+    pub custom_registries: crate::custom_registry_net::LocalRegistries,
+    pub data_maps: crate::data_map_net::LocalDataMaps,
+    pub block_state_count: Option<usize>,
+}
+
+impl LocalInventory {
+    /// Snapshot this process's installed custom registries and synced data maps.
+    pub fn installed() -> Self {
+        Self {
+            custom_registries: crate::custom_registry_net::LocalRegistries::installed(),
+            data_maps: crate::data_map_net::LocalDataMaps::installed(),
+            block_state_count: None,
+        }
+    }
+
+    /// Attach the receiving client's active `Block.BLOCK_STATE_REGISTRY` entry count.
+    pub fn with_block_state_count(mut self, count: usize) -> Self {
+        self.block_state_count = Some(count);
+        self
+    }
+}
+
+struct StartRequest<'a> {
+    address: &'a str,
+    name: &'a str,
+    auth: Option<Arc<AuthSession>>,
+    info: cfg::ClientInformation,
+    lang: Arc<Language>,
+    local: Option<sunrise_protocol::connection::Pipe>,
+    transfer_from: Option<Cookies>,
+    resources: Arc<ItemData>,
+    reports: Arc<crate::chunk_io::Reports>,
+    inventory: LocalInventory,
+    lan: bool,
+}
+
 impl Session {
-    /// A number of its own for each connection, never 0: entity ids are per connection, so what
-    /// is kept by id goes when it changes.
-    /// `PacketListener.fillCrashReport`'s connection details: `Protocol`, `Flow`, `Is Local`
-    /// and `Server type` (`<none>` for a world's own server, which has no `ServerData`).
+    /// `PacketListener.fillCrashReport`'s `Protocol` and `Flow`, and
+    /// `fillListenerSpecificCrashDetails`' `Is Local` (`Connection.isMemoryConnection`). The game
+    /// adds `Server type` and `Server brand`, which it knows.
     pub fn crash_details(&self) -> Vec<(String, String)> {
-        let local = self.address == "local";
         let protocol = if self.configuring.load(Ordering::Acquire) {
             "configuration"
         } else {
             "play"
         };
-        let server_type = match (local, self.lan) {
-            (true, _) => "<none>",
-            (false, true) => "LAN",
-            (false, false) => "OTHER",
-        };
         vec![
             ("Protocol".into(), protocol.into()),
             ("Flow".into(), "CLIENTBOUND".into()),
-            ("Is Local".into(), local.to_string()),
-            ("Server type".into(), server_type.into()),
+            ("Is Local".into(), self.memory.to_string()),
         ]
     }
+    /// A number of its own for each connection, never 0: entity ids are per connection, so what
+    /// is kept by id goes when it changes.
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -336,10 +576,22 @@ impl Session {
         info: cfg::ClientInformation,
         lang: Arc<Language>,
         resources: Arc<ItemData>,
+        reports: Arc<crate::chunk_io::Reports>,
+        inventory: LocalInventory,
     ) -> Self {
-        Self::start(
-            address, name, auth, info, lang, None, None, resources, false,
-        )
+        Self::start(StartRequest {
+            address,
+            name,
+            auth,
+            info,
+            lang,
+            local: None,
+            transfer_from: None,
+            resources,
+            reports,
+            inventory,
+            lan: false,
+        })
     }
     /// `ClientHandshakePacketListenerImpl.handleHello`: LAN entries can continue
     /// after session authentication fails; the server still decides whether to admit them.
@@ -351,8 +603,22 @@ impl Session {
         info: cfg::ClientInformation,
         lang: Arc<Language>,
         resources: Arc<ItemData>,
+        reports: Arc<crate::chunk_io::Reports>,
+        inventory: LocalInventory,
     ) -> Self {
-        Self::start(address, name, auth, info, lang, None, None, resources, true)
+        Self::start(StartRequest {
+            address,
+            name,
+            auth,
+            info,
+            lang,
+            local: None,
+            transfer_from: None,
+            resources,
+            reports,
+            inventory,
+            lan: true,
+        })
     }
     /// `ConnectScreen.startConnecting` for a `transfer`: the cookies the
     /// server stored carry to the new connection (`TransferState`).
@@ -364,18 +630,22 @@ impl Session {
         lang: Arc<Language>,
         cookies: Cookies,
         resources: Arc<ItemData>,
+        reports: Arc<crate::chunk_io::Reports>,
+        inventory: LocalInventory,
     ) -> Self {
-        Self::start(
+        Self::start(StartRequest {
             address,
             name,
             auth,
             info,
             lang,
-            None,
-            Some(cookies),
+            local: None,
+            transfer_from: Some(cookies),
             resources,
-            false,
-        )
+            reports,
+            inventory,
+            lan: false,
+        })
     }
     /// Join an integrated server through memory (`Connection.connectToLocalServer`). The
     /// hello still names the signed-in account (`Minecraft.handleClientLogin`'s
@@ -388,20 +658,24 @@ impl Session {
         info: cfg::ClientInformation,
         lang: Arc<Language>,
         resources: Arc<ItemData>,
+        reports: Arc<crate::chunk_io::Reports>,
+        inventory: LocalInventory,
     ) -> Self {
-        Self::start(
-            "local",
+        Self::start(StartRequest {
+            address: "local",
             name,
             auth,
             info,
             lang,
-            Some(pipe),
-            None,
+            local: Some(pipe),
+            transfer_from: None,
             resources,
-            false,
-        )
+            reports,
+            inventory,
+            lan: false,
+        })
     }
-    /// A lightweight session for studio replay playback without background network IO.
+    /// A lightweight offline session without background network IO.
     pub fn replay(name: &str) -> Self {
         let (_send, events) = event_channel();
         Self {
@@ -411,33 +685,39 @@ impl Session {
             configuring: Arc::new(AtomicBool::new(false)),
             thread: None,
             payloads: crate::raw_payloads::Transport::empty(),
-            address: "studio-replay".to_owned(),
+            address: "offline".to_owned(),
             name: name.to_owned(),
             counters: Arc::new(Mutex::new(None)),
             cookies: Default::default(),
             debug: false,
-            far: Arc::new(crate::lod_net::Inbox::default()),
             recorder: Arc::new(Mutex::new(None)),
             pings: Arc::default(),
             serial: next_serial(),
-            lan: false,
+            payload_output: std::sync::OnceLock::new(),
+            memory: false,
         }
     }
-    fn start(
-        address: &str,
-        name: &str,
-        auth: Option<Arc<AuthSession>>,
-        info: cfg::ClientInformation,
-        lang: Arc<Language>,
-        local: Option<sunrise_protocol::connection::Pipe>,
-        transfer_from: Option<Cookies>,
-        resources: Arc<ItemData>,
-        lan: bool,
-    ) -> Self {
+    fn start(req: StartRequest<'_>) -> Self {
+        let StartRequest {
+            address,
+            name,
+            auth,
+            info,
+            lang,
+            local,
+            transfer_from,
+            resources,
+            reports,
+            inventory,
+            lan,
+        } = req;
+        let memory = local.is_some();
         let (send, events) = event_channel();
         let payload_events = send.clone();
-        let captured_payloads =
-            crate::raw_payloads::Transport::capture(crate::raw_payloads::Side::Client);
+        let captured_payloads = crate::raw_payloads::Transport::capture(
+            crate::raw_payloads::Side::Client,
+            crate::net::PAYLOAD_RECORD_OVERHEAD,
+        );
         let payloads = captured_payloads
             .as_ref()
             .cloned()
@@ -450,54 +730,58 @@ impl Session {
         let (thread_writer, thread_counters, thread_cookies) =
             (writer.clone(), counters.clone(), cookies.clone());
         let thread_configuring = configuring.clone();
-        let far = Arc::new(crate::lod_net::Inbox::default());
-        let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
         let pings = Arc::default();
         let thread_pings = Arc::clone(&pings);
         let (address_owned, name_owned) = (address.to_owned(), name.to_owned());
         // Standalone NETWORK payload handlers run on this thread.
-        let thread = sunrise_guest_stack::spawn("sunrise-net".into(), move || {
-            sunrise_threads::favour_current();
-            let result = captured_payloads.map_err(Reason::plain).and_then(|_| {
-                run(
-                    local,
-                    &address_owned,
-                    &name_owned,
-                    auth.as_deref(),
-                    info,
-                    &lang,
-                    &send,
-                    &thread_writer,
-                    &thread_configuring,
-                    &thread_counters,
-                    &thread_cookies,
-                    &thread_far,
-                    transfer_from,
-                    &resources,
-                    lan,
-                    &thread_recorder,
-                    &thread_payloads,
-                    &thread_pings,
-                )
-            });
-            // The physical close is immediate. Session::disconnect retires
-            // the payload epoch when main drops the listener, so a bundle
-            // already in its member loop still has its handler table.
-            report_connection_end(result, &thread_writer, &lang, &send);
-            thread_far.cancel();
-        })
-        .inspect_err(|error| {
-            // No reader runs to report the end: say it here, or the session waits forever.
-            let _ = payload_events.send_terminal(Event::Disconnected {
-                reason: format!("network thread: {error}"),
-                key: None,
-                from_server: false,
-                fault: None,
-            });
-        })
-        .ok();
+        let thread = std::thread::Builder::new()
+            .stack_size(sunrise_threads::GAME_THREAD_STACK_BYTES)
+            .name("sunrise-net".into())
+            .spawn(move || {
+                sunrise_threads::favour_current();
+                let mut after_login = false;
+                let result = captured_payloads.map_err(Reason::plain).and_then(|_| {
+                    run(
+                        local,
+                        &address_owned,
+                        &name_owned,
+                        auth.as_deref(),
+                        info,
+                        &lang,
+                        &send,
+                        &thread_writer,
+                        &thread_configuring,
+                        &thread_counters,
+                        &thread_cookies,
+                        transfer_from,
+                        &resources,
+                        lan,
+                        &thread_recorder,
+                        &thread_payloads,
+                        &thread_pings,
+                        &reports,
+                        &inventory,
+                        &mut after_login,
+                    )
+                });
+                // The physical close is immediate. Session::disconnect retires
+                // the payload epoch when main drops the listener, so a bundle
+                // already in its member loop still has its handler table.
+                report_connection_end(result, &thread_writer, &lang, &send, after_login);
+            })
+            .inspect_err(|error| {
+                // No reader runs to report the end: say it here, or the session waits forever.
+                let _ = payload_events.send_terminal(Event::Disconnected {
+                    reason: format!("network thread: {error}"),
+                    key: None,
+                    from_server: false,
+                    fault: None,
+                    after_login: false,
+                });
+            })
+            .ok();
         let debug = std::env::var_os("SUNRISE_NET_DEBUG").is_some();
         Self {
             events,
@@ -511,11 +795,11 @@ impl Session {
             counters,
             cookies,
             debug,
-            far,
             recorder,
             pings,
             serial: next_serial(),
-            lan,
+            payload_output: std::sync::OnceLock::new(),
+            memory,
         }
     }
     /// Validate an untrusted mod packet once, reserve its physical writer credit,
@@ -526,8 +810,9 @@ impl Session {
         packet: mod_api::ServerboundPlayPacket,
     ) -> std::result::Result<PreparedPacket, mod_api::SendPacketError> {
         use mod_api::SendPacketError;
+        use sunrise_core::vanilla_bytes::Writer;
         use sunrise_protocol::{
-            buf::{Codec, Ident, Reader, Writer},
+            buf::{Codec, Ident, Reader},
             packets::custom_payload,
         };
         let id = match packet.id.namespace() {
@@ -567,8 +852,18 @@ impl Session {
             .as_ref()
             .cloned()
             .ok_or(SendPacketError::NotConnected)?;
-        writer.prepare_packet(encoded.data, None)
+        writer
+            .prepare_packet(encoded.data, self.serial(), None)
+            .map_err(PrepareRefusal::error)
     }
+    /// Publish into the real session FIFO for an actor test, without a reader thread.
+    #[cfg(feature = "test-payload-probe")]
+    #[doc(hidden)]
+    pub fn received_event_probe(&self) -> impl Fn(Event) + Send + Sync + use<> {
+        let sender = self.payload_events.clone();
+        move |event| assert!(sender.send(event).is_ok())
+    }
+
     /// The frozen receiving turn, retaining every input credit through its actor.
     #[sunrise_mod_api_macros::replaceable]
     pub fn poll(&self) -> Vec<ingress::OwnedReceipt<Event>> {
@@ -595,7 +890,7 @@ impl Session {
         initialize(&recorder);
         *slot = Some(Box::new(recorder));
     }
-    /// Stop recording and finalize the `.mcpr` archive.
+    /// Stop recording and finalize the recorder output.
     pub fn stop_recording(&self) -> Option<std::io::Result<PathBuf>> {
         let rec = self.recorder.lock().unwrap().take()?;
         Some(rec.stop())
@@ -626,6 +921,15 @@ impl Session {
             writer.close_after_pending();
         }
     }
+    /// Stop output, drain preceding replies, and wait for transport shutdown to complete.
+    pub fn shutdown_and_wait(&self) {
+        self.events.close_reader_admission();
+        self.payloads.close();
+        let writer = self.writer.lock().unwrap().take();
+        if let Some(writer) = writer {
+            writer.close_and_wait();
+        }
+    }
     /// Whether recording is currently active.
     pub fn is_recording(&self) -> bool {
         self.recorder
@@ -652,12 +956,15 @@ impl Session {
     }
     /// Physical reply target, preserving this session's ordered event stream.
     pub fn payload_endpoint(&self) -> crate::raw_payloads::Endpoint {
-        crate::raw_payloads::Endpoint::client(
-            self.writer.clone(),
-            self.configuring.clone(),
-            self.payloads.clone(),
-            self.payload_events.clone(),
-        )
+        let output = self.payload_output.get_or_init(|| {
+            Arc::new(PayloadOutput {
+                writer: self.writer.clone(),
+                configuring: self.configuring.clone(),
+                transport: self.payloads.clone(),
+                events: self.payload_events.clone(),
+            })
+        });
+        crate::raw_payloads::Endpoint::shared(output.clone())
     }
     /// This physical session's frozen declarations and current epoch.
     pub fn payload_transport(&self) -> &Arc<crate::raw_payloads::Transport> {
@@ -682,36 +989,6 @@ impl Session {
             .ok_or(mod_api::PayloadSendError::Disconnected)?
             .prepare_payload(body, id)
     }
-    /// Far terrain the server samples, as it offered (`Event::FarTerrain`):
-    /// biomes named by this client's indices, block states below `states`.
-    pub fn far_terrain(
-        &self,
-        offer: crate::lod_net::Offer,
-        biomes: HashMap<String, u16>,
-        states: u32,
-    ) -> Arc<crate::lod_net::RemoteSource> {
-        crate::lod_net::RemoteSource::new(self.far.clone(), offer, biomes, states)
-    }
-    /// The far terrain requests its samplers queued go to the server, from
-    /// the game thread, among its other packets.
-    pub fn send_far_terrain(&self) {
-        for data in self.far.requests() {
-            self.send(play::Serverbound::CustomPayload(cfg::CustomPayload {
-                channel: crate::lod_net::CHANNEL.into(),
-                data,
-            }));
-        }
-    }
-    /// The far terrain made with [`Self::far_terrain`] ends: its samplers
-    /// stop waiting for the server.
-    pub fn cancel_far_terrain(&self) {
-        self.far.cancel();
-    }
-    /// The connection is configured again (a proxy's next server): requests
-    /// the old server held never come back, so their slots are freed.
-    pub fn reset_far_terrain(&self) {
-        self.far.reset();
-    }
     /// ServerboundResourcePackPacket, in whichever phase the connection is.
     pub fn send_pack_status(&self, id: u128, action: i32) {
         let status = cfg::ResourcePackResponse { id, action };
@@ -722,7 +999,7 @@ impl Session {
             play::Serverbound::ResourcePack(status).encode()
         };
         if let Some(w) = writer.as_mut()
-            && w.send(&body).is_err()
+            && w.send_bypassing_held(&body).is_err()
         {
             w.shutdown();
         }
@@ -741,7 +1018,7 @@ impl Session {
             play::Serverbound::CustomClickAction(click).encode()
         };
         if let Some(w) = writer.as_mut()
-            && w.send(&body).is_err()
+            && w.send_bypassing_held(&body).is_err()
         {
             w.shutdown();
         }
@@ -750,7 +1027,7 @@ impl Session {
     pub fn accept_code_of_conduct(&self) {
         let mut writer = self.writer.lock().unwrap();
         if let Some(w) = writer.as_mut()
-            && w.send(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
+            && w.send_bypassing_held(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
                 .is_err()
         {
             w.shutdown();
@@ -883,17 +1160,24 @@ pub struct Reason {
     pub text: String,
     pub key: Option<String>,
     from_server: bool,
-    /// The error behind a configuration or play connection's
-    /// `disconnect.genericReason` ([`Reason::lost`]).
+    /// `Connection.exceptionCaught`'s cause, which a configuration or play connection keeps for
+    /// its disconnect report (`createDisconnectionInfo`): a failed read or write, or a packet that
+    /// would not decode. A timeout, a closed stream, a local refusal and the server's own reason
+    /// have none.
     fault: Option<String>,
+    /// The connection itself ended it (a stream that closed, timed out or failed), as opposed to a
+    /// refusal this client chose or the server's reason: a write that failed first names the
+    /// cause instead ([`connection_end`]).
+    transport: bool,
 }
 impl Reason {
-    fn ended(self, from_server: bool) -> Event {
+    fn ended(self, from_server: bool, after_login: bool) -> Event {
         Event::Disconnected {
             reason: self.text,
             key: self.key,
             from_server,
             fault: self.fault,
+            after_login,
         }
     }
     fn plain(text: impl Into<String>) -> Self {
@@ -902,16 +1186,7 @@ impl Reason {
             key: None,
             from_server: false,
             fault: None,
-        }
-    }
-    /// A configuration or play connection that failed: `Connection.exceptionCaught` asks
-    /// `ClientCommonPacketListenerImpl.createDisconnectionInfo`, which keeps the cause for the
-    /// disconnect report. A timeout or a closed stream has none.
-    fn lost(e: sunrise_protocol::Error, lang: &Language) -> Self {
-        let fault = (!e.is_timed_out() && !e.is_end_of_stream()).then(|| e.to_string());
-        Self {
-            fault,
-            ..Self::plain(connection_lost(e, lang))
+            transport: false,
         }
     }
     /// A vanilla key's text in the session's language, with the key.
@@ -921,6 +1196,7 @@ impl Reason {
             key: Some(key.to_owned()),
             from_server: false,
             fault: None,
+            transport: false,
         }
     }
     /// A Sunrise key's text with a `%s` argument filled.
@@ -935,12 +1211,41 @@ impl Reason {
     fn component(reason_json: &str, lang: &Language) -> Self {
         match serde_json::from_str::<serde_json::Value>(reason_json) {
             Ok(v) => Self {
-                text: json_text(&v, lang),
+                text: if crate::lang::has_mod_entries() {
+                    let current = crate::lang::current();
+                    json_text_with(&v, |key| {
+                        current
+                            .as_deref()
+                            .and_then(|published| published.mod_entry(key))
+                            .or_else(|| lang.get(key).map(String::as_str))
+                    })
+                } else {
+                    json_text(&v, lang)
+                },
                 key: v["translate"].as_str().map(str::to_owned),
                 from_server: true,
                 fault: None,
+                transport: false,
             },
             Err(_) => Self::plain(reason_json),
+        }
+    }
+    /// `Connection.exceptionCaught`: `disconnect.genericReason` with `"Internal Exception: ..."`,
+    /// the cause kept for the disconnect report.
+    fn generic_exception(detail: impl std::fmt::Display, lang: &Language) -> Self {
+        let detail = detail.to_string();
+        Self {
+            text: plain(
+                &translatable(
+                    "disconnect.genericReason",
+                    &[&format!("Internal Exception: {detail}")],
+                ),
+                lang,
+            ),
+            key: Some("disconnect.genericReason".to_owned()),
+            from_server: false,
+            fault: Some(detail),
+            transport: false,
         }
     }
     /// The play/configuration phases' disconnect: the reason arrives as
@@ -956,10 +1261,21 @@ impl Reason {
             _ => None,
         };
         Self {
-            text: plain(tag, lang),
+            text: if crate::lang::has_mod_entries() {
+                let current = crate::lang::current();
+                plain_with(tag, |key| {
+                    current
+                        .as_deref()
+                        .and_then(|published| published.mod_entry(key))
+                        .or_else(|| lang.get(key).map(String::as_str))
+                })
+            } else {
+                plain(tag, lang)
+            },
             key,
             from_server: true,
             fault: None,
+            transport: false,
         }
     }
 }
@@ -1012,20 +1328,258 @@ fn connect_tcp(
 /// `disconnect.timeout`, any other failure with `disconnect.genericReason`
 /// ("Internal Exception: ..."); a stream the server closed ends with
 /// `disconnect.endOfStream` (`Connection.channelInactive`).
-fn connection_lost(e: sunrise_protocol::Error, lang: &Language) -> String {
-    if e.is_timed_out() {
-        tr(lang, "disconnect.timeout")
+fn connection_lost(e: sunrise_protocol::Error, lang: &Language) -> Reason {
+    let why = if e.is_timed_out() {
+        Reason::keyed("disconnect.timeout", lang)
     } else if e.is_end_of_stream() {
-        tr(lang, "disconnect.endOfStream")
+        Reason::keyed("disconnect.endOfStream", lang)
     } else {
-        plain(
-            &translatable(
-                "disconnect.genericReason",
-                &[&format!("Internal Exception: {e}")],
+        Reason::generic_exception(e, lang)
+    };
+    Reason {
+        transport: true,
+        ..why
+    }
+}
+
+/// Vanilla `IdDispatchCodec` / `PacketDecoder` exception message wrapped by Netty's
+/// `ByteToMessageDecoder` and reported via `Connection.exceptionCaught`.
+fn packet_decode_reason(
+    state: sunrise_protocol::State,
+    id: i32,
+    err: &sunrise_protocol::Error,
+    lang: &Language,
+) -> Reason {
+    if err.is_unknown_packet_id() {
+        return Reason::generic_exception(
+            format!("io.netty.handler.codec.DecoderException: Received unknown packet id {id}"),
+            lang,
+        );
+    }
+    let name = sunrise_protocol::ids::name(state, sunrise_protocol::Direction::Clientbound, id)
+        .unwrap_or("?");
+    if let Some(extra) = err.extra_packet_bytes() {
+        let protocol = match state {
+            sunrise_protocol::State::Handshake => "handshake",
+            sunrise_protocol::State::Status => "status",
+            sunrise_protocol::State::Login => "login",
+            sunrise_protocol::State::Configuration => "configuration",
+            sunrise_protocol::State::Play => "play",
+        };
+        let class_name = vanilla_clientbound_class_name(state, id);
+        return Reason::generic_exception(
+            format!(
+                "io.netty.handler.codec.DecoderException: java.io.IOException: Packet {protocol}/clientbound/minecraft:{name} ({class_name}) was larger than I expected, found {extra} bytes extra whilst reading packet clientbound/minecraft:{name}"
             ),
             lang,
-        )
+        );
     }
+    Reason::generic_exception(
+        format!(
+            "io.netty.handler.codec.DecoderException: Failed to decode packet 'clientbound/minecraft:{name}'"
+        ),
+        lang,
+    )
+}
+
+/// Registered vanilla 26.3 simple Java class names (`Packet.getClass().getSimpleName()`),
+/// indexed by protocol state and clientbound packet id (`StatusProtocols`, `LoginProtocols`,
+/// `ConfigurationProtocols`, `GameProtocols`).
+const STATUS_CLIENTBOUND_CLASSES: &[&str] = &[
+    "ClientboundStatusResponsePacket",
+    "ClientboundPongResponsePacket",
+];
+const LOGIN_CLIENTBOUND_CLASSES: &[&str] = &[
+    "ClientboundLoginDisconnectPacket",
+    "ClientboundHelloPacket",
+    "ClientboundLoginFinishedPacket",
+    "ClientboundLoginCompressionPacket",
+    "ClientboundCustomQueryPacket",
+    "ClientboundCookieRequestPacket",
+];
+const CONFIGURATION_CLIENTBOUND_CLASSES: &[&str] = &[
+    "ClientboundCookieRequestPacket",
+    "ClientboundCustomPayloadPacket",
+    "ClientboundDisconnectPacket",
+    "ClientboundFinishConfigurationPacket",
+    "ClientboundKeepAlivePacket",
+    "ClientboundPingPacket",
+    "ClientboundResetChatPacket",
+    "ClientboundRegistryDataPacket",
+    "ClientboundResourcePackPopPacket",
+    "ClientboundResourcePackPushPacket",
+    "ClientboundPostEffectsPacket",
+    "ClientboundStoreCookiePacket",
+    "ClientboundTransferPacket",
+    "ClientboundUpdateEnabledFeaturesPacket",
+    "ClientboundUpdateTagsPacket",
+    "ClientboundSelectKnownPacks",
+    "ClientboundCustomReportDetailsPacket",
+    "ClientboundServerLinksPacket",
+    "ClientboundClearDialogPacket",
+    "ClientboundShowDialogPacket",
+    "ClientboundCodeOfConductPacket",
+];
+const PLAY_CLIENTBOUND_CLASSES: &[&str] = &[
+    "ClientboundBundleDelimiterPacket",
+    "ClientboundAddEntityPacket",
+    "ClientboundAnimatePacket",
+    "ClientboundAwardStatsPacket",
+    "ClientboundBlockChangedAckPacket",
+    "ClientboundBlockDestructionPacket",
+    "ClientboundBlockEntityDataPacket",
+    "ClientboundBlockEventPacket",
+    "ClientboundBlockUpdatePacket",
+    "ClientboundBossEventPacket",
+    "ClientboundChangeDifficultyPacket",
+    "ClientboundChunkBatchFinishedPacket",
+    "ClientboundChunkBatchStartPacket",
+    "ClientboundChunksBiomesPacket",
+    "ClientboundClearTitlesPacket",
+    "ClientboundCommandSuggestionsPacket",
+    "ClientboundCommandsPacket",
+    "ClientboundContainerClosePacket",
+    "ClientboundContainerSetContentPacket",
+    "ClientboundContainerSetDataPacket",
+    "ClientboundContainerSetSlotPacket",
+    "ClientboundCookieRequestPacket",
+    "ClientboundCooldownPacket",
+    "ClientboundCustomChatCompletionsPacket",
+    "ClientboundCustomPayloadPacket",
+    "ClientboundDamageEventPacket",
+    "ClientboundDebugBlockValuePacket",
+    "ClientboundDebugChunkValuePacket",
+    "ClientboundDebugEntityValuePacket",
+    "ClientboundDebugEventPacket",
+    "ClientboundDebugSamplePacket",
+    "ClientboundDeleteChatPacket",
+    "ClientboundDisconnectPacket",
+    "ClientboundDisguisedChatPacket",
+    "ClientboundEntityEventPacket",
+    "ClientboundEntityPositionSyncPacket",
+    "ClientboundExplodePacket",
+    "ClientboundAddTransientBlockPacket",
+    "ClientboundForgetLevelChunkPacket",
+    "ClientboundGameEventPacket",
+    "ClientboundGameRuleValuesPacket",
+    "ClientboundGameTestHighlightPosPacket",
+    "ClientboundMountScreenOpenPacket",
+    "ClientboundHurtAnimationPacket",
+    "ClientboundInitializeBorderPacket",
+    "ClientboundKeepAlivePacket",
+    "ClientboundLevelChunkWithLightPacket",
+    "ClientboundLevelEventPacket",
+    "ClientboundLevelParticlesPacket",
+    "ClientboundLightUpdatePacket",
+    "ClientboundLoginPacket",
+    "ClientboundLowDiskSpaceWarningPacket",
+    "ClientboundMapItemDataPacket",
+    "ClientboundMerchantOffersPacket",
+    "Pos",
+    "PosRot",
+    "ClientboundMoveMinecartPacket",
+    "Rot",
+    "ClientboundMoveVehiclePacket",
+    "ClientboundOpenBookPacket",
+    "ClientboundOpenScreenPacket",
+    "ClientboundOpenSignEditorPacket",
+    "ClientboundPingPacket",
+    "ClientboundPongResponsePacket",
+    "ClientboundPlaceGhostRecipePacket",
+    "ClientboundPlayerAbilitiesPacket",
+    "ClientboundPlayerChatPacket",
+    "ClientboundPlayerCombatEndPacket",
+    "ClientboundPlayerCombatEnterPacket",
+    "ClientboundPlayerCombatKillPacket",
+    "ClientboundPlayerInfoRemovePacket",
+    "ClientboundPlayerInfoUpdatePacket",
+    "ClientboundPlayerLookAtPacket",
+    "ClientboundPlayerPositionPacket",
+    "ClientboundPlayerRotationPacket",
+    "ClientboundRecipeBookAddPacket",
+    "ClientboundRecipeBookRemovePacket",
+    "ClientboundRecipeBookSettingsPacket",
+    "ClientboundRemoveEntitiesPacket",
+    "ClientboundRemoveMobEffectPacket",
+    "ClientboundResetScorePacket",
+    "ClientboundResourcePackPopPacket",
+    "ClientboundResourcePackPushPacket",
+    "ClientboundPostEffectsPacket",
+    "ClientboundRespawnPacket",
+    "ClientboundRotateHeadPacket",
+    "ClientboundSectionBlocksUpdatePacket",
+    "ClientboundSelectAdvancementsTabPacket",
+    "ClientboundServerDataPacket",
+    "ClientboundSetActionBarTextPacket",
+    "ClientboundSetBorderCenterPacket",
+    "ClientboundSetBorderLerpSizePacket",
+    "ClientboundSetBorderSizePacket",
+    "ClientboundSetBorderWarningDelayPacket",
+    "ClientboundSetBorderWarningDistancePacket",
+    "ClientboundSetCameraPacket",
+    "ClientboundSetChunkCacheCenterPacket",
+    "ClientboundSetChunkCacheRadiusPacket",
+    "ClientboundSetCursorItemPacket",
+    "ClientboundSetDefaultSpawnPositionPacket",
+    "ClientboundSetDisplayObjectivePacket",
+    "ClientboundSetEntityDataPacket",
+    "ClientboundSetEntityLinkPacket",
+    "ClientboundSetEntityMotionPacket",
+    "ClientboundSetEquipmentPacket",
+    "ClientboundSetExperiencePacket",
+    "ClientboundSetHealthPacket",
+    "ClientboundSetHeldSlotPacket",
+    "ClientboundSetObjectivePacket",
+    "ClientboundSetPassengersPacket",
+    "ClientboundSetPlayerInventoryPacket",
+    "ClientboundSetPlayerTeamPacket",
+    "ClientboundSetScorePacket",
+    "ClientboundSetSimulationDistancePacket",
+    "ClientboundSetSubtitleTextPacket",
+    "ClientboundSetTimePacket",
+    "ClientboundSetTitleTextPacket",
+    "ClientboundSetTitlesAnimationPacket",
+    "ClientboundSoundEntityPacket",
+    "ClientboundSoundPacket",
+    "ClientboundStartConfigurationPacket",
+    "ClientboundStopSoundPacket",
+    "ClientboundStoreCookiePacket",
+    "ClientboundSwingAnimationPacket",
+    "ClientboundSystemChatPacket",
+    "ClientboundTabListPacket",
+    "ClientboundTagQueryPacket",
+    "ClientboundTakeItemEntityPacket",
+    "ClientboundTeleportEntityPacket",
+    "ClientboundTestInstanceBlockStatus",
+    "ClientboundTickingStatePacket",
+    "ClientboundTickingStepPacket",
+    "ClientboundTransferPacket",
+    "ClientboundUpdateAdvancementsPacket",
+    "ClientboundUpdateAttributesPacket",
+    "ClientboundUpdateMobEffectPacket",
+    "ClientboundUpdateRecipesPacket",
+    "ClientboundUpdateTagsPacket",
+    "ClientboundProjectilePowerPacket",
+    "ClientboundCustomReportDetailsPacket",
+    "ClientboundServerLinksPacket",
+    "ClientboundTrackedWaypointPacket",
+    "ClientboundClearDialogPacket",
+    "ClientboundShowDialogPacket",
+];
+
+fn vanilla_clientbound_class_name(state: sunrise_protocol::State, id: i32) -> &'static str {
+    let classes: &[&str] = match state {
+        sunrise_protocol::State::Status => STATUS_CLIENTBOUND_CLASSES,
+        sunrise_protocol::State::Login => LOGIN_CLIENTBOUND_CLASSES,
+        sunrise_protocol::State::Configuration => CONFIGURATION_CLIENTBOUND_CLASSES,
+        sunrise_protocol::State::Play => PLAY_CLIENTBOUND_CLASSES,
+        sunrise_protocol::State::Handshake => &[],
+    };
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| classes.get(i))
+        .copied()
+        .unwrap_or("?")
 }
 
 /// `ClientHandshakePacketListenerImpl.handleHello`: the whole connection.
@@ -1043,13 +1597,15 @@ fn run(
     configuring: &Arc<AtomicBool>,
     shared_counters: &Mutex<Option<Arc<Counters>>>,
     cookies: &Cookies,
-    far: &Arc<crate::lod_net::Inbox>,
     transfer_from: Option<Cookies>,
     resources: &ItemData,
     lan: bool,
     recorder: &RecorderSlot,
     payloads: &Arc<crate::raw_payloads::Transport>,
     pings: &PingSamples,
+    reports: &Arc<crate::chunk_io::Reports>,
+    inventory: &LocalInventory,
+    after_login: &mut bool,
 ) -> Result<Reason, Reason> {
     let singleplayer = local.is_some();
     let (host, port, mut c) = if let Some(pipe) = local {
@@ -1082,7 +1638,7 @@ fn run(
         (host, port, c)
     };
     *shared_counters.lock().unwrap() = Some(c.reader.counters.clone());
-    let e = |e: sunrise_protocol::Error| Reason::plain(connection_lost(e, lang));
+    let e = |e: sunrise_protocol::Error| connection_lost(e, lang);
     // ConnectScreen constructs ClientHandshakePacketListenerImpl only once
     // the socket connects. Its cookie map snapshots the old listener here.
     let transferred = transfer_from.is_some();
@@ -1119,6 +1675,10 @@ fn run(
         match login::Clientbound::decode(id, &payload).map_err(e)? {
             login::Clientbound::Compression(p) => c.set_compression(p.threshold),
             login::Clientbound::LoginFinished(p) => {
+                // ClientHandshakePacketListenerImpl.handleLoginFinished installs
+                // ClientConfigurationPacketListenerImpl (a ClientCommonPacketListenerImpl)
+                // before sending LoginAcknowledged.
+                *after_login = true;
                 c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
                     .map_err(e)?;
                 break p.profile;
@@ -1153,6 +1713,7 @@ fn run(
                                     key,
                                     from_server: false,
                                     fault: None,
+                                    transport: false,
                                 }
                             })
                         });
@@ -1204,12 +1765,9 @@ fn run(
     // ClientHandshakePacketListenerImpl.handleLoginFinished: the brand, then
     // the client information.
     // The window's own server thread is no join to an address: it hears vanilla's identity.
-    let identity = if singleplayer {
-        sunrise_hooks::ClientIdentity::vanilla()
-    } else {
-        sunrise_hooks::engine::client_identity(address)
-    };
-    send_identity(&mut c, &identity).map_err(e)?;
+    let network =
+        (!singleplayer).then(|| (address, sunrise_hooks::engine::client_identity(address)));
+    native_client_identity(&mut c, network, &payloads.local).map_err(e)?;
     c.send(&cfg::Serverbound::ClientInformation(info).encode())
         .map_err(e)?;
     let (mut reader, writer) = c.split();
@@ -1222,7 +1780,7 @@ fn run(
         writer.attach_droppable(queue.clone());
     }
     *shared_writer.lock().unwrap() = Some(writer);
-    let registries = configure(
+    let (registries, datapacks, custom_registries_synced) = configure(
         &mut reader,
         shared_writer,
         configuring,
@@ -1231,24 +1789,31 @@ fn run(
         cookies,
         resources,
         payloads,
+        inventory,
     )?;
-    let _ = send.send_wait(Event::Joined {
-        registries: Arc::new(registries),
+    let registries = Arc::new(registries);
+    send.send_wait(Event::Joined {
+        registries: registries.clone(),
+        datapacks,
+        custom_registries: custom_registries_synced,
         uuid: profile.uuid,
         name: profile.name,
-    });
+    })
+    .map_err(|error| Reason::plain(error.to_string()))?;
     receive_play(
         &mut reader,
+        registries,
         shared_writer,
         configuring,
         lang,
         send,
         cookies,
-        far,
         resources,
         recorder,
         payloads,
         pings,
+        reports,
+        inventory,
     )
 }
 
@@ -1257,6 +1822,7 @@ fn report_connection_end(
     writer: &Mutex<Option<QueuedWriter>>,
     lang: &Language,
     events: &ingress::Producer<Event>,
+    after_login: bool,
 ) {
     let writer = writer.lock().unwrap().take();
     let failure = writer.as_ref().and_then(QueuedWriter::failure);
@@ -1266,12 +1832,13 @@ fn report_connection_end(
     {
         w.shutdown();
     }
-    let _ = events.send_terminal(why.ended(from_server));
+    let _ = events.send_terminal(why.ended(from_server, after_login));
 }
 
 /// Why the connection ended and whether the server said so. `Connection.exceptionCaught`: a write
-/// that failed first (`failure`) is the cause; the reader's end of stream or the "writer
-/// disconnected" it caused is not. A server's reason, or a failure the reader already named, stays.
+/// that failed first (`failure`) is the cause of a transport end, whatever the reader saw after it
+/// (the stream's end, a timeout, or the closed writer a reply then met). A local refusal and the
+/// server's own reason stay as they are.
 fn connection_end(
     result: Result<Reason, Reason>,
     failure: Option<sunrise_protocol::Error>,
@@ -1280,8 +1847,8 @@ fn connection_end(
     match result {
         Ok(why) => (why, true),
         Err(why) => match failure {
-            Some(failure) if !why.from_server && why.fault.is_none() => {
-                (Reason::lost(failure, lang), false)
+            Some(failure) if why.transport && !why.from_server => {
+                (connection_lost(failure, lang), false)
             }
             _ => {
                 let from_server = why.from_server;
@@ -1328,6 +1895,17 @@ impl PhaseChange {
             &play::Serverbound::ConfigurationAcknowledged(Empty).encode(),
         );
         let _ = self.resume.send(result);
+    }
+
+    #[cfg(feature = "test-payload-probe")]
+    pub fn dummy_for_test() -> Self {
+        let (resume, _rx) = std::sync::mpsc::channel();
+        Self {
+            writer: Arc::new(Mutex::new(None)),
+            configuring: Arc::new(AtomicBool::new(false)),
+            payloads: crate::raw_payloads::Transport::empty(),
+            resume,
+        }
     }
 }
 
@@ -1393,7 +1971,7 @@ impl CommonIo {
                     Phase::Play => play::Serverbound::CookieResponse(response).encode(),
                 };
                 if let Some(writer) = self.writer.lock().unwrap().as_ref() {
-                    let _ = writer.send(&body);
+                    let _ = writer.send_bypassing_held(&body);
                 }
             }
             Cookie::Store(p) => {
@@ -1465,14 +2043,13 @@ enum PlayIoAction {
     KeepAlive(cfg::KeepAlive),
     ChunkBatchStart,
     ChunkBatchFinished(i32),
-    FarTile(Vec<u8>),
 }
 
 pub struct PlayIo {
     common: Arc<CommonIo>,
     lang: Arc<Language>,
-    far: Arc<crate::lod_net::Inbox>,
     pings: PingSamples,
+    reports: Arc<crate::chunk_io::Reports>,
     // ClientPacketListener.chunkBatchSizeCalculator.
     batch: Mutex<sunrise_protocol::chunk_batch::ChunkBatchSize>,
 }
@@ -1496,7 +2073,7 @@ impl PlayIo {
                 }
                 pings.push_back(ping_millis().wrapping_sub(p.time));
             }
-            play::Clientbound::LowDiskSpaceWarning(_) => crate::chunk_io::report_low_disk_space(),
+            play::Clientbound::LowDiskSpaceWarning(_) => self.reports.report_low_disk_space(),
             // The combat messages have no effect; remote debug samples aren't
             // consumed by Sunrise. Keep only their main-thread mod observation.
             play::Clientbound::Unknown(
@@ -1519,26 +2096,58 @@ impl PlayIo {
                     chunks_per_tick: batch.desired_chunks_per_tick(),
                 })
             }
-            PlayIoAction::FarTile(data) => return self.far.deliver(data),
         };
         if let Some(writer) = self.common.writer.lock().unwrap().as_ref() {
-            let _ = writer.send(&reply.encode());
+            let _ = writer.send_bypassing_held(&reply.encode());
         }
+    }
+}
+
+/// The loaded item table for `HoverEvent.ShowItem`, even when a packet's
+/// component codec has no synchronized registry context (configuration).
+struct ClientboundDecodeNames<'a> {
+    registries: &'a dyn Names,
+    items: &'a ItemData,
+    block_state_count: Option<usize>,
+}
+impl Names for ClientboundDecodeNames<'_> {
+    fn name(&self, registry: &str, id: i32) -> Option<String> {
+        self.registries.name(registry, id)
+    }
+    fn consume_effect_kind(
+        &self,
+        id: i32,
+    ) -> Option<sunrise_protocol::item::consume_effects::Kind> {
+        self.registries.consume_effect_kind(id)
+    }
+    fn registry_entry(&self, registry: &str, id: i32) -> Option<(&str, Option<&Tag>)> {
+        self.registries.registry_entry(registry, id)
+    }
+    fn contains_entry(&self, registry: &str, name: &str) -> bool {
+        if registry == "minecraft:item" {
+            return self.items.defaults().entries().contains_key(name);
+        }
+        self.registries.contains_entry(registry, name)
+    }
+    fn block_state_count(&self) -> Option<usize> {
+        self.block_state_count
     }
 }
 
 fn receive_play(
     reader: &mut ConnReader,
+    mut registries: Arc<Dynamic>,
     shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
     configuring: &Arc<AtomicBool>,
     lang: &Arc<Language>,
     send: &ingress::Producer<Event>,
     cookies: &Cookies,
-    far: &Arc<crate::lod_net::Inbox>,
     resources: &ItemData,
     recorder: &RecorderSlot,
     payloads: &Arc<crate::raw_payloads::Transport>,
     pings: &PingSamples,
+    reports: &Arc<crate::chunk_io::Reports>,
+    inventory: &LocalInventory,
 ) -> Result<Reason, Reason> {
     use play_bundle::{PlayBundle, PlayTurn};
     use sunrise_protocol::payload_negotiation::Phase;
@@ -1546,51 +2155,110 @@ fn receive_play(
         Arc::new(PlayIo {
             common: CommonIo::new(shared_writer, cookies, Phase::Play),
             lang: lang.clone(),
-            far: far.clone(),
             pings: pings.clone(),
+            reports: reports.clone(),
             batch: Mutex::default(),
         })
     };
     let mut io = new_listener();
     let mut bundle = PlayBundle::default();
     loop {
-        let (id, payload) = reader.recv().map_err(|e| Reason::lost(e, lang))?;
-        let packet = match play::Clientbound::decode_with_payload_codecs(
+        #[cfg(feature = "test-support")]
+        if !bundle.assembling() {
+            // Report only packets whose ingress work (including a complete bundle) has been published.
+            let counters = &reader.counters;
+            counters
+                .play_ingress_received
+                .store(counters.received.load(Ordering::Relaxed), Ordering::Release);
+        }
+        let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
+        let decode_names = ClientboundDecodeNames {
+            registries: registries.as_ref(),
+            items: resources,
+            block_state_count: inventory.block_state_count,
+        };
+        let packet = match play::Clientbound::decode_reader(
             id,
-            &payload,
-            &payloads.local.codecs,
+            Reader::with_payload_codecs(&payload, &payloads.local.codecs).with_names(&decode_names),
         ) {
             Ok(p) => p,
             Err(err) => {
-                if bundle.assembling() {
-                    log::warn!("Sunrise: bundle packet refused: {err}");
-                    return Err(Reason::keyed("multiplayer.disconnect.invalid_packet", lang));
-                }
-                if id == sunrise_protocol::ids::play::clientbound::CUSTOM_PAYLOAD {
-                    return Err(Reason::plain(format!("custom play payload refused: {err}")));
-                }
                 let name = sunrise_protocol::ids::name(
                     sunrise_protocol::State::Play,
                     sunrise_protocol::Direction::Clientbound,
                     id,
                 )
                 .unwrap_or("?");
-                let _ = send.send_wait(Event::DecodeError(format!("{name}: {err}")));
-                continue;
+                log::warn!("Sunrise: play packet decode failed ({name}, id={id}): {err}");
+                return Err(packet_decode_reason(
+                    sunrise_protocol::State::Play,
+                    id,
+                    &err,
+                    lang,
+                ));
             }
         };
-        if let Some(rec) = recorder.lock().unwrap().as_ref()
+        // Standalone handleDebugSample runs on the reader. Refuse its logger fault
+        // before capture, but keep the fault in member order if packing a bundle.
+        let oversized_sample = match &packet {
+            play::Clientbound::DebugSample(p) if p.sample.len() > play::DEBUG_SAMPLE_DIMENSIONS => {
+                Some(p.sample.len())
+            }
+            _ => None,
+        };
+        if let Some(size) = oversized_sample
+            && !bundle.assembling()
+        {
+            let error = sunrise_protocol::Error::new(format!(
+                "debug sample of {size} values, at most {}",
+                play::DEBUG_SAMPLE_DIMENSIONS
+            ));
+            return Err(connection_lost(error, lang));
+        }
+        // A malformed sample is not a recordable packet in either path. In
+        // a bundle only the ordered fault survives, never its body.
+        if oversized_sample.is_none()
+            && let Some(rec) = recorder.lock().unwrap().as_ref()
             && rec.is_active()
         {
             rec.received(&packet, id, &payload);
         }
-        let turn = bundle.accept(packet).map_err(|error| {
-            log::warn!("Sunrise: play bundle refused: {error:?}");
-            Reason::keyed("multiplayer.disconnect.invalid_packet", lang)
+        let member = match packet {
+            _ if oversized_sample.is_some() => BundleMember::OversizedDebugSample,
+            play::Clientbound::CustomPayload(payload)
+                if payload.channel == sunrise_protocol::attachment_sync::CHANNEL =>
+            {
+                use crate::raw_payloads::{Classified, Incoming};
+                let Classified::Other(payload) = Incoming::classify(payloads, Phase::Play, payload)
+                    .map_err(|error| Reason::plain(error.to_string()))?
+                else {
+                    unreachable!("attachment sync is an engine declaration");
+                };
+                let staged = sunrise_protocol::attachment_sync::decode_staged(payload)
+                    .map_err(|error| Reason::plain(format!("attachment sync in play: {error}")))?;
+                BundleMember::AttachmentSync(Box::new(staged))
+            }
+            packet => BundleMember::Packet(packet),
+        };
+        let turn = bundle.accept(member).map_err(|error| {
+            log::warn!("Sunrise: play bundle refused: {error}");
+            Reason::generic_exception(error, lang)
         })?;
         let packet = match turn {
             None => continue,
-            Some(PlayTurn::Single(packet)) => packet,
+            Some(PlayTurn::Single(BundleMember::AttachmentSync(staged))) => {
+                if !io.common.accepts_packets() {
+                    continue;
+                }
+                if send.send_wait(Event::AttachmentSync(staged)).is_err() {
+                    return Ok(Reason::plain("Disconnected"));
+                }
+                continue;
+            }
+            Some(PlayTurn::Single(BundleMember::Packet(packet))) => packet,
+            Some(PlayTurn::Single(BundleMember::OversizedDebugSample)) => {
+                unreachable!("an oversized standalone sample was refused before packing")
+            }
             Some(PlayTurn::Bundle(packets)) => {
                 if io.accepts_bundle() {
                     send.send_wait(Event::Bundle(Box::new(CompletedBundle {
@@ -1637,8 +2305,8 @@ fn receive_play(
                 ready
                     .recv()
                     .map_err(|_| Reason::plain("Disconnected"))?
-                    .map_err(|error| Reason::lost(error, lang))?;
-                let registries = configure(
+                    .map_err(|error| connection_lost(error, lang))?;
+                let (snapshot, datapacks, custom_registries) = configure(
                     reader,
                     shared_writer,
                     configuring,
@@ -1647,9 +2315,16 @@ fn receive_play(
                     cookies,
                     resources,
                     payloads,
+                    inventory,
                 )?;
+                registries = Arc::new(snapshot);
                 io = new_listener();
-                let _ = send.send_wait(Event::Reconfigured(Arc::new(registries)));
+                send.send_wait(Event::Reconfigured {
+                    registries: registries.clone(),
+                    datapacks,
+                    custom_registries,
+                })
+                .map_err(|error| Reason::plain(error.to_string()))?;
             }
             play::Clientbound::CookieRequest(q) => {
                 io.common.queue_cookie(send, Cookie::Request(q))?;
@@ -1660,6 +2335,9 @@ fn receive_play(
             play::Clientbound::ServerLinks(p) => {
                 let _ = send.send_wait(Event::ServerLinks(p.links));
             }
+            play::Clientbound::CustomReportDetails(p) => {
+                let _ = send.send_wait(Event::CustomReportDetails(p.details));
+            }
             play::Clientbound::Transfer(p) => io.common.queue_transfer(send, p)?,
             play::Clientbound::Disconnect(d) => {
                 io.close_after_pending();
@@ -1668,22 +2346,20 @@ fn receive_play(
             play::Clientbound::CustomPayload(p) if p.channel == "minecraft:brand" => {
                 receive_brand(&p, send);
             }
-            // A far tile, straight to the sampler waiting for it.
-            play::Clientbound::CustomPayload(p) if p.channel == crate::lod_net::CHANNEL => {
-                io.handle(PlayIoAction::FarTile(p.data));
-            }
             play::Clientbound::CustomPayload(payload) => {
-                let endpoint = crate::raw_payloads::Endpoint::client(
-                    shared_writer.clone(),
-                    configuring.clone(),
-                    payloads.clone(),
-                    send.clone(),
-                );
                 if let Some(payload) = receive_application(
-                    &endpoint,
+                    payloads,
                     sunrise_protocol::payload_negotiation::Phase::Play,
                     payload,
                     send,
+                    || {
+                        crate::raw_payloads::Endpoint::new(PayloadOutput {
+                            writer: shared_writer.clone(),
+                            configuring: configuring.clone(),
+                            transport: payloads.clone(),
+                            events: send.clone(),
+                        })
+                    },
                 )? {
                     send.send_wait(Event::Packet(Box::new(play::Clientbound::CustomPayload(
                         payload,
@@ -1700,26 +2376,29 @@ fn receive_play(
     }
 }
 
+/// Classify before building the output: a passthrough payload never allocates one.
 fn receive_application(
-    endpoint: &crate::raw_payloads::Endpoint,
+    payloads: &Arc<crate::raw_payloads::Transport>,
     phase: sunrise_protocol::payload_negotiation::Phase,
     payload: cfg::CustomPayload,
     send: &ingress::Producer<Event>,
+    endpoint: impl FnOnce() -> crate::raw_payloads::Endpoint,
 ) -> Result<Option<cfg::CustomPayload>, Reason> {
-    match crate::raw_payloads::Incoming::classify(endpoint.transport(), phase, payload)
+    match crate::raw_payloads::Incoming::classify(payloads, phase, payload)
         .map_err(|error| Reason::plain(error.to_string()))?
     {
         crate::raw_payloads::Classified::Other(payload) => Ok(Some(payload)),
         crate::raw_payloads::Classified::Application(incoming) => {
-            crate::raw_payloads::dispatch(
+            crate::raw_payloads::dispatch_client(
                 incoming,
-                endpoint.clone(),
-                crate::raw_payloads::MainQueue::Client(send.clone()),
+                endpoint(),
+                crate::raw_payloads::ClientQueue::new(send.clone()),
             );
             Ok(None)
         }
-        // Raw channels are server-side: a client's table has none.
-        crate::raw_payloads::Classified::Raw(_) => Ok(None),
+        crate::raw_payloads::Classified::Skipped | crate::raw_payloads::Classified::Raw(_) => {
+            Ok(None)
+        }
     }
 }
 
@@ -1734,7 +2413,15 @@ fn configure(
     cookies: &Cookies,
     resources: &ItemData,
     payloads: &Arc<crate::raw_payloads::Transport>,
-) -> Result<Dynamic, Reason> {
+    inventory: &LocalInventory,
+) -> Result<
+    (
+        Dynamic,
+        crate::datapack_net::Receiver,
+        crate::custom_registry_net::SyncedCustomRegistries,
+    ),
+    Reason,
+> {
     use sunrise_protocol::payload_negotiation::Phase;
     let io = CommonIo::new(writer, cookies, Phase::Configuration);
     let config = Arc::new(Configuration::default());
@@ -1743,24 +2430,52 @@ fn configure(
     let mut features = None;
     let mut negotiation =
         sunrise_protocol::payload_negotiation::Negotiation::new(payloads.local.manifest.clone());
-    crate::datapack_net::clear_received();
+    let mut datapacks = crate::datapack_net::Receiver::default();
+    let mut custom_registries = crate::custom_registry_net::Receiver::new(
+        inventory.custom_registries.clone(),
+        reader.is_memory(),
+    );
     let reply = |p: cfg::Serverbound| -> Result<(), Reason> {
         match writer.lock().unwrap().as_mut() {
             Some(w) => p
                 .try_encode_with_payload_codecs(&payloads.local.codecs)
                 .and_then(|body| w.send(&body))
-                .map_err(|e| Reason::lost(e, lang)),
+                .map_err(|e| connection_lost(e, lang)),
             None => Err(Reason::plain("Disconnected")),
         }
+    };
+    let decode_names = ClientboundDecodeNames {
+        registries: &NoNames,
+        items: resources,
+        block_state_count: inventory.block_state_count,
     };
     // Nothing goes out before the server has spoken on the channel (its Query or Offer) or
     // named itself Sunrise by brand: a vanilla server is sent what vanilla's client sends,
     // whatever mods are installed.
     loop {
-        let (id, payload) = reader.recv().map_err(|e| Reason::lost(e, lang))?;
-        let packet =
-            cfg::Clientbound::decode_with_payload_codecs(id, &payload, &payloads.local.codecs)
-                .map_err(|e| Reason::lost(e, lang))?;
+        let (id, payload) = match reader.recv() {
+            Ok(frame) => frame,
+            Err(e) => {
+                if let Some(reason) = config.take_packet_error() {
+                    return Err(reason);
+                }
+                return Err(connection_lost(e, lang));
+            }
+        };
+        let packet = cfg::Clientbound::decode_reader(
+            id,
+            Reader::with_payload_codecs(&payload, &payloads.local.codecs).with_names(&decode_names),
+        )
+        .map_err(|err| {
+            let name = sunrise_protocol::ids::name(
+                sunrise_protocol::State::Configuration,
+                sunrise_protocol::Direction::Clientbound,
+                id,
+            )
+            .unwrap_or("?");
+            log::warn!("Sunrise: configuration packet decode failed ({name}, id={id}): {err}");
+            packet_decode_reason(sunrise_protocol::State::Configuration, id, &err, lang)
+        })?;
         if !io.accepts_packets() {
             continue;
         }
@@ -1783,7 +2498,9 @@ fn configure(
                     }))?;
                 }
                 if let Some(accepted) = negotiation.accepted() {
-                    payloads.accept(accepted).map_err(Reason::plain)?;
+                    payloads
+                        .accept_peer(accepted, mod_api::ConnectionType::Sunrise)
+                        .map_err(Reason::plain)?;
                 }
             }
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::content_identity::CHANNEL => {
@@ -1810,20 +2527,40 @@ fn configure(
                 menu_extra_revision = revision;
             }
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::datapack_net::CHANNEL => {
-                crate::datapack_net::accept_chunk(&p.data).map_err(Reason::plain)?;
+                datapacks.accept_chunk(&p.data).map_err(Reason::plain)?;
+            }
+            cfg::Clientbound::CustomPayload(p)
+                if p.channel == crate::custom_registry_net::CHANNEL =>
+            {
+                custom_registries
+                    .accept_chunk(&p.data)
+                    .map_err(Reason::plain)?;
+            }
+            cfg::Clientbound::CustomPayload(p)
+                if p.channel == crate::data_map_net::KNOWN_CHANNEL =>
+            {
+                let data =
+                    crate::data_map_net::handle_known_data_maps(&p.data, &inventory.data_maps)
+                        .map_err(Reason::plain)?;
+                reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                    channel: crate::data_map_net::KNOWN_REPLY_CHANNEL.into(),
+                    data,
+                }))?;
             }
             cfg::Clientbound::CustomPayload(p) => {
-                let endpoint = crate::raw_payloads::Endpoint::client(
-                    writer.clone(),
-                    configuring.clone(),
-                    payloads.clone(),
-                    send.clone(),
-                );
                 let Some(p) = receive_application(
-                    &endpoint,
+                    payloads,
                     sunrise_protocol::payload_negotiation::Phase::Configuration,
                     p,
                     send,
+                    || {
+                        crate::raw_payloads::Endpoint::new(PayloadOutput {
+                            writer: writer.clone(),
+                            configuring: configuring.clone(),
+                            transport: payloads.clone(),
+                            events: send.clone(),
+                        })
+                    },
                 )?
                 else {
                     continue;
@@ -1845,7 +2582,7 @@ fn configure(
                                 .map_err(|error| Reason::plain(error.to_string()))?,
                         }))?;
                     }
-                    let mut w = sunrise_protocol::buf::Writer::new();
+                    let mut w = ::sunrise_core::vanilla_bytes::Writer::new();
                     w.string("sunrise");
                     reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
                         channel: "minecraft:brand".into(),
@@ -1860,7 +2597,7 @@ fn configure(
                         ),
                     }))?;
                     // And the mods' datapack registries it has (#811).
-                    if let Some(data) = crate::datapack_net::offer() {
+                    if let Some(data) = crate::datapack_net::offer().map_err(Reason::plain)? {
                         reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
                             channel: crate::datapack_net::OFFER_CHANNEL.into(),
                             data,
@@ -1875,8 +2612,13 @@ fn configure(
             }
             cfg::Clientbound::UpdateEnabledFeatures(p) => features = Some(p.features),
             cfg::Clientbound::RegistryData(mut r) => {
-                fill_known_entries(&mut r, resources.root());
-                config.queue(&io, send, ConfigurationAction::RegistryData(r))?;
+                let action = if r.registry == sunrise_protocol::item::consume_effects::REGISTRY {
+                    ConfigurationAction::ConsumeEffectTypes(r)
+                } else {
+                    fill_known_entries(&mut r, resources.root());
+                    ConfigurationAction::RegistryData(r)
+                };
+                config.queue(&io, send, action)?;
             }
             cfg::Clientbound::UpdateTags(t) => {
                 config.queue(&io, send, ConfigurationAction::UpdateTags(t))?;
@@ -1890,6 +2632,15 @@ fn configure(
             }
             cfg::Clientbound::ResourcePackPop(p) => {
                 let _ = send.send_wait(Event::PackPop(p.id));
+            }
+            // ClientCommonPacketListenerImpl.handlePostEffects: queue in listener order so
+            // earlier Ping/Pong replies drain before disconnect.packetError closes the connection.
+            cfg::Clientbound::PostEffects(_) => {
+                config.queue(
+                    &io,
+                    send,
+                    ConfigurationAction::PostEffects(Reason::keyed("disconnect.packetError", lang)),
+                )?;
             }
             // The game shows it immediately, before Joined/Reconfigured installs
             // the play registries. Only the dialog entries and tags are dynamic
@@ -1909,6 +2660,9 @@ fn configure(
             cfg::Clientbound::ServerLinks(p) => {
                 let _ = send.send_wait(Event::ServerLinks(p.links));
             }
+            cfg::Clientbound::CustomReportDetails(p) => {
+                let _ = send.send_wait(Event::CustomReportDetails(p.details));
+            }
             cfg::Clientbound::Transfer(p) => {
                 io.queue_transfer(send, p)?;
             }
@@ -1927,20 +2681,30 @@ fn configure(
                 };
                 let (resume, ready) = std::sync::mpsc::channel();
                 send.send_wait(Event::FinishConfiguration(Box::new(FinishConfiguration {
-                    listener: config,
+                    listener: config.clone(),
                     writer: writer.clone(),
                     configuring: configuring.clone(),
                     play,
+                    datapacks,
+                    custom_registries,
                     content_verified,
                     menu_extra_revision,
                     resume,
                 })))
                 .map_err(|error| Reason::plain(error.to_string()))?;
-                let registries = ready.recv().map_err(|_| Reason::plain("Disconnected"))??;
+                let (registries, datapacks, custom_registries) = match ready.recv() {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        if let Some(reason) = config.take_packet_error() {
+                            return Err(reason);
+                        }
+                        return Err(Reason::plain("Disconnected"));
+                    }
+                };
                 if let Some(features) = features {
                     let _ = send.send_wait(Event::Features(features));
                 }
-                return Ok(registries);
+                return Ok((registries, datapacks, custom_registries));
             }
             _ => {}
         }
@@ -1962,34 +2726,88 @@ fn brand_event(payload: &cfg::CustomPayload) -> Option<Event> {
             .map(Event::Brand),
         sunrise_protocol::quiet::CHANNEL => Some(Event::QuietCommands),
         sunrise_protocol::custom_book::CHANNEL => Some(Event::CustomBooks),
-        crate::lod_net::CHANNEL => {
-            crate::lod_net::Offer::decode(&payload.data).map(Event::FarTerrain)
-        }
         _ => None,
     }
 }
 
+/// Select the identity for initial configuration, before any client information is sent.
+fn native_client_identity(
+    c: &mut Connection,
+    network: Option<(&str, sunrise_hooks::ClientIdentity)>,
+    local_payloads: &crate::raw_payloads::Local,
+) -> Result<(), sunrise_protocol::Error> {
+    let Some((address, default)) = network else {
+        return send_identity(c, &sunrise_hooks::ClientIdentity::vanilla());
+    };
+    struct Host<'a>(&'a str);
+    impl mod_api::ClientIdentityHost for Host<'_> {
+        fn server_address(&self) -> &str {
+            self.0
+        }
+    }
+    let mut answer = None;
+    mod_api::dispatch_client_identity(&Host(address), &mut answer);
+    let Some(mod_api::ClientIdentity {
+        brand, payloads, ..
+    }) = answer
+    else {
+        return send_identity(c, &default);
+    };
+    let payloads = payloads
+        .into_iter()
+        .map(|payload| {
+            // An empty namespace still denotes `minecraft` on the wire. Check the
+            // effective channel so `:brand` cannot bypass engine ownership.
+            let channel = if payload.channel.namespace().is_empty() {
+                format!("minecraft:{}", payload.channel.path())
+            } else {
+                payload.channel.to_string()
+            };
+            if sunrise_protocol::packets::custom_payload::is_reserved_channel(&channel)
+                || local_payloads.owns(&channel)
+            {
+                return Err(sunrise_protocol::Error::new(format!(
+                    "client identity payload {channel} is reserved or transport-owned"
+                )));
+            }
+            // Identifier.STREAM_CODEC uses ByteBufCodecs.STRING_UTF8. Valid identifiers are ASCII.
+            if channel.len() > 32_767 {
+                return Err(sunrise_protocol::Error::new(
+                    "client identity payload identifier is longer than 32767 characters",
+                ));
+            }
+            Ok((channel, payload.bytes))
+        })
+        .collect::<Result<_, _>>()?;
+    send_identity(c, &sunrise_hooks::ClientIdentity { brand, payloads })
+}
+
 /// `ClientBrandRetriever.getClientModName`, then the identity's configuration payloads, in order.
+/// Every packet is encoded before any is sent, so an identity the codecs refuse sends nothing.
 fn send_identity(
     c: &mut Connection,
     identity: &sunrise_hooks::ClientIdentity,
 ) -> Result<(), sunrise_protocol::Error> {
-    let mut brand = sunrise_protocol::buf::Writer::new();
+    let mut brand = ::sunrise_core::vanilla_bytes::Writer::new();
     brand.string(&identity.brand);
     let brand = ("minecraft:brand", brand.data);
-    for (channel, data) in std::iter::once(brand).chain(
-        identity
-            .payloads
-            .iter()
-            .map(|(channel, data)| (channel.as_str(), data.clone())),
-    ) {
-        c.send(
-            &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+    let packets = std::iter::once(brand)
+        .chain(
+            identity
+                .payloads
+                .iter()
+                .map(|(channel, data)| (channel.as_str(), data.clone())),
+        )
+        .map(|(channel, data)| {
+            cfg::Serverbound::CustomPayload(cfg::CustomPayload {
                 channel: channel.into(),
                 data,
             })
-            .try_encode()?,
-        )?;
+            .try_encode()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for packet in &packets {
+        c.send(packet)?;
     }
     Ok(())
 }
@@ -1998,76 +2816,68 @@ fn send_identity(
 /// At most `sunrise_protocol::text::MAX_TEXT` bytes, as `plain`: a login-phase reason from a
 /// server is any JSON it likes.
 pub fn json_text(v: &serde_json::Value, lang: &Language) -> String {
-    use sunrise_protocol::text::{MAX_TEXT, push_capped};
-    match v {
-        serde_json::Value::String(s) => {
-            let mut out = String::new();
-            push_capped(&mut out, s);
-            out
-        }
-        serde_json::Value::Array(a) => {
-            let mut out = String::new();
-            for e in a {
-                if out.len() >= MAX_TEXT {
-                    break;
-                }
-                push_capped(&mut out, &json_text(e, lang));
-            }
-            out
-        }
-        serde_json::Value::Object(o) => {
-            let mut out = if let Some(t) = o.get("text").and_then(|t| t.as_str()) {
+    json_text_with(v, |key| lang.get(key).map(String::as_str))
+}
+
+fn json_text_with<'a>(v: &serde_json::Value, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
+    fn walk<'a, F: Fn(&str) -> Option<&'a str>>(v: &serde_json::Value, lookup: &F) -> String {
+        use sunrise_protocol::text::{MAX_TEXT, push_capped};
+        match v {
+            serde_json::Value::String(s) => {
                 let mut out = String::new();
-                push_capped(&mut out, t);
+                push_capped(&mut out, s);
                 out
-            } else if let Some(key) = o.get("translate").and_then(|t| t.as_str()) {
-                let args: Vec<String> = o
-                    .get("with")
-                    .and_then(|w| w.as_array())
-                    .map(|a| a.iter().map(|e| json_text(e, lang)).collect())
-                    .unwrap_or_default();
-                let pattern = lang
-                    .get(key)
-                    .cloned()
-                    .or_else(|| {
-                        o.get("fallback")
-                            .and_then(|f| f.as_str())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| key.to_owned());
-                sunrise_protocol::text::format_java(&pattern, &args)
-            } else {
-                String::new()
-            };
-            if let Some(extra) = o.get("extra").and_then(|e| e.as_array()) {
-                for e in extra {
+            }
+            serde_json::Value::Array(a) => {
+                let mut out = String::new();
+                for e in a {
                     if out.len() >= MAX_TEXT {
                         break;
                     }
-                    push_capped(&mut out, &json_text(e, lang));
+                    push_capped(&mut out, &walk(e, lookup));
                 }
+                out
             }
-            out
+            serde_json::Value::Object(o) => {
+                let mut out = if let Some(t) = o.get("text").and_then(|t| t.as_str()) {
+                    let mut out = String::new();
+                    push_capped(&mut out, t);
+                    out
+                } else if let Some(key) = o.get("translate").and_then(|t| t.as_str()) {
+                    let args: Vec<String> = o
+                        .get("with")
+                        .and_then(|w| w.as_array())
+                        .map(|a| a.iter().map(|e| walk(e, lookup)).collect())
+                        .unwrap_or_default();
+                    let pattern = lookup(key)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            o.get("fallback")
+                                .and_then(|f| f.as_str())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| key.to_owned());
+                    sunrise_protocol::text::format_java(&pattern, &args)
+                } else {
+                    String::new()
+                };
+                if let Some(extra) = o.get("extra").and_then(|e| e.as_array()) {
+                    for e in extra {
+                        if out.len() >= MAX_TEXT {
+                            break;
+                        }
+                        push_capped(&mut out, &walk(e, lookup));
+                    }
+                }
+                out
+            }
+            other => other.to_string(),
         }
-        other => other.to_string(),
     }
+    walk(v, &lookup)
 }
 
-/// The language a session resolves server-sent components with: the selected
-/// one as `lang` loaded it (`en_us` under it, packs included), so a menu title
-/// the server sends as a key follows the language screen. A process with no
-/// language set (a dedicated server's log) reads en_us.json.
-pub fn load_language(resources: &std::path::Path) -> Language {
-    if let Some(lang) = crate::lang::current() {
-        return lang.map().clone();
-    }
-    // No language screen ran (a dedicated server's log): en_us, with
-    // Sunrise's own strings included — the net thread resolves keys with
-    // this map (`Reason::keyed`).
-    sunrise_client_core::lang::Language::load(&[&resources.to_path_buf()], "en_us")
-        .map()
-        .clone()
-}
+pub use sunrise_sim::lang_load::load_language;
 
 /// Ask a server for its status (ServerStatusPinger): MOTD, players and the
 /// round trip time in milliseconds.
@@ -2200,7 +3010,7 @@ mod tests {
     use super::*;
     use sunrise_world::native_load_context::DataLoadOrigin;
 
-    fn empty_item_data(name: &str) -> (PathBuf, Arc<ItemData>) {
+    pub(super) fn empty_item_data(name: &str) -> (PathBuf, Arc<ItemData>) {
         let root =
             std::env::temp_dir().join(format!("sunrise-net-data-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2259,13 +3069,14 @@ mod tests {
                             &Cookies::default(),
                             &data,
                             &crate::raw_payloads::Transport::empty(),
+                            &LocalInventory::default(),
                         )
                     },
                     |_| {},
                 )
             });
             let mut server = Connection::local(server);
-            let mut brand = sunrise_protocol::buf::Writer::new();
+            let mut brand = ::sunrise_core::vanilla_bytes::Writer::new();
             brand.string("sunrise");
             server
                 .send(
@@ -2311,7 +3122,7 @@ mod tests {
         use sunrise_protocol::payload_negotiation::{CHANNEL, Control};
         for server_asks in [false, true] {
             let (root, data) = empty_item_data(&format!("mod-client-{server_asks}"));
-            let sent = crate::raw_payloads::test_support::with_client(|transport| {
+            let sent = client_payload_test_support::with_client(|transport| {
                 assert!(transport.local.has_mod_declarations());
                 let (client, server) = sunrise_protocol::connection::Pipe::pair();
                 let (mut reader, writer) = Connection::local(client).split();
@@ -2331,13 +3142,14 @@ mod tests {
                                 &Cookies::default(),
                                 &data,
                                 &transport,
+                                &LocalInventory::default(),
                             )
                         },
                         |_| {},
                     )
                 });
                 let mut server = Connection::local(server);
-                let mut brand = sunrise_protocol::buf::Writer::new();
+                let mut brand = ::sunrise_core::vanilla_bytes::Writer::new();
                 brand.string("vanilla");
                 let mut to_client = vec![cfg::Clientbound::CustomPayload(cfg::CustomPayload {
                     channel: "minecraft:brand".into(),
@@ -2391,7 +3203,7 @@ mod tests {
                     manifest
                         .entries()
                         .iter()
-                        .any(|e| e.id() == crate::raw_payloads::test_support::CHANNEL),
+                        .any(|e| e.id() == client_payload_test_support::CHANNEL),
                     "the Offer lists the mod's channel"
                 );
             } else {
@@ -2450,6 +3262,254 @@ mod tests {
         }
     }
 
+    struct JoinIdentityMod {
+        answers: Vec<(&'static str, mod_api::ClientIdentity)>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for JoinIdentityMod {
+        fn client_identity(
+            &self,
+            host: &dyn mod_api::ClientIdentityHost,
+            _: &mut mod_api::ClientIdentityEvent,
+        ) -> Option<mod_api::ClientIdentity> {
+            let address = host.server_address();
+            self.seen.lock().unwrap().push(address.to_owned());
+            self.answers
+                .iter()
+                .find(|(target, _)| *target == address)
+                .map(|(_, answer)| answer.clone())
+        }
+    }
+
+    #[test]
+    fn initial_identity_uses_the_mod_answer_for_each_network_join() {
+        use mod_api::{ClientIdentity, ClientIdentityPayload, Identifier, ModEntry};
+        use sunrise_protocol::connection::Pipe;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let later_seen = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![
+            ModEntry::new(
+                "first_identity",
+                Box::new(JoinIdentityMod {
+                    answers: vec![
+                        (
+                            "Join.Example:25572",
+                            ClientIdentity::new(
+                                "custom",
+                                vec![
+                                    ClientIdentityPayload::new(
+                                        Identifier::parse("fixture:first").unwrap(),
+                                        vec![5, 9],
+                                    ),
+                                    ClientIdentityPayload::new(
+                                        Identifier::parse("fixture:second").unwrap(),
+                                        vec![],
+                                    ),
+                                ],
+                            ),
+                        ),
+                        ("Next.Example:25573", ClientIdentity::new("moved", vec![])),
+                    ],
+                    seen: seen.clone(),
+                }),
+            ),
+            ModEntry::new(
+                "later_identity",
+                Box::new(JoinIdentityMod {
+                    answers: vec![("Join.Example:25572", ClientIdentity::new("later", vec![]))],
+                    seen: later_seen.clone(),
+                }),
+            ),
+        ];
+        mod_platform::testing::with_mods(mods.into(), || {
+            let local = crate::raw_payloads::Local::empty();
+            for (address, expected) in [
+                (
+                    Some("Join.Example:25572"),
+                    vec![
+                        ("minecraft:brand", b"\x06custom".as_slice()),
+                        ("fixture:first", &[5, 9]),
+                        ("fixture:second", &[]),
+                    ],
+                ),
+                (
+                    Some("Next.Example:25573"),
+                    vec![("minecraft:brand", b"\x05moved".as_slice())],
+                ),
+                (
+                    Some("Elsewhere.Example"),
+                    vec![
+                        ("minecraft:brand", b"\x05layer".as_slice()),
+                        ("fixture:layer", &[3]),
+                    ],
+                ),
+                (None, vec![("minecraft:brand", b"\x07vanilla".as_slice())]),
+            ] {
+                let network = address.map(|address| {
+                    (
+                        address,
+                        sunrise_hooks::ClientIdentity {
+                            brand: "layer".into(),
+                            payloads: vec![("fixture:layer".into(), vec![3])],
+                        },
+                    )
+                });
+                let (client, server) = Pipe::pair();
+                let mut client = Connection::local(client);
+                native_client_identity(&mut client, network, &local).unwrap();
+                drop(client);
+                let mut server = Connection::local(server);
+                for (channel, bytes) in expected {
+                    let (id, body) = server.recv().unwrap();
+                    let cfg::Serverbound::CustomPayload(payload) =
+                        cfg::Serverbound::decode(id, &body).unwrap()
+                    else {
+                        panic!("expected a custom payload");
+                    };
+                    assert_eq!(
+                        (payload.channel.as_str(), payload.data.as_slice()),
+                        (channel, bytes)
+                    );
+                }
+                assert!(server.recv().is_err(), "a packet after the expected ones");
+            }
+        });
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "Join.Example:25572",
+                "Next.Example:25573",
+                "Elsewhere.Example"
+            ]
+        );
+        assert_eq!(later_seen.lock().unwrap().as_slice(), ["Elsewhere.Example"]);
+    }
+
+    fn assert_refused_identity_channel(channel: mod_api::Identifier, diagnostic: &str) {
+        use mod_api::{ClientIdentity, ClientIdentityPayload, ModEntry};
+        use sunrise_protocol::connection::Pipe;
+
+        mod_platform::testing::with_mods(
+            vec![ModEntry::new(
+                "refused_identity",
+                Box::new(JoinIdentityMod {
+                    answers: vec![(
+                        "Join.Example",
+                        ClientIdentity::new(
+                            "custom",
+                            vec![ClientIdentityPayload::new(channel, b"\x03two".to_vec())],
+                        ),
+                    )],
+                    seen: Arc::default(),
+                }),
+            )]
+            .into(),
+            || {
+                let (client, server) = Pipe::pair();
+                let mut client = Connection::local(client);
+                let error = native_client_identity(
+                    &mut client,
+                    Some(("Join.Example", sunrise_hooks::ClientIdentity::vanilla())),
+                    &crate::raw_payloads::Local::empty(),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains(diagnostic), "{error}");
+                drop(client);
+                assert!(
+                    Connection::local(server).recv().is_err(),
+                    "sent part of a refused identity"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn initial_identity_sends_nothing_unless_every_packet_fits() {
+        use mod_api::{ClientIdentity, ClientIdentityPayload, Identifier, ModEntry};
+        use sunrise_protocol::connection::Pipe;
+
+        let payload = |len| {
+            vec![ClientIdentityPayload::new(
+                Identifier::parse("fixture:body").unwrap(),
+                vec![7; len],
+            )]
+        };
+        // ServerboundCustomPayloadPacket.MAX_PAYLOAD_SIZE is 32767 bytes; BrandPayload.write
+        // writes the brand with FriendlyByteBuf.writeUtf, at most 32767 characters.
+        for (brand, payloads, sent) in [
+            ("custom".to_owned(), payload(32_767), true),
+            ("custom".to_owned(), payload(32_768), false),
+            ("b".repeat(32_768), payload(0), false),
+        ] {
+            let answer = ClientIdentity::new(brand.clone(), payloads);
+            mod_platform::testing::with_mods(
+                vec![ModEntry::new(
+                    "limits",
+                    Box::new(JoinIdentityMod {
+                        answers: vec![("Join.Example", answer)],
+                        seen: Arc::default(),
+                    }),
+                )]
+                .into(),
+                || {
+                    let (client, server) = Pipe::pair();
+                    let mut client = Connection::local(client);
+                    let result = native_client_identity(
+                        &mut client,
+                        Some(("Join.Example", sunrise_hooks::ClientIdentity::vanilla())),
+                        &crate::raw_payloads::Local::empty(),
+                    );
+                    drop(client);
+                    let mut server = Connection::local(server);
+                    if sent {
+                        result.unwrap();
+                        let mut received = Vec::new();
+                        while let Ok((id, body)) = server.recv() {
+                            let cfg::Serverbound::CustomPayload(payload) =
+                                cfg::Serverbound::decode(id, &body).unwrap()
+                            else {
+                                panic!("expected a custom payload");
+                            };
+                            received.push((payload.channel.to_string(), payload.data.len()));
+                        }
+                        assert_eq!(
+                            received,
+                            [
+                                ("minecraft:brand".to_owned(), 7),
+                                ("fixture:body".to_owned(), 32_767)
+                            ]
+                        );
+                    } else {
+                        assert!(result.is_err(), "brand of {} bytes", brand.len());
+                        assert!(server.recv().is_err(), "sent part of a refused identity");
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn initial_identity_refuses_brand_as_an_extra_payload() {
+        for namespace in ["minecraft", ""] {
+            assert_refused_identity_channel(
+                mod_api::Identifier::from_parts(namespace, "brand").unwrap(),
+                "minecraft:brand is reserved",
+            );
+        }
+    }
+
+    #[test]
+    fn initial_identity_refuses_an_overlong_channel_identifier() {
+        // The namespace and colon make this 32,768 characters (Identifier.STREAM_CODEC).
+        assert_refused_identity_channel(
+            mod_api::Identifier::from_parts("fixture", &"x".repeat(32_760)).unwrap(),
+            "identifier is longer than 32767 characters",
+        );
+    }
+
     #[test]
     fn configuration_keeps_mod_lists_private_until_the_server_identifies_as_sunrise() {
         for server_brand in ["vanilla", "sunrise"] {
@@ -2476,6 +3536,7 @@ mod tests {
                             &Cookies::default(),
                             &data,
                             &crate::raw_payloads::Transport::empty(),
+                            &LocalInventory::default(),
                         )
                     },
                     |_| {},
@@ -2505,7 +3566,7 @@ mod tests {
                 cfg::Serverbound::Pong(cfg::Ping { id: 17 }),
                 "an unidentified server received a mod announcement"
             );
-            let mut brand = sunrise_protocol::buf::Writer::new();
+            let mut brand = ::sunrise_core::vanilla_bytes::Writer::new();
             brand.string(server_brand);
             server
                 .send(
@@ -2595,6 +3656,109 @@ mod tests {
         let v = serde_json::json!({ "text": "", "extra": [v.clone(), v] });
         let text = json_text(&v, &Language::default());
         assert!(text.len() <= sunrise_protocol::text::MAX_TEXT);
+    }
+
+    #[test]
+    fn disconnect_reasons_layer_runtime_overrides_over_pack_only_session_maps() {
+        use crate::lang::{self, Language as ClientLanguage};
+        use std::path::Path;
+
+        // Unmodded mid-session locale change keeps resolving from the session's captured map.
+        {
+            let _isolated = lang::isolate_publication(ClientLanguage::of(
+                "en_us",
+                [("disconnect.test".into(), "English pack".into())],
+            ));
+            let session_lang = load_language(Path::new(""));
+            lang::set(ClientLanguage::of(
+                "de_de",
+                [("disconnect.test".into(), "German pack".into())],
+            ));
+            assert_eq!(
+                Reason::component(r#"{"translate":"disconnect.test"}"#, &session_lang).text,
+                "English pack"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.test", &[]), &session_lang).text,
+                "English pack"
+            );
+        }
+
+        // A session opened during an override still captures the pack-only fallback.
+        {
+            let _isolated = lang::isolate_publication(ClientLanguage::of(
+                "en_us",
+                [
+                    ("disconnect.test".into(), "Pack reason".into()),
+                    ("disconnect.wrap".into(), "Wrap: %s".into()),
+                ],
+            ));
+            lang::set_mod_entries(
+                "disconnect_mod",
+                "en_us",
+                HashMap::from([
+                    ("disconnect.test".into(), "Mod reason".into()),
+                    ("disconnect.mod_only".into(), "Mod only".into()),
+                ]),
+            );
+            let session_lang = load_language(Path::new(""));
+            assert_eq!(
+                Reason::component(r#"{"translate":"disconnect.test"}"#, &session_lang).text,
+                "Mod reason"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.test", &[]), &session_lang).text,
+                "Mod reason"
+            );
+            assert_eq!(
+                Reason::component(
+                    r#"{"translate":"disconnect.wrap","with":[{"translate":"disconnect.mod_only"}]}"#,
+                    &session_lang,
+                )
+                .text,
+                "Wrap: Mod only"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.mod_only", &[]), &session_lang).text,
+                "Mod only"
+            );
+
+            lang::clear_mod_entries("disconnect_mod");
+            assert_eq!(
+                Reason::component(r#"{"translate":"disconnect.test"}"#, &session_lang).text,
+                "Pack reason"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.test", &[]), &session_lang).text,
+                "Pack reason"
+            );
+            assert_eq!(
+                Reason::component(
+                    r#"{"translate":"disconnect.mod_only","fallback":"Fallback"}"#,
+                    &session_lang,
+                )
+                .text,
+                "Fallback"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.mod_only", &[]), &session_lang).text,
+                "disconnect.mod_only"
+            );
+
+            lang::set_mod_entries(
+                "disconnect_mod",
+                "en_us",
+                HashMap::from([("disconnect.test".into(), "Late override".into())]),
+            );
+            assert_eq!(
+                Reason::component(r#"{"translate":"disconnect.test"}"#, &session_lang).text,
+                "Late override"
+            );
+            assert_eq!(
+                Reason::tag(&translatable("disconnect.test", &[]), &session_lang).text,
+                "Late override"
+            );
+        }
     }
 
     fn pack(namespace: &str, id: &str, version: &str) -> cfg::KnownPack {
@@ -2707,6 +3871,8 @@ mod tests {
                 cfg::ClientInformation::new(8),
                 Arc::new(Language::new()),
                 Arc::clone(&data),
+                Arc::default(),
+                LocalInventory::default(),
             );
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -2932,16 +4098,18 @@ mod tests {
             let (send, _events) = event_channel();
             let _ = done.send(receive_play(
                 &mut reader,
+                Arc::default(),
                 &Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(disconnect_language()),
                 &send,
                 &Cookies::default(),
-                &Arc::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
                 &crate::raw_payloads::Transport::empty(),
                 &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
             ));
         });
         let ended = result
@@ -2962,21 +4130,33 @@ mod tests {
         let lang = disconnect_language();
         let reset = || sunrise_protocol::Error::new("Connection reset by peer");
         let end = |result, failure| connection_end(result, failure, &lang);
-        let (why, by_server) = end(Err(Reason::lost(reset(), &lang)), None);
+        let (why, by_server) = end(Err(connection_lost(reset(), &lang)), None);
         assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
         assert!(!by_server);
         for quiet in [
             sunrise_protocol::Error::timed_out(),
             sunrise_protocol::Error::end_of_stream(),
         ] {
-            assert_eq!(end(Err(Reason::lost(quiet, &lang)), None).0.fault, None);
+            assert_eq!(end(Err(connection_lost(quiet, &lang)), None).0.fault, None);
         }
         // A write that failed first: the reader then only saw the stream end.
-        let eof = Reason::lost(sunrise_protocol::Error::end_of_stream(), &lang);
+        let eof = connection_lost(sunrise_protocol::Error::end_of_stream(), &lang);
         let (why, by_server) = end(Err(eof), Some(reset()));
         assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
         assert_eq!(why.text, "Internal Exception: Connection reset by peer");
         assert!(!by_server);
+        // A reply that then met the closed writer is a transport end too: the first write's
+        // error still names the cause, not the closed writer's.
+        let closed = connection_lost(sunrise_protocol::Error::new("Disconnected"), &lang);
+        let (why, _) = end(Err(closed), Some(reset()));
+        assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
+        // A refusal this client chose is no failure, whatever the writer saw after it: no report.
+        let refused = Reason::keyed("disconnect.packetError", &lang);
+        let (why, by_server) = end(Err(refused), Some(reset()));
+        assert_eq!(
+            (why.key.as_deref(), why.fault, by_server),
+            (Some("disconnect.packetError"), None, false)
+        );
         // The server's own reason is not a failure, whatever the writer saw after it.
         let kicked = Reason::component(r#"{"text":"Kicked"}"#, &lang);
         let (why, by_server) = end(Ok(kicked), Some(reset()));
@@ -2989,15 +4169,30 @@ mod tests {
     #[test]
     fn lost_connections_read_like_vanillas_disconnect_reasons() {
         let lang = disconnect_language();
-        let lost = |e| connection_lost(e, &lang);
-        assert_eq!(lost(sunrise_protocol::Error::timed_out()), "Timed out");
+        let lost = |e| {
+            let reason = connection_lost(e, &lang);
+            (reason.key, reason.text)
+        };
+        assert_eq!(
+            lost(sunrise_protocol::Error::timed_out()),
+            (
+                Some("disconnect.timeout".to_owned()),
+                "Timed out".to_owned()
+            )
+        );
         assert_eq!(
             lost(sunrise_protocol::Error::end_of_stream()),
-            "End of stream"
+            (
+                Some("disconnect.endOfStream".to_owned()),
+                "End of stream".to_owned(),
+            )
         );
         assert_eq!(
             lost(sunrise_protocol::Error::new("Bad VarInt")),
-            "Internal Exception: Bad VarInt"
+            (
+                Some("disconnect.genericReason".to_owned()),
+                "Internal Exception: Bad VarInt".to_owned(),
+            )
         );
     }
 
@@ -3022,6 +4217,7 @@ mod tests {
                         &Cookies::default(),
                         &data,
                         &crate::raw_payloads::Transport::empty(),
+                        &LocalInventory::default(),
                     )
                 },
                 |_| {},
@@ -3050,6 +4246,62 @@ mod tests {
         assert!(thread.join().unwrap().is_ok());
         drop(writer);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configuration_accepts_a_resource_pack_prompt_with_a_builtin_item_hover() {
+        let root = TempDirGuard(std::env::temp_dir().join(format!(
+            "sunrise-net-config-item-hover-{}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        std::fs::write(root.0.join("items.json"), r#"{"minecraft:diamond":{}}"#).unwrap();
+        let data =
+            crate::test_resources::item_data(&root.0, DataLoadOrigin::ClientPreload).unwrap();
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (prompt, _) = sunrise_core::nbt::parse_snbt(
+            r#"{text:"Pack prompt",hover_event:{action:show_item,id:"minecraft:diamond"}}"#,
+        )
+        .unwrap();
+        let request = cfg::ResourcePackPush {
+            id: 42,
+            url: "https://example.invalid/pack.zip".into(),
+            hash: String::new(),
+            required: false,
+            prompt: Some(prompt),
+        };
+        let mut server = Connection::local(server);
+        for packet in [
+            cfg::Clientbound::ResourcePackPush(request.clone()),
+            cfg::Clientbound::FinishConfiguration(Empty),
+        ] {
+            server.send(&packet.encode()).unwrap();
+        }
+        let mut received = None;
+        drive_configuration(
+            |send| {
+                configure(
+                    &mut reader,
+                    &writer,
+                    &Arc::new(AtomicBool::new(true)),
+                    &Language::new(),
+                    send,
+                    &Cookies::default(),
+                    &data,
+                    &crate::raw_payloads::Transport::empty(),
+                    &LocalInventory::default(),
+                )
+            },
+            |event| {
+                if let Event::PackPush(request) = event {
+                    received = Some(request);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(received, Some(request));
     }
 
     #[test]
@@ -3108,6 +4360,7 @@ mod tests {
                     &Cookies::default(),
                     &data,
                     &crate::raw_payloads::Transport::empty(),
+                    &LocalInventory::default(),
                 ),
                 |event| effects.push(event)
             )
@@ -3133,8 +4386,287 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// #3384: a client asked which `sunrise:menu_extra` layout it reads answers its revision
-    /// in configuration, and keeps it for play (a server that never asked serves the legacy layout).
+    #[test]
+    fn configuration_installs_the_server_consume_effect_ids() {
+        use sunrise_core::nbt::Tag;
+        use sunrise_protocol::item::{Hashed, Stack, component, consume_effects};
+        use sunrise_protocol::registry::{Builtin, Ids, SyncedNames};
+
+        #[derive(mod_api::Wire)]
+        struct Charge {
+            points: u16,
+        }
+
+        struct Effects;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Effects {
+            fn register(
+                &self,
+                registrar: &mut dyn mod_api::Registrar,
+                _: &mod_api::RegistrationContext,
+            ) {
+                for key in ["effect_test:charge", "effect_test:other"] {
+                    registrar
+                        .register_consume_effect_type(
+                            mod_api::Identifier::parse(key).unwrap(),
+                            mod_api::ConsumeEffectType::new::<Charge>(
+                                |fields| match fields.get(&"points".into()) {
+                                    Some(Tag::Int(points)) => u16::try_from(*points)
+                                        .map(|points| Charge { points })
+                                        .map_err(|error| error.to_string()),
+                                    _ => Err("expected points".into()),
+                                },
+                                |charge| {
+                                    Ok([
+                                        ("points".into(), Tag::Int(i32::from(charge.points))),
+                                        ("samples".into(), Tag::IntArray(vec![3, 4])),
+                                        ("flag".into(), Tag::Byte(7)),
+                                    ]
+                                    .into())
+                                },
+                            ),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("effect_test", Box::new(Effects))].into();
+        sunrise_world::component_value::consume_effects::with_test_registry(|| {
+            mod_platform::testing::with_mods(mods.clone(), || {
+                mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
+                crate::item_sync::install_consume_effect_codecs().unwrap();
+
+                let (root, resources) = empty_item_data("consume-effects");
+                let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                let (mut reader, writer) = Connection::local(client).split();
+                let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+                let (send, events) = event_channel();
+                let mut server = Connection::local(server);
+                let mut entries: Vec<_> = consume_effects::configuration()
+                    .map(|(id, schema)| cfg::RegistryEntry {
+                        id: id.into(),
+                        data: Some(Tag::Long(schema as i64)),
+                    })
+                    .collect();
+                assert_eq!(entries[5].id, "effect_test:charge");
+                // The server uses different IDs, including a built-in ID occupied by a native type.
+                entries.swap(0, 5);
+                entries.swap(5, 6);
+                server
+                    .send(
+                        &cfg::Clientbound::RegistryData(cfg::RegistryData {
+                            registry: consume_effects::REGISTRY.into(),
+                            entries,
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+                server
+                    .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+                    .unwrap();
+                let worker = std::thread::spawn(move || {
+                    configure(
+                        &mut reader,
+                        &writer,
+                        &Arc::new(AtomicBool::new(true)),
+                        &Language::new(),
+                        &send,
+                        &Cookies::default(),
+                        &resources,
+                        &crate::raw_payloads::Transport::empty(),
+                        &LocalInventory::default(),
+                    )
+                });
+                // The configuration actor resolves codecs on the same thread that installed
+                // the scoped fixture; the reader only queues the server's advertised IDs.
+                let timeout = Duration::from_secs(5);
+                let (event, _credit) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+                let Event::Configuration(task) = event else {
+                    panic!("expected the registry update before finishing configuration");
+                };
+                assert!(task.handle().is_none());
+                let (event, _credit) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+                let Event::FinishConfiguration(change) = event else {
+                    panic!("expected the configuration finish task");
+                };
+                change.acknowledge();
+                let (registries, _, _) = worker.join().unwrap().unwrap();
+                assert_eq!(registries.consume_effect_id("effect_test:charge"), Some(0));
+                assert_eq!(
+                    registries.consume_effect_id("minecraft:apply_effects"),
+                    Some(6)
+                );
+
+                let mut components = vec![String::new(); component::DEATH_PROTECTION as usize + 1];
+                components[component::CONSUMABLE as usize] = "minecraft:consumable".into();
+                components[component::DEATH_PROTECTION as usize] =
+                    "minecraft:death_protection".into();
+                let builtin = Builtin {
+                    registries: [
+                        (
+                            "minecraft:item".into(),
+                            Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+                        ),
+                        (
+                            "minecraft:data_component_type".into(),
+                            Ids::from_names(components),
+                        ),
+                        (
+                            "minecraft:sound_event".into(),
+                            Ids::from_names(vec![
+                                String::new(),
+                                "minecraft:entity.generic.eat".into(),
+                            ]),
+                        ),
+                    ]
+                    .into(),
+                };
+                let effect = Tag::compound([
+                    ("type", Tag::String("effect_test:charge".into())),
+                    ("points", Tag::Int(0x1234)),
+                ]);
+                let mut item = crate::items::ItemStack::new("minecraft:stone", 1);
+                for (name, field) in [
+                    ("minecraft:consumable", "on_consume_effects"),
+                    ("minecraft:death_protection", "death_effects"),
+                ] {
+                    item.data_mut().set_other(
+                        name,
+                        Some(Tag::compound([(field, Tag::List(vec![effect.clone()]))])),
+                    );
+                }
+                let encode = |item| {
+                    crate::item_sync::net_stack::stack_to_network(
+                        |_| 1,
+                        |registry, name| {
+                            if registry == consume_effects::REGISTRY {
+                                registries.consume_effect_id(name)
+                            } else {
+                                builtin.get(registry)?.id(name)
+                            }
+                        },
+                        &Some(item),
+                    )
+                    .unwrap()
+                };
+                let stack = encode(item);
+                let Some(sunrise_protocol::item::Component::Raw(death)) =
+                    stack.component(component::DEATH_PROTECTION)
+                else {
+                    panic!("expected a death protection stream");
+                };
+                assert_eq!(death, &[1, 0, 0x34, 0x12]); // one effect, server ID 0, Wire u16
+                let body = play::Clientbound::ContainerSetContent(play::ContainerSetContent {
+                    container: 0,
+                    state: 1,
+                    items: vec![Some(Stack::new(1, 3)), Some(stack.clone())],
+                    carried: None,
+                })
+                .encode();
+
+                // This layout is fixed for the connection, even when the gameplay listener is off.
+                assert!(mod_api::__private::set_mod_enabled("effect_test", false));
+                let mut reader = Reader::new(&body).with_names(&registries);
+                let id = reader.varint().unwrap();
+                let play::Clientbound::ContainerSetContent(update) =
+                    play::Clientbound::decode_reader(id, reader).unwrap()
+                else {
+                    panic!("expected full container update");
+                };
+                assert_eq!(
+                    update.items[0]
+                        .as_ref()
+                        .map(|stack| (stack.item, stack.count)),
+                    Some((1, 3))
+                );
+                let received = update.items[1].as_ref().unwrap();
+                let client = crate::item_sync::from_network(received, &builtin, &registries);
+                for effects in [
+                    &client.consumable(None).unwrap().effects[..],
+                    client.death_protection(None).unwrap(),
+                ] {
+                    let [crate::items::ConsumeEffect::Native(effect)] = effects else {
+                        panic!("expected custom effect: {effects:?}");
+                    };
+                    let data = &effect.data;
+                    assert_eq!(effect.kind.as_ref(), "effect_test:charge");
+                    assert_eq!(data.get("points"), Some(&Tag::Int(0x1234)));
+                    assert_eq!(data.get("samples"), Some(&Tag::IntArray(vec![3, 4])));
+                    assert_eq!(data.get("flag"), Some(&Tag::Byte(7)));
+                }
+                let names = SyncedNames {
+                    builtin: &builtin,
+                    dynamic: &registries,
+                };
+                let before = Hashed::create(&stack, &names).unwrap();
+                assert_eq!(Hashed::create(received, &names).unwrap(), before);
+                assert_eq!(Hashed::create(&encode(client), &names).unwrap(), before);
+                // A connection without this registry never exposes local custom codecs.
+                let vanilla = Dynamic::default();
+                assert_eq!(vanilla.consume_effect_id("effect_test:charge"), None);
+                let mut reader = Reader::new(&[5, 0x34, 0x12]).with_names(&vanilla);
+                assert!(consume_effects::read_kind(&mut reader).is_err());
+                std::fs::remove_dir_all(root).unwrap();
+            })
+        });
+    }
+
+    #[test]
+    fn malformed_consume_effect_ids_refuse_play_after_pending_configuration_replies() {
+        let (root, resources) = empty_item_data("bad-consume-effects");
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let mut server = Connection::local(server);
+        server
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let ping = cfg::Ping { id: 7 };
+        for packet in [
+            cfg::Clientbound::Ping(ping.clone()),
+            cfg::Clientbound::RegistryData(cfg::RegistryData {
+                registry: sunrise_protocol::item::consume_effects::REGISTRY.into(),
+                entries: Vec::new(), // Missing the built-in codec rows.
+            }),
+            cfg::Clientbound::FinishConfiguration(Empty),
+        ] {
+            server.send(&packet.encode()).unwrap();
+        }
+
+        let configuring = Arc::new(AtomicBool::new(true));
+        let error = drive_configuration(
+            |send| {
+                configure(
+                    &mut reader,
+                    &writer,
+                    &configuring,
+                    &Language::new(),
+                    send,
+                    &Cookies::default(),
+                    &resources,
+                    &crate::raw_payloads::Transport::empty(),
+                    &LocalInventory::default(),
+                )
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.text.contains("missing built-in consume effect type"));
+        assert!(configuring.load(Ordering::Acquire));
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::Pong(ping)
+        );
+        assert!(server.recv().unwrap_err().is_end_of_stream());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #3384: a client asked which `sunrise:menu_extra` revision it supports answers its revision
+    /// in configuration and keeps it for play.
     #[test]
     fn configuration_answers_the_menu_extra_revision_query() {
         let (root, data) = empty_item_data("menu-extra-revision");
@@ -3154,6 +4686,7 @@ mod tests {
                         &Cookies::default(),
                         &data,
                         &crate::raw_payloads::Transport::empty(),
+                        &LocalInventory::default(),
                     )
                 },
                 |_| {},
@@ -3183,7 +4716,7 @@ mod tests {
         let revision = thread
             .join()
             .unwrap()
-            .map(|registries| registries.menu_extra_revision)
+            .map(|(registries, _, _)| registries.menu_extra_revision)
             .unwrap_or(0);
         drop(writer);
         std::fs::remove_dir_all(root).unwrap();
@@ -3221,6 +4754,7 @@ mod tests {
                         &Cookies::default(),
                         &data,
                         &crate::raw_payloads::Transport::empty(),
+                        &LocalInventory::default(),
                     )
                 },
                 |_| {},
@@ -3295,11 +4829,11 @@ mod tests {
                 counters: Arc::new(Mutex::new(None)),
                 cookies: Cookies::default(),
                 debug: false,
-                far: Arc::default(),
                 recorder: Arc::new(Mutex::new(None)),
                 pings: Arc::default(),
                 serial: next_serial(),
-                lan: false,
+                payload_output: std::sync::OnceLock::new(),
+                memory: false,
             };
             let started = std::time::Instant::now();
             if explicit_disconnect {
@@ -3345,16 +4879,18 @@ mod tests {
         let thread = std::thread::spawn(move || {
             receive_play(
                 &mut reader,
+                Arc::default(),
                 &thread_writer,
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(Language::new()),
                 &send,
                 &Cookies::default(),
-                &Arc::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
                 &crate::raw_payloads::Transport::empty(),
                 &thread_pings,
+                &Arc::default(),
+                &LocalInventory::default(),
             )
         });
         let mut server = Connection::local(server);
@@ -3426,28 +4962,31 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
-            far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             pings: Arc::default(),
             serial: next_serial(),
-            lan: false,
+            payload_output: std::sync::OnceLock::new(),
+            memory: false,
         };
         let (configuring, cookies) = (session.configuring.clone(), session.cookies.clone());
+        let recorder = session.recorder.clone();
         let thread = std::thread::spawn(move || {
             let result = receive_play(
                 &mut reader,
+                Arc::default(),
                 &writer,
                 &configuring,
                 &Arc::new(Language::new()),
                 &send,
                 &cookies,
-                &Arc::default(),
                 &data,
-                &Arc::new(Mutex::new(None)),
+                &recorder,
                 &crate::raw_payloads::Transport::empty(),
                 &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
             );
-            report_connection_end(result, &writer, &Language::new(), &send);
+            report_connection_end(result, &writer, &Language::new(), &send, true);
         });
         let server = Connection::local(server);
         server
@@ -3455,6 +4994,73 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         (root, server, session, thread)
+    }
+
+    #[test]
+    fn a_malformed_standalone_debug_sample_disconnects_without_waiting_for_the_peer() {
+        for (sample, kind) in [(vec![0; 4], 1), (vec![0; 5], play::DEBUG_SAMPLE_TICK_TIME)] {
+            let (root, mut server, session, reader) =
+                bundle_pipe("malformed-debug-sample", 1 << 20);
+            let recorder = TestRecorder::default();
+            *session.recorder.lock().unwrap() = Some(Box::new(recorder.clone()));
+            let valid = play::Clientbound::DebugSample(play::DebugSample {
+                sample: vec![1],
+                kind: play::DEBUG_SAMPLE_TICK_TIME,
+            });
+            server.send(&valid.encode()).unwrap();
+            let (event, _credit) = session
+                .events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap()
+                .into_parts();
+            assert!(matches!(event, Event::Packet(packet) if *packet == valid));
+            server
+                .send(&play::Clientbound::DebugSample(play::DebugSample { sample, kind }).encode())
+                .unwrap();
+            let result = session.events.recv_timeout_owned(Duration::from_secs(5));
+            drop(server);
+            reader.join().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(recorder.decoded(), [valid]);
+            let (event, _credit) = result.unwrap().into_parts();
+            assert!(matches!(
+                event,
+                Event::Disconnected {
+                    from_server: false,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn block_entity_data_with_a_non_compound_root_disconnects_before_ingress() {
+        let (root, mut server, session, reader) = bundle_pipe("invalid-block-entity-root", 1 << 20);
+        let recorder = TestRecorder::default();
+        *session.recorder.lock().unwrap() = Some(Box::new(recorder.clone()));
+        server
+            .send(
+                &play::Clientbound::BlockEntityData(play::BlockEntityData {
+                    pos: [0; 3],
+                    kind: 0,
+                    tag: Tag::Int(1),
+                })
+                .encode(),
+            )
+            .unwrap();
+        let event = session.events.recv_timeout_owned(Duration::from_secs(5));
+        drop(server);
+        reader.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(recorder.decoded().is_empty());
+        let (event, _credit) = event.unwrap().into_parts();
+        assert!(matches!(
+            event,
+            Event::Disconnected {
+                from_server: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3490,13 +5096,9 @@ mod tests {
         };
         assert!(events.stats().reserved_bytes > capacity);
         assert_eq!(bundle.packets.len(), 4096);
-        assert!(
-            bundle
-                .packets
-                .iter()
-                .enumerate()
-                .all(|(id, p)| *p == ping(id as i32))
-        );
+        assert!(bundle.packets.iter().enumerate().all(
+            |(id, p)| matches!(p, BundleMember::Packet(packet) if *packet == ping(id as i32))
+        ));
         assert!(events.try_recv_owned().is_err());
         drop(bundle);
         drop(credit);
@@ -3505,7 +5107,7 @@ mod tests {
         let (end, end_credit) = events.recv_timeout_owned(timeout).unwrap().into_parts();
         assert!(
             matches!(end, Event::Disconnected { from_server: false, key: Some(key), .. }
-            if key == "multiplayer.disconnect.invalid_packet")
+            if key == "disconnect.genericReason")
         );
         assert!(events.try_recv_owned().is_err());
         drop(end_credit);
@@ -3534,7 +5136,7 @@ mod tests {
         assert!(matches!(
             event,
             Event::Disconnected { from_server: false, key: Some(key), .. }
-                if key == "multiplayer.disconnect.invalid_packet"
+                if key == "disconnect.genericReason"
         ));
         assert!(events.try_recv_owned().is_err());
         assert!(server.recv().is_err());
@@ -3549,7 +5151,7 @@ mod tests {
         let members = 64;
         let one = Event::INGRESS_RECORD_OVERHEAD
             + std::mem::size_of::<CompletedBundle>()
-            + members * std::mem::size_of::<C>()
+            + members * std::mem::size_of::<BundleMember>()
             + sunrise_mod_runtime::byte_channel::message_overhead::<Event>();
         let capacity = one * 2;
         let (root, mut server, session, thread) = bundle_pipe("bundle-aggregate", capacity);
@@ -3578,7 +5180,7 @@ mod tests {
                 bundle
                     .packets
                     .iter()
-                    .all(|packet| *packet == C::Ping(cfg::Ping { id }))
+                    .all(|packet| matches!(packet, BundleMember::Packet(p) if *p == C::Ping(cfg::Ping { id })))
             );
             lease
         };
@@ -3791,7 +5393,7 @@ mod tests {
             assert_eq!(cfg::Serverbound::decode(id, &body).unwrap(), expected);
         }
         let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
-        assert!(matches!(event, Event::Reconfigured(_)));
+        assert!(matches!(event, Event::Reconfigured { .. }));
         server.writer.shutdown();
         thread.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -3854,16 +5456,18 @@ mod tests {
         let thread = std::thread::spawn(move || {
             receive_play(
                 &mut reader,
+                Arc::default(),
                 &thread_writer,
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(Language::new()),
                 &send,
                 &Cookies::default(),
-                &Arc::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
                 &crate::raw_payloads::Transport::empty(),
                 &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
             )
         });
         let mut server = Connection::local(server);
@@ -3918,11 +5522,11 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
-            far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             pings: Arc::default(),
             serial: next_serial(),
-            lan: false,
+            payload_output: std::sync::OnceLock::new(),
+            memory: false,
         };
         let mut server = Connection::local(server);
         let payload = |size| {
@@ -3980,11 +5584,11 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
-            far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             pings: Arc::default(),
             serial: next_serial(),
-            lan: false,
+            payload_output: std::sync::OnceLock::new(),
+            memory: false,
         };
         let (thread_writer, thread_configuring, thread_recorder) = (
             session.writer.clone(),
@@ -3994,16 +5598,18 @@ mod tests {
         let thread = std::thread::spawn(move || {
             receive_play(
                 &mut reader,
+                Arc::default(),
                 &thread_writer,
                 &thread_configuring,
                 &Arc::new(Language::new()),
                 &send,
                 &Cookies::default(),
-                &Arc::default(),
                 &data,
                 &thread_recorder,
                 &crate::raw_payloads::Transport::empty(),
                 &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
             )
         });
         let tick_end = play::Serverbound::ClientTickEnd(Empty);
@@ -4094,9 +5700,210 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn exhausted_held_play_credit_still_serves_replies_and_reconfiguration_ack() {
+        use mod_api::{Identifier, SendPacketError, ServerboundPlayPacket};
+        use sunrise_protocol::payload_negotiation::Phase;
+
+        // Configuration clears the remembered datapack registries; keep that in a fresh process.
+        const CHILD: &str = "SUNRISE_RECONFIG_HELD_PRESSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            crate::fresh_process::run_in_fresh_process(
+                "net::tests::exhausted_held_play_credit_still_serves_replies_and_reconfiguration_ack",
+                CHILD,
+                "1",
+            );
+            return;
+        }
+
+        let (root, data) = empty_item_data("reconfig-held-pressure");
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = QueuedWriter::new(writer).unwrap();
+        let mut server = Connection::local(server);
+        server
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writer.transition_protocol(Phase::Play, &[3]).unwrap();
+        assert_eq!(server.recv().unwrap(), (3, vec![]));
+
+        let (send, events) = event_channel();
+        let session = Session {
+            events,
+            payload_events: event_channel().0,
+            payloads: crate::raw_payloads::Transport::empty(),
+            writer: Arc::new(Mutex::new(Some(writer))),
+            configuring: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            recorder: Arc::new(Mutex::new(None)),
+            pings: Arc::default(),
+            serial: next_serial(),
+            payload_output: std::sync::OnceLock::new(),
+        };
+        let (thread_writer, thread_configuring, thread_recorder, thread_cookies) = (
+            session.writer.clone(),
+            session.configuring.clone(),
+            session.recorder.clone(),
+            session.cookies.clone(),
+        );
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                Arc::default(),
+                &thread_writer,
+                &thread_configuring,
+                &Arc::new(Language::new()),
+                &send,
+                &thread_cookies,
+                &data,
+                &thread_recorder,
+                &crate::raw_payloads::Transport::empty(),
+                &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
+            )
+        });
+
+        let mut held = {
+            let writer = session.writer.lock().unwrap();
+            writer
+                .as_ref()
+                .unwrap()
+                .exhaust_play_credit(session.serial())
+        };
+        assert!(!held.is_empty());
+
+        // Excluded replies bypass unpublished held credit without flushing held packets.
+        server
+            .send(&play::Clientbound::KeepAlive(cfg::KeepAlive { id: 11 }).encode())
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::KeepAlive(cfg::KeepAlive { id: 11 })
+        );
+
+        server
+            .send(&play::Clientbound::ChunkBatchStart(Empty).encode())
+            .unwrap();
+        server
+            .send(
+                &play::Clientbound::ChunkBatchFinished(play::ChunkBatchFinished { size: 0 })
+                    .encode(),
+            )
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert!(matches!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ChunkBatchReceived(_)
+        ));
+
+        server
+            .send(
+                &play::Clientbound::CookieRequest(cfg::CookieRequest {
+                    key: "proxy:held".into(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        let (event, _credit) = session
+            .events
+            .recv_timeout_owned(Duration::from_secs(2))
+            .unwrap()
+            .into_parts();
+        let Event::Cookie(task) = event else {
+            panic!("missing ordered cookie task")
+        };
+        task.handle();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::CookieResponse(cfg::CookieResponse {
+                key: "proxy:held".into(),
+                payload: None,
+            })
+        );
+
+        session.send_pack_status(42, 3);
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ResourcePack(cfg::ResourcePackResponse { id: 42, action: 3 })
+        );
+
+        // Acknowledge on the actor without dropping any of its held permits:
+        // the phase barrier revokes old-play reservations before admitting the ACK.
+        server
+            .send(&play::Clientbound::StartConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _credit) = session
+            .events
+            .recv_timeout_owned(Duration::from_secs(2))
+            .unwrap()
+            .into_parts();
+        let Event::Reconfiguring(task) = event else {
+            panic!("missing configuration task")
+        };
+        task.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ConfigurationAcknowledged(Empty)
+        );
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _credit) = session
+            .events
+            .recv_timeout_owned(Duration::from_secs(2))
+            .unwrap()
+            .into_parts();
+        let Event::FinishConfiguration(task) = event else {
+            panic!("missing configuration finish task")
+        };
+        task.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+
+        assert_eq!(
+            held.pop().unwrap().try_publish(),
+            Err(SendPacketError::NotInPlay)
+        );
+        drop(held);
+
+        // New play incarnation has full credit and accepts packets normally.
+        session
+            .prepare_mod_packet(ServerboundPlayPacket::new(
+                Identifier::parse("minecraft:pong").unwrap(),
+                vec![0, 0, 0, 7],
+            ))
+            .unwrap()
+            .try_publish()
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::Pong(cfg::Ping { id: 7 })
+        );
+
+        drop(session);
+        assert!(thread.join().unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn server_brand_payload_is_decoded_and_invalid_or_unrelated_payloads_are_ignored() {
         let (send, events) = event_channel();
-        let mut writer = sunrise_protocol::buf::Writer::new();
+        let mut writer = ::sunrise_core::vanilla_bytes::Writer::new();
         writer.string("vanilla");
         let mut payload = cfg::CustomPayload {
             channel: "minecraft:brand".into(),
@@ -4186,6 +5993,8 @@ mod tests {
                 cfg::ClientInformation::new(8),
                 Arc::new(lang),
                 Arc::clone(&data),
+                Arc::default(),
+                LocalInventory::default(),
             );
             let (reason, _credit) = loop {
                 let (event, credit) = session
@@ -4231,7 +6040,7 @@ mod tests {
         fn status(&self) -> RecorderStatus {
             RecorderStatus {
                 active: true,
-                path: PathBuf::from("test.mcpr"),
+                path: PathBuf::from("packets.log"),
                 elapsed: Duration::ZERO,
                 packet_count: self.0.lock().unwrap().len() as u64,
                 bytes_written: 0,
@@ -4239,7 +6048,7 @@ mod tests {
             }
         }
         fn stop(self: Box<Self>) -> std::io::Result<PathBuf> {
-            Ok(PathBuf::from("test.mcpr"))
+            Ok(PathBuf::from("packets.log"))
         }
     }
     impl TestRecorder {
@@ -4254,7 +6063,7 @@ mod tests {
 
     #[test]
     fn session_recorder_gets_the_play_packets_the_network_thread_receives() {
-        let (root, data) = empty_item_data("studio_recording");
+        let (root, data) = empty_item_data("packet_recording");
         let (client, server) = sunrise_protocol::connection::Pipe::pair();
         let (mut reader, writer) = Connection::local(client).split();
         let (send, events) = event_channel();
@@ -4266,15 +6075,15 @@ mod tests {
             configuring: Arc::new(AtomicBool::new(false)),
             thread: None,
             address: "local".into(),
-            name: "StudioTester".into(),
+            name: "PacketTester".into(),
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
-            far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             pings: Arc::default(),
             serial: next_serial(),
-            lan: false,
+            payload_output: std::sync::OnceLock::new(),
+            memory: false,
         };
         let recorder = TestRecorder::default();
         session.start_recording(recorder.clone(), |_| {});
@@ -4288,16 +6097,18 @@ mod tests {
         let thread = std::thread::spawn(move || {
             receive_play(
                 &mut reader,
+                Arc::default(),
                 &thread_writer,
                 &thread_configuring,
                 &Arc::new(Language::new()),
                 &send,
                 &Cookies::default(),
-                &Arc::default(),
                 &data,
                 &thread_recorder,
                 &crate::raw_payloads::Transport::empty(),
                 &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
             )
         });
 
@@ -4320,7 +6131,7 @@ mod tests {
 
         assert_eq!(
             session.stop_recording().unwrap().unwrap(),
-            PathBuf::from("test.mcpr")
+            PathBuf::from("packets.log")
         );
         assert!(!session.is_recording());
         // The recorder is handed both; what a recording keeps is the recorder's choice.
@@ -4332,7 +6143,7 @@ mod tests {
     fn session_recorder_gets_the_packets_the_client_makes() {
         use sunrise_protocol::entity_data::{Value, serializer};
 
-        let session = Session::replay("StudioTester");
+        let session = Session::replay("PacketTester");
         session.record_clientbound(&play::Clientbound::SwingAnimation(play::SwingAnimation {
             id: 1,
             hand: 0,
@@ -4416,5 +6227,911 @@ mod tests {
         assert!(reg.entries[2].data.is_none());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn network_witness(file: &str) -> serde_json::Value {
+        let dir = std::env::var("SUNRISE_NETWORK_WITNESS_DIR").expect(
+            "SUNRISE_NETWORK_WITNESS_DIR must be set (run via tools/test_network_parity.py)",
+        );
+        let path = std::path::Path::new(&dir).join(file);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn network_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn spawn_play_harness(
+        name: &str,
+        lang: Language,
+    ) -> (
+        TempDirGuard,
+        Connection,
+        ingress::Consumer<Event>,
+        Arc<Mutex<Option<QueuedWriter>>>,
+        std::sync::mpsc::Receiver<Result<Reason, Reason>>,
+        JoinHandle<()>,
+    ) {
+        spawn_play_harness_with_registries(name, lang, Arc::default())
+    }
+
+    fn spawn_play_harness_with_registries(
+        name: &str,
+        lang: Language,
+        registries: Arc<Dynamic>,
+    ) -> (
+        TempDirGuard,
+        Connection,
+        ingress::Consumer<Event>,
+        Arc<Mutex<Option<QueuedWriter>>>,
+        std::sync::mpsc::Receiver<Result<Reason, Reason>>,
+        JoinHandle<()>,
+    ) {
+        spawn_play_harness_with_items(name, lang, registries, "{}")
+    }
+
+    fn spawn_play_harness_with_items(
+        name: &str,
+        lang: Language,
+        registries: Arc<Dynamic>,
+        items_json: &str,
+    ) -> (
+        TempDirGuard,
+        Connection,
+        ingress::Consumer<Event>,
+        Arc<Mutex<Option<QueuedWriter>>>,
+        std::sync::mpsc::Receiver<Result<Reason, Reason>>,
+        JoinHandle<()>,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-net-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("items.json"), items_json).unwrap();
+        let inputs = sunrise_world::native_load_context::LoadInputs::new(
+            Default::default(),
+            root.join("settings"),
+        );
+        let data = Arc::new(
+            ItemData::load(
+                &root,
+                sunrise_world::native_load_context::LoadContext::new(
+                    sunrise_world::native_load_context::DataLoadOrigin::ClientPreload,
+                    Arc::new(inputs),
+                    [],
+                ),
+            )
+            .unwrap(),
+        );
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let shared_writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let client_writer = shared_writer.clone();
+        let (send, events) = event_channel();
+        let (done_tx, done_rx) = channel();
+        let lang = Arc::new(lang);
+        let thread = std::thread::spawn(move || {
+            let result = receive_play(
+                &mut reader,
+                registries,
+                &client_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &lang,
+                &send,
+                &Cookies::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+                &Arc::default(),
+                &Arc::default(),
+                &LocalInventory::default(),
+            );
+            let _ = done_tx.send(result);
+        });
+        let server = Connection::local(server);
+        (
+            TempDirGuard(root),
+            server,
+            events,
+            shared_writer,
+            done_rx,
+            thread,
+        )
+    }
+
+    fn run_fresh_cases(name: &str, flag: &str, cases: &[&str], body: impl FnOnce(&str)) {
+        if let Ok(case) = std::env::var(flag) {
+            return body(&case);
+        }
+        for &case in cases {
+            crate::fresh_process::run_in_fresh_process(name, flag, case);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn bundle_holds_packets_until_closing_delimiter_and_emits_one_event_26_3() {
+        let witness = network_witness("bundle.json");
+        let (_dir, mut server, events, shared_writer, done_rx, thread) =
+            spawn_play_harness("bundle-wire", Language::new());
+
+        let steps = witness["ping_rotation_wire_steps"]["steps"]
+            .as_array()
+            .unwrap();
+        let packets = [
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::Ping(cfg::Ping { id: -26 }),
+            play::Clientbound::PlayerRotation(play::PlayerRotation {
+                yaw: 0.0,
+                relative_yaw: false,
+                pitch: 0.0,
+                relative_pitch: false,
+            }),
+            play::Clientbound::BundleDelimiter(Empty),
+        ];
+        assert_eq!(steps.len(), packets.len());
+        for (step, packet) in steps.iter().zip(packets) {
+            server.send(&packet.encode()).unwrap();
+            let expected_count = step["emitted_count"].as_u64().unwrap() as usize;
+            let mut got = 0usize;
+            if expected_count > 0 {
+                assert!(
+                    events.recv_timeout_owned(Duration::from_secs(2)).is_ok(),
+                    "step {}: expected {expected_count} emitted event(s)",
+                    step["sent"]
+                );
+                got += 1;
+            }
+            while events.recv_timeout_owned(Duration::from_millis(80)).is_ok() {
+                got += 1;
+            }
+            assert_eq!(got, expected_count, "step {}", step["sent"]);
+        }
+
+        // Empty bundle ([delimiter, delimiter]) emits one bundle event with 0 subpackets.
+        assert!(
+            witness["empty_bundle"]["emitted_is_bundle"]
+                .as_bool()
+                .unwrap()
+        );
+        server
+            .send(&play::Clientbound::BundleDelimiter(Empty).encode())
+            .unwrap();
+        assert!(
+            events
+                .recv_timeout_owned(Duration::from_millis(60))
+                .is_err(),
+            "opening delimiter of empty bundle emitted an event"
+        );
+        server
+            .send(&play::Clientbound::BundleDelimiter(Empty).encode())
+            .unwrap();
+        assert!(
+            events.recv_timeout_owned(Duration::from_secs(2)).is_ok(),
+            "closing delimiter of empty bundle did not emit an event"
+        );
+        assert!(
+            events
+                .recv_timeout_owned(Duration::from_millis(60))
+                .is_err(),
+            "empty bundle emitted more than one event"
+        );
+
+        // Back-to-back bundles followed by a single packet emit 3 events total.
+        let expected_seq = witness["back_to_back_and_single"].as_array().unwrap().len();
+        for packet in [
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::Ping(cfg::Ping { id: 1 }),
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::Ping(cfg::Ping { id: 2 }),
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::Ping(cfg::Ping { id: 3 }),
+            play::Clientbound::Disconnect(cfg::Disconnect {
+                reason: Tag::String("done".into()),
+            }),
+        ] {
+            server.send(&packet.encode()).unwrap();
+        }
+        let ended = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(ended.is_ok(), "unexpected error ending receive_play");
+        let mut emitted = 0usize;
+        while events.try_recv_owned().is_ok() {
+            emitted += 1;
+        }
+        assert_eq!(emitted, expected_seq);
+
+        drop(server);
+        drop(events);
+        drop(shared_writer);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn bundled_keepalive_waits_for_game_thread_in_bundle_order_26_3() {
+        let witness = network_witness("bundle.json");
+        let (_dir, mut server, events, shared_writer, _done_rx, thread) =
+            spawn_play_harness("bundle-keepalive", Language::new());
+        server
+            .reader
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+
+        // Unbundled control: KeepAlive answers immediately on the network thread.
+        assert_eq!(
+            witness["keepalive_ordering"]["unbundled"]["sent_before_process"],
+            serde_json::json!(["keep_alive:999"])
+        );
+        server
+            .send(&play::Clientbound::Ping(cfg::Ping { id: 7 }).encode())
+            .unwrap();
+        server
+            .send(&play::Clientbound::KeepAlive(cfg::KeepAlive { id: 999 }).encode())
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::KeepAlive(cfg::KeepAlive { id: 999 })
+        );
+        assert!(events.recv_timeout_owned(Duration::from_secs(2)).is_ok());
+
+        // Bundled: KeepAlive must not answer on the network thread before the game thread runs.
+        assert_eq!(
+            witness["keepalive_ordering"]["bundled"]["sent_before_process"],
+            serde_json::json!([])
+        );
+        for packet in [
+            play::Clientbound::BundleDelimiter(Empty),
+            play::Clientbound::Ping(cfg::Ping { id: 7 }),
+            play::Clientbound::KeepAlive(cfg::KeepAlive { id: 999 }),
+            play::Clientbound::PlayerRotation(play::PlayerRotation {
+                yaw: 90.0,
+                relative_yaw: false,
+                pitch: 12.5,
+                relative_pitch: false,
+            }),
+            play::Clientbound::BundleDelimiter(Empty),
+        ] {
+            server.send(&packet.encode()).unwrap();
+        }
+        let early_reply = server.recv();
+        assert!(
+            early_reply.is_err(),
+            "bundled KeepAlive replied on the network thread: {early_reply:?}"
+        );
+        let expected_tasks = witness["keepalive_ordering"]["bundled"]["queued_tasks_before_process"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut emitted = 0usize;
+        assert!(events.recv_timeout_owned(Duration::from_secs(2)).is_ok());
+        emitted += 1;
+        while events.recv_timeout_owned(Duration::from_millis(80)).is_ok() {
+            emitted += 1;
+        }
+        assert_eq!(emitted, expected_tasks);
+
+        drop(server);
+        drop(events);
+        drop(shared_writer);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn bundle_rejects_terminal_packet_and_oversize_over_4096_26_3() {
+        let witness = network_witness("bundle.json");
+        let generic_lang = || -> Language {
+            [("disconnect.genericReason".to_owned(), "%s".to_owned())]
+                .into_iter()
+                .collect()
+        };
+
+        // Terminal packet (`start_configuration`) inside a bundle disconnects.
+        {
+            let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                spawn_play_harness("bundle-terminal", generic_lang());
+            server
+                .send(&play::Clientbound::BundleDelimiter(Empty).encode())
+                .unwrap();
+            server
+                .send(&play::Clientbound::StartConfiguration(Empty).encode())
+                .unwrap();
+            let ended = done_rx.recv_timeout(Duration::from_millis(400));
+            drop(server);
+            drop(events);
+            drop(shared_writer);
+            let _ = thread.join();
+            let reason = match ended {
+                Ok(Err(reason)) => reason,
+                other => panic!(
+                    "expected disconnect on terminal packet in bundle, got {:?}",
+                    other.map(|r| r.map(|ok| ok.text).map_err(|e| e.text))
+                ),
+            };
+            assert_eq!(
+                reason.key.as_deref(),
+                witness["terminal_packet"]["inside_disconnect_key"].as_str()
+            );
+            assert_eq!(
+                Some(reason.text.as_str()),
+                witness["terminal_packet"]["inside_disconnect_text"].as_str(),
+                "terminal bundle disconnect text"
+            );
+        }
+
+        // Terminal packet as the 4,097th member hits the terminal check before the size limit.
+        {
+            let limit = witness["bundle_size_limit"].as_u64().unwrap() as usize;
+            let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                spawn_play_harness("bundle-terminal-4097", generic_lang());
+            let _ = server.send(&play::Clientbound::BundleDelimiter(Empty).encode());
+            for i in 0..limit {
+                if server
+                    .send(&play::Clientbound::Ping(cfg::Ping { id: i as i32 }).encode())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = server.send(&play::Clientbound::StartConfiguration(Empty).encode());
+            let ended = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(server);
+            drop(events);
+            drop(shared_writer);
+            let _ = thread.join();
+            let reason = match ended {
+                Ok(Err(reason)) => reason,
+                other => panic!(
+                    "expected terminal disconnect on 4097th member, got {:?}",
+                    other.map(|r| r.map(|ok| ok.text).map_err(|e| e.text))
+                ),
+            };
+            assert_eq!(
+                reason.key.as_deref(),
+                witness["terminal_at_4097"]["disconnect_key"].as_str()
+            );
+            assert_eq!(
+                Some(reason.text.as_str()),
+                witness["terminal_at_4097"]["disconnect_text"].as_str(),
+                "terminal packet at 4097th member must fail as terminal before size limit"
+            );
+        }
+
+        // Malformed frames fail decode before bundling in either bundle state.
+        let malformed = &witness["malformed_before_bundling"];
+        let mut delimiter_extra = play::Clientbound::BundleDelimiter(Empty).encode();
+        delimiter_extra.push(0);
+        let mut truncated_post_effects = ::sunrise_core::vanilla_bytes::Writer::new();
+        truncated_post_effects
+            .varint(play::Clientbound::PostEffects(play::PostEffects { effects: vec![] }).id());
+        truncated_post_effects.varint(1);
+        let mut unregistered_id = ::sunrise_core::vanilla_bytes::Writer::new();
+        unregistered_id.varint(999);
+        let mut move_pos_extra =
+            play::Clientbound::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
+                id: 1,
+                delta: Some(play::VecDelta::Linear([0; 3])),
+                rotation: None,
+                on_ground: true,
+            }))
+            .encode();
+        move_pos_extra.push(0x7F);
+        let mut move_minecart_extra =
+            play::Clientbound::MoveMinecartAlongTrack(play::MoveMinecartAlongTrack {
+                id: 1,
+                steps: Vec::new(),
+            })
+            .encode();
+        move_minecart_extra.push(0x7F);
+        let mut test_status_extra =
+            play::Clientbound::TestInstanceBlockStatus(play::TestInstanceBlockStatus {
+                status: Tag::String("ok".into()),
+                size: None,
+            })
+            .encode();
+        test_status_extra.push(0x7F);
+        let mut waypoint_extra = play::Clientbound::TrackedWaypoint(play::TrackedWaypoint {
+            operation: 1,
+            id: play::WaypointId::Uuid(1),
+            style: sunrise_core::identifier::Identifier::parse("minecraft:default").unwrap(),
+            color: None,
+            target: play::WaypointTarget::Empty,
+        })
+        .encode();
+        waypoint_extra.push(0x7F);
+        for (case_name, frame, also_bundled) in [
+            ("bundle_delimiter_extra_bytes", delimiter_extra, true),
+            ("truncated_post_effects", truncated_post_effects.data, false),
+            ("unregistered_packet_id", unregistered_id.data, true),
+            ("move_entity_pos_extra_bytes", move_pos_extra, false),
+            ("move_minecart_extra_bytes", move_minecart_extra, false),
+            (
+                "test_instance_block_status_extra_bytes",
+                test_status_extra,
+                false,
+            ),
+            ("waypoint_extra_bytes", waypoint_extra, false),
+        ] {
+            for bundled in if also_bundled {
+                vec![false, true]
+            } else {
+                vec![false]
+            } {
+                let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                    spawn_play_harness(&format!("malformed-{case_name}-{bundled}"), generic_lang());
+                if bundled {
+                    let _ = server.send(&play::Clientbound::BundleDelimiter(Empty).encode());
+                }
+                let _ = server.send(&frame);
+                let ended = done_rx.recv_timeout(Duration::from_secs(2));
+                drop(server);
+                drop(events);
+                drop(shared_writer);
+                let _ = thread.join();
+                let reason = match ended {
+                    Ok(Err(reason)) => reason,
+                    other => panic!(
+                        "{case_name} (bundled={bundled}): expected decode disconnect, got {:?}",
+                        other.map(|r| r.map(|ok| ok.text).map_err(|e| e.text))
+                    ),
+                };
+                assert_eq!(
+                    reason.key.as_deref(),
+                    malformed[case_name]["disconnect_key"].as_str(),
+                    "{case_name} (bundled={bundled})"
+                );
+                assert_eq!(
+                    Some(reason.text.as_str()),
+                    malformed[case_name]["disconnect_text"].as_str(),
+                    "{case_name} (bundled={bundled}): full disconnect text"
+                );
+            }
+        }
+
+        let limit = witness["bundle_size_limit"].as_u64().unwrap() as usize;
+        assert_eq!(limit, 4096);
+
+        // Exact limit (4096 subpackets) succeeds and emits one bundle event.
+        {
+            let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                spawn_play_harness("bundle-limit-4096", generic_lang());
+            server
+                .send(&play::Clientbound::BundleDelimiter(Empty).encode())
+                .unwrap();
+            for i in 0..limit {
+                server
+                    .send(&play::Clientbound::Ping(cfg::Ping { id: i as i32 }).encode())
+                    .unwrap();
+            }
+            server
+                .send(&play::Clientbound::BundleDelimiter(Empty).encode())
+                .unwrap();
+            let first = events.recv_timeout_owned(Duration::from_secs(5));
+            let second = events.recv_timeout_owned(Duration::from_millis(80));
+            let ended = done_rx.try_recv();
+            drop(server);
+            drop(events);
+            drop(shared_writer);
+            let _ = thread.join();
+            assert!(first.is_ok(), "4096-packet bundle did not emit an event");
+            assert!(
+                second.is_err(),
+                "4096-packet bundle emitted more than one event"
+            );
+            assert!(
+                ended.is_err(),
+                "4096-packet bundle unexpectedly disconnected"
+            );
+        }
+
+        // One past limit (4097th subpacket) disconnects with Too many packets in a bundle.
+        {
+            let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                spawn_play_harness("bundle-limit-4097", generic_lang());
+            let _ = server.send(&play::Clientbound::BundleDelimiter(Empty).encode());
+            for i in 0..=limit {
+                if server
+                    .send(&play::Clientbound::Ping(cfg::Ping { id: i as i32 }).encode())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let ended = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(server);
+            drop(events);
+            drop(shared_writer);
+            let _ = thread.join();
+            let reason = match ended {
+                Ok(Err(reason)) => reason,
+                other => panic!(
+                    "expected disconnect on 4097th packet in bundle, got {:?}",
+                    other.map(|r| r.map(|ok| ok.text).map_err(|e| e.text))
+                ),
+            };
+            assert_eq!(
+                reason.key.as_deref(),
+                witness["size_limit"]["limit_4097_disconnect_key"].as_str()
+            );
+            assert_eq!(
+                Some(reason.text.as_str()),
+                witness["size_limit"]["limit_4097_disconnect_text"].as_str(),
+                "oversize bundle disconnect text"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn configuration_post_effects_disconnects_with_packet_error_26_3() {
+        run_fresh_cases(
+            "net::tests::configuration_post_effects_disconnects_with_packet_error_26_3",
+            "SUNRISE_NET_CONFIG_CASE",
+            &["empty", "nonempty", "select_known_packs_extra"],
+            |case_name| {
+                if case_name == "select_known_packs_extra" {
+                    let bundle = network_witness("bundle.json");
+                    let known_packs_case = &bundle["malformed_before_bundling"]["config_select_known_packs_extra_bytes"];
+                    let raw_frame = network_hex(known_packs_case["frame_hex"].as_str().unwrap());
+                    let (root, data) = empty_item_data("cfg-select-known-packs-extra");
+                    let _dir = TempDirGuard(root);
+                    let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                    let (mut reader, writer) = Connection::local(client).split();
+                    reader
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let shared_writer =
+                        Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+                    let client_writer = shared_writer.clone();
+                    let lang: Language = [("disconnect.genericReason".to_owned(), "%s".to_owned())]
+                        .into_iter()
+                        .collect();
+                    let thread = std::thread::spawn(move || {
+                        drive_configuration(
+                            |send| {
+                                configure(
+                                    &mut reader,
+                                    &client_writer,
+                                    &Arc::new(AtomicBool::new(true)),
+                                    &lang,
+                                    send,
+                                    &Cookies::default(),
+                                    &data,
+                                    &crate::raw_payloads::Transport::empty(),
+                                    &LocalInventory::default(),
+                                )
+                            },
+                            |_| {},
+                        )
+                    });
+                    let mut server = Connection::local(server);
+                    let _ = server.send(&raw_frame);
+                    drop(server);
+                    let reason = thread
+                        .join()
+                        .unwrap()
+                        .expect_err("select_known_packs extra bytes must disconnect");
+                    drop(shared_writer);
+                    assert_eq!(
+                        reason.key.as_deref(),
+                        known_packs_case["disconnect_key"].as_str()
+                    );
+                    assert_eq!(
+                        Some(reason.text.as_str()),
+                        known_packs_case["disconnect_text"].as_str(),
+                        "config select_known_packs full disconnect text"
+                    );
+                    return;
+                }
+                let witness = network_witness("post_effects.json");
+                let hex_key = match case_name {
+                    "empty" => "config_empty_hex",
+                    "nonempty" => "config_two_hex",
+                    other => panic!("unknown configuration case {other}"),
+                };
+                let expected_key = witness["configuration_state"][case_name]["disconnect_key"]
+                    .as_str()
+                    .unwrap();
+                let raw_frame = network_hex(witness["wire"][hex_key].as_str().unwrap());
+                let (root, data) = empty_item_data(&format!("cfg-post-effects-{case_name}"));
+                let _dir = TempDirGuard(root);
+                let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                let (mut reader, writer) = Connection::local(client).split();
+                reader
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let shared_writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+                let client_writer = shared_writer.clone();
+                let lang: Language = [(
+                    "disconnect.packetError".to_owned(),
+                    "Network Protocol Error".to_owned(),
+                )]
+                .into_iter()
+                .collect();
+                let thread = std::thread::spawn(move || {
+                    drive_configuration(
+                        |send| {
+                            configure(
+                                &mut reader,
+                                &client_writer,
+                                &Arc::new(AtomicBool::new(true)),
+                                &lang,
+                                send,
+                                &Cookies::default(),
+                                &data,
+                                &crate::raw_payloads::Transport::empty(),
+                                &LocalInventory::default(),
+                            )
+                        },
+                        |_| {},
+                    )
+                });
+                let mut server = Connection::local(server);
+                server
+                    .reader
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let _ = server.send(&cfg::Clientbound::Ping(cfg::Ping { id: 19 }).encode());
+                let _ = server.send(&raw_frame);
+                let _ = server.send(&cfg::Clientbound::FinishConfiguration(Empty).encode());
+                let mut replies = Vec::new();
+                while let Ok((id, body)) = server.recv() {
+                    replies.push(cfg::Serverbound::decode(id, &body).unwrap());
+                }
+                let ended = thread.join().unwrap();
+                drop(shared_writer);
+                let expected_replies: Vec<String> =
+                    witness["configuration_state"][case_name]["sent_after_process"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                let got_replies: Vec<String> = replies
+                    .iter()
+                    .map(|packet| match packet {
+                        cfg::Serverbound::Pong(p) => format!("pong:{}", p.id),
+                        cfg::Serverbound::FinishConfiguration(_) => {
+                            "finish_configuration".to_owned()
+                        }
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    got_replies, expected_replies,
+                    "config post_effects ({case_name}): earlier Ping must drain as Pong and FinishConfiguration must not send"
+                );
+                let got = match ended {
+                    Ok(_) => "none".to_owned(),
+                    Err(reason) => reason.key.unwrap_or(reason.text),
+                };
+                assert_eq!(got, expected_key, "config post_effects ({case_name})");
+            },
+        );
+    }
+
+    #[test]
+    fn vanilla_clientbound_class_tables_match_registered_ids() {
+        use sunrise_protocol::{State, ids};
+        assert_eq!(
+            STATUS_CLIENTBOUND_CLASSES.len(),
+            ids::status::clientbound::NAMES.len()
+        );
+        assert_eq!(
+            LOGIN_CLIENTBOUND_CLASSES.len(),
+            ids::login::clientbound::NAMES.len()
+        );
+        assert_eq!(
+            CONFIGURATION_CLIENTBOUND_CLASSES.len(),
+            ids::configuration::clientbound::NAMES.len()
+        );
+        assert_eq!(
+            PLAY_CLIENTBOUND_CLASSES.len(),
+            ids::play::clientbound::NAMES.len()
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(
+                State::Configuration,
+                ids::configuration::clientbound::SELECT_KNOWN_PACKS
+            ),
+            "ClientboundSelectKnownPacks"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(State::Play, ids::play::clientbound::MOVE_ENTITY_POS),
+            "Pos"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(
+                State::Play,
+                ids::play::clientbound::MOVE_ENTITY_POS_ROT
+            ),
+            "PosRot"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(State::Play, ids::play::clientbound::MOVE_ENTITY_ROT),
+            "Rot"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(
+                State::Play,
+                ids::play::clientbound::MOVE_MINECART_ALONG_TRACK
+            ),
+            "ClientboundMoveMinecartPacket"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(
+                State::Play,
+                ids::play::clientbound::TEST_INSTANCE_BLOCK_STATUS
+            ),
+            "ClientboundTestInstanceBlockStatus"
+        );
+        assert_eq!(
+            vanilla_clientbound_class_name(State::Play, ids::play::clientbound::WAYPOINT),
+            "ClientboundTrackedWaypointPacket"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn unknown_entity_data_serializer_disconnects_play_session_like_26_3() {
+        let witness = network_witness("entity_data.json");
+        let mut reg = Dynamic::default();
+        let variants = witness["painting_variant_definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                let name = v["name"].as_str().unwrap().to_owned();
+                let tag = Tag::compound([
+                    ("width", Tag::Int(v["width"].as_i64().unwrap() as i32)),
+                    ("height", Tag::Int(v["height"].as_i64().unwrap() as i32)),
+                    (
+                        "asset_id",
+                        Tag::String(v["asset_id"].as_str().unwrap().into()),
+                    ),
+                ]);
+                (name, Some(tag))
+            })
+            .collect();
+        reg.registries
+            .insert("minecraft:painting_variant".into(), variants);
+        let registries = Arc::new(reg);
+        let registered_item = witness["hover_item_component_validation"]["registered_item_id"]
+            .as_str()
+            .unwrap();
+        let items_json = format!(r#"{{"{registered_item}":{{}}}}"#);
+        let assert_disconnect =
+            |name: &str, body: &[u8], expected_key: &str, expected_text: Option<&str>| {
+                let lang: Language = [("disconnect.genericReason".to_owned(), "%s".to_owned())]
+                    .into_iter()
+                    .collect();
+                let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                    spawn_play_harness_with_items(
+                        &format!("entity-data-{name}"),
+                        lang,
+                        registries.clone(),
+                        &items_json,
+                    );
+                let mut frame = ::sunrise_core::vanilla_bytes::Writer::new();
+                frame.varint(sunrise_protocol::ids::play::clientbound::SET_ENTITY_DATA);
+                frame.bytes(body);
+                let _ = server.send(&frame.data);
+                let ended = done_rx.recv_timeout(Duration::from_millis(500));
+                drop(server);
+                drop(events);
+                drop(shared_writer);
+                let _ = thread.join();
+                let reason = match ended {
+                    Ok(Err(reason)) => reason,
+                    other => panic!(
+                        "{name}: expected play disconnect on malformed entity_data, got {:?}",
+                        other.map(|r| r.map(|ok| ok.text).map_err(|e| e.text))
+                    ),
+                };
+                assert_eq!(reason.key.as_deref(), Some(expected_key), "{name}");
+                assert_eq!(
+                    Some(reason.text.as_str()),
+                    expected_text,
+                    "{name}: full disconnect text"
+                );
+            };
+        for row in witness["unknown_serializers"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            let body = network_hex(row["packet_body_hex"].as_str().unwrap());
+            assert_disconnect(
+                name,
+                &body,
+                row["connection_disconnect_key"].as_str().unwrap(),
+                row["connection_disconnect_text"].as_str(),
+            );
+        }
+        let wrap_entity_data = |hex: &str| -> Vec<u8> {
+            let mut body = ::sunrise_core::vanilla_bytes::Writer::new();
+            body.varint(1);
+            body.bytes(&network_hex(hex));
+            body.data
+        };
+        for row in witness["invalid_painting_holders"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            let body = wrap_entity_data(row["entity_data_hex"].as_str().unwrap());
+            assert_disconnect(
+                &format!("painting-holder-{name}"),
+                &body,
+                row["connection_disconnect_key"].as_str().unwrap(),
+                row["connection_disconnect_text"].as_str(),
+            );
+        }
+        let bad_inline = &witness["malformed_inline_painting_component"];
+        assert_disconnect(
+            "malformed-inline-painting",
+            &wrap_entity_data(bad_inline["entity_data_hex"].as_str().unwrap()),
+            bad_inline["connection_disconnect_key"].as_str().unwrap(),
+            bad_inline["connection_disconnect_text"].as_str(),
+        );
+        let hover = &witness["hover_item_component_validation"];
+        assert_disconnect(
+            "unregistered-hover-item",
+            &wrap_entity_data(hover["unregistered_item_hex"].as_str().unwrap()),
+            hover["unregistered_item_disconnect_key"].as_str().unwrap(),
+            hover["unregistered_item_disconnect_text"].as_str(),
+        );
+        // Registered hover item decodes cleanly in play and delivers SetEntityData.
+        {
+            let (_dir, mut server, events, shared_writer, done_rx, thread) =
+                spawn_play_harness_with_items(
+                    "entity-data-registered-hover-item",
+                    Language::new(),
+                    registries.clone(),
+                    &items_json,
+                );
+            let mut frame = ::sunrise_core::vanilla_bytes::Writer::new();
+            frame.varint(sunrise_protocol::ids::play::clientbound::SET_ENTITY_DATA);
+            frame.bytes(&wrap_entity_data(
+                hover["registered_item_hex"].as_str().unwrap(),
+            ));
+            server.send(&frame.data).unwrap();
+            let event = events
+                .recv_timeout_owned(Duration::from_secs(2))
+                .expect("registered hover item must deliver packet")
+                .into_parts()
+                .0;
+            assert!(matches!(
+                event,
+                Event::Packet(pkt) if matches!(*pkt, play::Clientbound::SetEntityData(_))
+            ));
+            drop(server);
+            let _ = done_rx.recv_timeout(Duration::from_millis(500));
+            drop(shared_writer);
+            let _ = thread.join();
+        }
+        let bad_particle = &witness["particle_metadata"];
+        assert_disconnect(
+            "unregistered-particle-128",
+            &wrap_entity_data(bad_particle["unregistered_128_hex"].as_str().unwrap()),
+            bad_particle["unregistered_128_disconnect_key"]
+                .as_str()
+                .unwrap(),
+            bad_particle["unregistered_128_disconnect_text"].as_str(),
+        );
     }
 }

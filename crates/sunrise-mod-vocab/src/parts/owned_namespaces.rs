@@ -3,7 +3,7 @@ use crate::{
     __private::{DeclarationKind, DeclarationRefusal},
     Answered, DeclarationError,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 /// Pre-resolved namespace ownership table derived once from the package inventory at load.
 // hidden: engine- and vocab-internal indexed authority, not a mod authoring surface.
@@ -101,30 +101,8 @@ impl NamespaceAuthority {
 }
 
 /// The package inventory carries the same namespace set as content files and
-/// the package loader's collision fence. A package always owns its own ID,
-/// and a code mod also owns the namespaces of any installed content package
-/// whose manifest declares `served_by = "<owner>"`.
-pub(crate) fn owns_namespace_in(
-    packages: &crate::LoadedMods,
-    owner: &str,
-    namespace: &str,
-) -> bool {
-    packages.authority.owns(owner, namespace)
-}
-
-/// The frozen indexed namespace authority for the current package inventory.
-pub(crate) fn current_namespace_authority() -> Arc<NamespaceAuthority> {
-    #[cfg(test)]
-    if let Some(authority) = crate::world::phase::test_namespace_authority() {
-        return authority;
-    }
-    crate::dispatch_scope::backend()
-        .map(|backend| (backend.namespace_authority)())
-        .unwrap_or_default()
-}
-
-/// The package inventory carries the same namespace set as content files and
-/// the package loader's collision fence. A package always owns its own ID.
+/// the package loader's collision fence. A package always owns its own ID;
+/// a code mod also serves the file namespaces delegated to it by `served_by`.
 pub fn owns_namespace(owner: &str, namespace: &str) -> bool {
     if owner == namespace {
         return true;
@@ -148,22 +126,15 @@ pub fn qualified(owner: &str, name: &str) -> String {
     }
 }
 
-/// Validate and qualify a declaration using the package namespace inventory.
-pub fn owned_declaration_id(owner: &str, name: &str) -> Result<String, String> {
-    validate_owned_id(owner, qualified(owner, name))
+/// Qualify a bare declaration name with the mod ID and validate the resulting identifier.
+pub fn declaration_id(owner: &str, name: &str) -> Result<String, String> {
+    validate_declaration_id(qualified(owner, name))
         .map_err(|error| format!("mod {owner} declares {error}"))
 }
 
-fn validate_owned_id(owner: &str, id: String) -> Result<String, DeclarationError> {
-    let Some(parsed) = crate::Identifier::parse_namespaced(&id) else {
+fn validate_declaration_id(id: String) -> Result<String, DeclarationError> {
+    if crate::Identifier::parse_namespaced(&id).is_none() {
         return Err(DeclarationError::InvalidId { id });
-    };
-    let namespace = parsed.namespace();
-    if !owns_namespace(owner, namespace) {
-        return Err(DeclarationError::UnownedNamespace {
-            id,
-            namespace: namespace.to_owned(),
-        });
     }
     Ok(id)
 }
@@ -204,11 +175,24 @@ impl Declaration for crate::Item {
     }
 }
 
+// no wire: in-process closures that stage one listener's declarations.
+/// The owner validates each submission immediately and publishes only an accepted batch.
+// hidden: registrars use this callback to validate or commit an owner’s staged batch.
+#[doc(hidden)]
+pub type DeclarationStage<'a, D> =
+    dyn FnMut(&mut dyn FnMut(&mut DeclarationSink<'_, D>) -> bool) + 'a;
+
+// no wire: an in-process closure borrowing the current declaration batch.
+/// The validated submission callback for one listener.
+// hidden: only declaration registrars use this validated ingress callback.
+#[doc(hidden)]
+pub type DeclarationSink<'a, D> = dyn FnMut(Answered<D>) -> Result<(), DeclarationError> + 'a;
+
 /// Validate at the call site and keep the dispatch owner with the declaration.
 pub(crate) fn submit_declaration<D: Declaration>(
-    context: &crate::RegistrationContext,
+    refusals: &mut Vec<DeclarationRefusal>,
     mod_id: &'static str,
-    submit: &mut dyn FnMut(Answered<D>) -> Result<(), DeclarationError>,
+    submit: &mut DeclarationSink<'_, D>,
     mut declaration: D,
 ) -> Result<(), DeclarationError> {
     if !crate::registration_open() {
@@ -220,7 +204,7 @@ pub(crate) fn submit_declaration<D: Declaration>(
     }
     let result = (|| {
         let (id, references) = declaration.names();
-        *id = validate_owned_id(mod_id, qualified(mod_id, id))?;
+        *id = validate_declaration_id(qualified(mod_id, id))?;
         for reference in references.into_iter().flatten() {
             *reference = qualified(mod_id, reference);
         }
@@ -230,42 +214,28 @@ pub(crate) fn submit_declaration<D: Declaration>(
         })
     })();
     result.inspect_err(|error| {
+        refusals.push(DeclarationRefusal::new(mod_id, D::KIND, error.clone()));
+    })
+}
+
+/// Commit the diagnostics only for a listener whose declaration proposal was accepted.
+pub(crate) fn declaration_listener(
+    context: &crate::RegistrationContext,
+    run: impl FnOnce(&mut Vec<DeclarationRefusal>) -> bool,
+) -> bool {
+    let mut refusals = Vec::new();
+    let accepted = run(&mut refusals);
+    if accepted && !refusals.is_empty() {
         context
             .declaration_refusals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(DeclarationRefusal::new(mod_id, D::KIND, error.clone()));
-    })
+            .extend(refusals);
+    }
+    accepted
 }
 
-impl crate::RegistrationContext {
-    /// Refuse this mod's registration with a diagnostic, without panicking.
-    /// The first reason wins. Reasons exceeding 4096 UTF-8 bytes are truncated
-    /// at a character boundary; shorter reasons are preserved verbatim.
-    /// All this mod's declarations from this registration are discarded, including
-    /// later declarations, without adding their validation errors to the report.
-    /// Other mods' declarations are unchanged. Returning from `Hooks::register` immediately
-    /// is recommended.
-    pub fn refuse(&self, reason: &str) {
-        let mut reason_slot = self.self_refusal.lock().unwrap_or_else(|p| p.into_inner());
-        if reason_slot.is_none() {
-            *reason_slot = Some(super::registration_refusal::bounded_text(reason).to_owned());
-        }
-    }
-
-    /// Report a loading problem that doesn't stop this mod: a missing optional integration,
-    /// a setting it corrected. `key` is a translation key in the mod's own `lang/` files and
-    /// `args` its `%s` arguments; the Mods screen shows it in the player's language, and the
-    /// log names the key. The first 16 warnings are kept, each cut as `refuse` cuts.
-    pub fn warn(&self, key: &str, args: &[&str]) {
-        let mut warnings = self.warnings.lock().unwrap_or_else(|p| p.into_inner());
-        if warnings.len() < super::registration_refusal::MAX_LOADING_WARNINGS {
-            warnings.push(super::registration_refusal::LoadingMessage::new(key, args));
-        }
-    }
-}
-
-/// The engine consumes block/item declaration ownership refusals before loading
+/// The engine consumes block/item declaration refusals before loading
 /// resources.
 // hidden: engine admission plumbing, re-exported through __private for the loader.
 #[doc(hidden)]

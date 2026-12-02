@@ -27,6 +27,10 @@ Manifest {
     load_before: [],
     jar: [],
     native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
     runtime: None,
     internals: [],
     properties: {},
@@ -36,4 +40,4 @@ icon:
 None
 
 content:
-refused: data/minecraft/recipe/suspect.json: a mod adds files in its own namespaces (data/refused_content_vanilla_override/ and those listed in namespaces), to vanilla and convention (c) tags, to vanilla's atlases, or to declared shared resource paths
+refused: data/minecraft/recipe/suspect.json: a mod adds files in its own namespaces (data/refused_content_vanilla_override/ and those listed in namespaces), to vanilla and convention (c, neoforge) tags, to vanilla's atlases, or to declared shared resource paths

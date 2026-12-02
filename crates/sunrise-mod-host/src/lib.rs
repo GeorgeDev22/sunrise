@@ -6,6 +6,9 @@
 pub mod native_libraries;
 pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, main};
 
+mod builtins;
+pub use builtins::BuiltInMod;
+
 mod loading;
 pub use loading::main_with;
 
@@ -15,5 +18,3 @@ mod mods_button;
 #[allow(dead_code)]
 #[path = "../build.rs"]
 mod build_script;
-
-pub use sunrise_guest_stack::prepare_main as prepare_main_stack;

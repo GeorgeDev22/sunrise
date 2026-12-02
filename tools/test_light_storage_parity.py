@@ -10,10 +10,11 @@ storage, saved light NBT and first-packet light masks and bytes when section sta
 import os
 from pathlib import Path
 
-try:
-    from . import lab, oracle_harness, test_rust_parity as base, test_model_baking_parity as baking
-except ImportError:
-    import lab, oracle_harness, test_rust_parity as base, test_model_baking_parity as baking
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness, test_rust_parity as base, test_model_baking_parity as baking
 
 
 def main():
@@ -30,7 +31,7 @@ def main():
     if expected.read_text() != (lab.ROOT / "tools" / "light_storage_witness.txt").read_text():
         raise AssertionError("the real engine's answers differ from tools/light_storage_witness.txt")
     test = "light_storage_tests::light_reads_follow_vanilla_storage"
-    oracle_harness.run_logged([
+    oracle_harness.run_tests([
         "cargo", "test", "--locked", "-p", "sunrise-client-render", "--lib",
         test, "--", "--exact",
     ], build, "rust", env=lab.game_env())

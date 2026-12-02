@@ -20,7 +20,6 @@ use sunrise_client::{
     mobs::Who,
     motion::{LAVA, MotionResources, WATER},
     projectiles::{Hit, Projectile, ProjectileKind},
-    world::World,
 };
 use sunrise_core::{
     geometry::{Aabb, Vec3},
@@ -58,10 +57,11 @@ pub fn main() -> Result<()> {
     let root = PathBuf::from(&args[0]);
     let dir = PathBuf::from(&args[1]);
     let assets = Assets::load(&root)?;
-    let render = assets.reload(&sunrise_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))?;
-    let mut scene = World::test_scene(&assets, &render, 1)?;
+    let render = sunrise_client::assets::RenderAssets::load(
+        &sunrise_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+        &assets,
+    )?;
+    let mut scene = sunrise_client::assets::test_scene_world(&assets, &render, 1)?;
     fs::write(
         dir.join("scene.json"),
         serde_json::to_vec(
@@ -86,7 +86,7 @@ pub fn main() -> Result<()> {
         };
         let mut arrow = Projectile::new(kind, vector(&f["position"]), None)
             .with_entity_random(LegacyRandom::new(seed(&f["seed"])));
-        arrow.velocity = vector(&f["velocity"]);
+        arrow.core.velocity = vector(&f["velocity"]);
         arrow.arrow.as_mut().unwrap().no_physics = f["no_physics"].as_bool().unwrap();
         // ProjectileWeaponItem.useAmmo's stack, intangible when no ammo was used.
         arrow.arrow.as_mut().unwrap().set_item(&arrows::drawn_ammo(
@@ -133,7 +133,7 @@ pub fn main() -> Result<()> {
                         }
                     }
                     let a = arrow.arrow.as_mut().unwrap();
-                    let (drop_at, dropped) = (arrow.position, a.pickup_item.count);
+                    let (drop_at, dropped) = (arrow.core.position, a.pickup_item.count);
                     let raised = std::mem::take(&mut a.events);
                     let count = raised.len();
                     for (i, event) in raised.into_iter().map(Some).chain([None]).enumerate() {
@@ -281,7 +281,7 @@ pub fn main() -> Result<()> {
                         state,
                     )?;
                 }
-                "velocity" => arrow.velocity = vector(&op["value"]),
+                "velocity" => arrow.core.velocity = vector(&op["value"]),
                 "ignite" => arrow
                     .arrow
                     .as_mut()
@@ -325,8 +325,8 @@ pub fn main() -> Result<()> {
             writeln!(
                 out,
                 "arrow {} {} {:08x} {:08x} {} {} {} {} {} {} {} {} {} {:016x} {:016x} {} {} {:016x} {}",
-                bits(arrow.position),
-                bits(arrow.velocity),
+                bits(arrow.core.position),
+                bits(arrow.core.velocity),
                 arrow.pitch.to_bits(),
                 arrow.yaw.to_bits(),
                 a.in_ground,

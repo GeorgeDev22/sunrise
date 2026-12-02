@@ -5,7 +5,9 @@
 //! (streams on a worker thread) and OpenAL Soft's mixing: mono sources panned
 //! and attenuated, multi-channel buffers (stereo music and records) played
 //! direct as OpenAL does.
+mod mic;
 mod streams;
+
 use crate::Result;
 use crate::sound_engine::{
     Attenuation, Backend, Bound, ChannelId, InstanceId, PlayResult, SoundEngine, SoundInstance,
@@ -24,6 +26,7 @@ use sunrise_assets::resource_source::{Resource, ResourceSource};
 use sunrise_core::random::{LegacyRandom, RandomSource};
 
 mod fx;
+mod hrtf;
 mod reverb;
 
 /// An OpenAL source's state.
@@ -56,6 +59,8 @@ struct Channel {
     unmuffled: bool,
     /// Its own effects (`SoundPlay::effects`) and their filters' state.
     fx: fx::VoiceFx,
+    /// Its HRTF state while Directional Audio renders it.
+    hrtf: hrtf::Voice,
 }
 /// The cutoff of the muffle's low-pass at full strength: the world heard through ringing ears.
 const MUFFLED_CUTOFF: f32 = 300.0;
@@ -182,20 +187,26 @@ impl Reverbs {
 struct Mixer {
     channels: HashMap<ChannelId, Channel>,
     listener: [f64; 3],
-    listener_yaw: f32,
-    listener_pitch: f32,
-    /// Additional listeners' cameras (position, yaw, pitch) by owner. A world sound is
-    /// heard from the nearest camera, and panned half as wide while several share the speakers.
-    listeners: HashMap<u8, ([f64; 3], f32, f32)>,
+    listener_orientation: ListenerOrientation,
+    /// Additional listeners' cameras by owner. A world sound is heard from the nearest camera,
+    /// and panned half as wide while several share the speakers.
+    listeners: HashMap<u8, ([f64; 3], ListenerOrientation)>,
     /// Each camera's world by owner, as ids: the callback compares and copies integers.
     worlds: HashMap<u8, u32>,
     /// World names by id - 1 (`world_id`).
     world_names: Vec<String>,
     /// The callback's cameras (position, basis, world), kept to be refilled without allocating.
     cameras: Vec<([f64; 3], Basis, u32)>,
-    /// Per-source gain/pan/step cache for one buffer, reused across callbacks.
-    voices: Vec<(ChannelId, [f32; 3], f64)>,
-    /// Mods' audio streams (`ClientHost::open_audio_stream`).
+    /// Per-source gains, playhead step and HRTF placement, reused across callbacks.
+    voices: Vec<(ChannelId, [f32; 3], f64, Option<hrtf::Place>)>,
+    /// Directional Audio (`directionalAudio`): on a stereo output heard from one camera, every
+    /// sound is rendered through OpenAL Soft's HRTF ([`hrtf`]).
+    directional: bool,
+    /// The HRTF renderer: its data set, loaded when the mixer is created, and accumulators.
+    hrtf: hrtf::Hrtf,
+    /// Destroyed sounds Directional Audio still fades out; the game thread drops them.
+    fading: Vec<Channel>,
+    /// Mods' audio streams, separate from vanilla's channels.
     streams: Vec<streams::StreamVoice>,
     /// Each `SoundSource`'s volume for a stream: master times the group, as every sound's.
     stream_gain: [f32; 11],
@@ -282,6 +293,34 @@ impl Reopen {
 }
 /// A camera's forward, up and right vectors.
 type Basis = ([f64; 3], [f64; 3], [f64; 3]);
+
+#[derive(Clone, Copy, PartialEq)]
+struct ListenerOrientation {
+    forward: [f32; 3],
+    up: [f32; 3],
+}
+impl Default for ListenerOrientation {
+    fn default() -> Self {
+        Self {
+            forward: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+        }
+    }
+}
+impl ListenerOrientation {
+    fn basis(self) -> Basis {
+        // `Listener.setTransform` takes the camera's forward and up. OpenAL gets right from
+        // their cross product; the up component carries camera roll.
+        let forward = glam::DVec3::from_array(self.forward.map(f64::from));
+        let up = glam::DVec3::from_array(self.up.map(f64::from));
+        (
+            forward.to_array(),
+            up.to_array(),
+            forward.cross(up).to_array(),
+        )
+    }
+}
+
 impl Mixer {
     /// The id of world `name` (1 and up), given once per name.
     fn world_id(&mut self, name: &str) -> u32 {
@@ -438,36 +477,21 @@ fn attach(mixer: &Mutex<Mixer>, channel: ChannelId, samples: Samples, looping: b
 type Stream = cpal::Stream;
 #[cfg(not(feature = "audio"))]
 type Stream = std::convert::Infallible;
-/// A level sound retained for the network broadcaster, in playback order.
-#[derive(Clone, Debug)]
-pub struct CapturedSound {
-    pub event: String,
-    pub position: [f64; 3],
-    pub volume: f32,
-    pub pitch: f32,
-    pub source: usize,
-    pub entity: Option<u32>,
-    pub except_entity: Option<u32>,
-    /// The seed the sound's instance takes (`SoundInstance`'s random).
-    pub seed: i64,
-    /// How many particle requests this thread's particle captures had taken when this sound
-    /// was captured (`particles::requested_count`): a test reads the two captures as one
-    /// ordered stream.
-    pub particles_before: u64,
-}
+pub use sunrise_level::audio_capture::CapturedSound;
 
 pub struct Audio {
     _stream: Option<Stream>,
     device_name: String,
     pub engine: SoundEngine,
     backend: MixerBackend,
+    mics: Arc<mic::MicPool>,
     /// Record `Heard` sounds (the subtitle overlay is listening).
     pub record_heard: bool,
     pub listener: [f64; 3],
-    pub listener_yaw: f32,
-    pub listener_pitch: f32,
+    listener_orientation: ListenerOrientation,
     pub master: f32,
-    /// Seeds of positional plays (the client level random's `nextLong`).
+    /// Client-side sound-seed generator (`Level.soundSeedGenerator`), separate from
+    /// `ClientLevel.random` (`ParticleEngine::level_random`).
     random: LegacyRandom,
     /// A `SoundSource` index the next sound plays on (`/playsound`).
     source_override: Option<usize>,
@@ -484,11 +508,10 @@ pub struct Audio {
     preview: crate::sound_preview::SoundPreview,
     /// A mod's muffle fading out (`muffle`), advanced by `tick`.
     muffle: Option<MuffleFade>,
-    /// A frame skipped following entities while mod streams were off: their positions are stale
-    /// until one is followed again, so the mixer plays none of them before then.
-    entities_stale: std::sync::atomic::AtomicBool,
     /// The `stream_gain` the mixer was last given: it is locked again only when this changes.
     stream_gain_sent: [f32; 11],
+    /// The `directionalAudio` option as last set; none before the first.
+    directional: Option<bool>,
     /// `SoundEngine.lastSeenDevices`: the system default output last seen.
     #[cfg(feature = "audio")]
     default_seen: Option<String>,
@@ -686,13 +709,22 @@ impl Backend for MixerBackend {
                 started: None,
                 unmuffled: false,
                 fx: fx::VoiceFx::default(),
+                hrtf: hrtf::Voice::default(),
             },
         );
         Some(id)
     }
     fn destroy(&mut self, channel: ChannelId) {
         if let Ok(mut m) = self.mixer.lock() {
-            m.channels.remove(&channel);
+            // A sound the HRTF renders fades out first (`alDeleteSources` stops it); the ones
+            // done fading are dropped here, never in the output callback.
+            m.fading.retain(|c| c.hrtf.playing());
+            if let Some(c) = m.channels.remove(&channel)
+                && c.hrtf.playing()
+                && m.fading.len() < FADING_MOST
+            {
+                m.fading.push(c);
+            }
         }
     }
     fn set_pitch(&mut self, channel: ChannelId, pitch: f32) {
@@ -851,17 +883,29 @@ impl Backend for MixerBackend {
 #[cfg(test)]
 fn stereo_gains(right: f32, up: f32, forward: f32) -> [f32; 2] {
     let length = (right * right + up * up + forward * forward).sqrt();
-    stereo_gains_with_length(right, up, forward, length)
+    stereo_gains_with_length([right, up, forward].map(f64::from), f64::from(length)).unwrap()
 }
-/// `stereo_gains` for a direction of known `length`.
+/// `stereo_gains` for a direction of known `length`, or `None` for unreadable geometry.
 #[inline]
-fn stereo_gains_with_length(right: f32, up: f32, forward: f32, length: f32) -> [f32; 2] {
-    if length <= f32::EPSILON {
-        return stereo_gains_with_length(0.0, 0.0, 1.0, 1.0);
-    }
-    let u = (up / length).clamp(-1.0, 1.0);
+fn stereo_gains_with_length(direction: [f64; 3], length: f64) -> Option<[f32; 2]> {
+    let [right, up, forward] = direction;
+    let narrow = [right as f32, up as f32, forward as f32, length as f32];
+    let (u, mut azimuth) = if narrow.into_iter().all(f32::is_finite) {
+        let [right, up, forward, length] = narrow;
+        if length <= f32::EPSILON {
+            (0.0, 0.0)
+        } else {
+            (up / length, right.atan2(forward))
+        }
+    } else if length.is_finite() && direction.into_iter().all(f64::is_finite) {
+        // Finite channel coordinates can have projections or a length outside f32.
+        // Compute the direction before narrowing; ordinary pans retain f32 rounding.
+        ((up / length) as f32, right.atan2(forward) as f32)
+    } else {
+        return None;
+    };
+    let u = u.clamp(-1.0, 1.0);
     let cos_elev = (1.0 - u * u).max(0.0).sqrt();
-    let mut azimuth = right.atan2(forward);
     if azimuth.abs() < std::f32::consts::FRAC_PI_2 {
         azimuth = (azimuth.abs() * 1.5)
             .min(std::f32::consts::FRAC_PI_2)
@@ -870,14 +914,24 @@ fn stereo_gains_with_length(right: f32, up: f32, forward: f32, length: f32) -> [
     let (sin_az, cos_az) = azimuth.sin_cos();
     let side = sin_az * cos_elev;
     let front = cos_az * cos_elev * 0.095_660_8;
-    [0.5 - 0.5 * side + front, 0.5 + 0.5 * side + front]
+    Some([0.5 - 0.5 * side + front, 0.5 + 0.5 * side + front])
 }
 /// The gain OpenAL applies for distance (`AL_LINEAR_DISTANCE` with reference
 /// distance 0 and rolloff 1: the distance clamps to the max distance).
-fn distance_gain(linear: Option<f32>, distance: f32) -> f32 {
+fn distance_gain(linear: Option<f32>, distance: f64) -> f32 {
     match linear {
         None => 1.0,
-        Some(max) if max > 0.0 => (1.0 - distance.min(max) / max).clamp(0.0, 1.0),
+        Some(max) if max > 0.0 => {
+            let distance = distance.min(f64::from(max));
+            let narrow = distance as f32;
+            // An unbounded reach must not turn a finite distance into infinity / infinity.
+            let fraction = if narrow.is_finite() {
+                narrow / max
+            } else {
+                (distance / f64::from(max)) as f32
+            };
+            (1.0 - fraction).clamp(0.0, 1.0)
+        }
         Some(_) => 0.0,
     }
 }
@@ -940,6 +994,114 @@ fn mix_with_effects(
         c.position += step;
     }
 }
+/// Destroyed sounds Directional Audio fades out at once, at most.
+const FADING_MOST: usize = 256;
+/// One update of a sound Directional Audio renders: its next `n` frames, read as the plain path
+/// reads them (linear interpolation, looping or stopping at the end) and through its effects
+/// when it has any, with its sends at `gain` into the shared reverbs, written into each of its
+/// channels' working input after the history. Frames past its end are silence.
+fn hrtf_input(
+    c: &mut Channel,
+    (samples, source_channels, frames, step): (&[f32], usize, usize, f64),
+    gain: f32,
+    n: usize,
+    rate: u32,
+    reverbs: &mut Reverbs,
+    inputs: &mut [[f32; hrtf::WORK]; 2],
+) {
+    let stereo = source_channels > 1;
+    for input in inputs.iter_mut() {
+        input[hrtf::HISTORY..hrtf::HISTORY + n].fill(0.0);
+    }
+    let mut glide = if c.fx.bypassed() {
+        c.fx.played(rate);
+        None
+    } else {
+        Some(c.fx.begin(n, rate))
+    };
+    let mut sends: &mut [f32] = &mut [];
+    if let Some(glide) = glide.as_ref().filter(|g| g.sends) {
+        for (sent, to) in reverbs.sent.iter_mut().zip(glide.sent) {
+            *sent |= to;
+        }
+        sends = reverbs.input(n);
+    }
+    let [left, right] = &mut *inputs;
+    for f in 0..n {
+        let mut i = c.position as usize;
+        if i + 1 >= frames {
+            if c.looping && frames > 1 {
+                c.position = 0.0;
+                i = 0;
+            } else {
+                c.state = State::Stopped;
+                break;
+            }
+        }
+        let t = (c.position - i as f64) as f32;
+        let mut x = if stereo {
+            [
+                samples[i * 2] + (samples[(i + 1) * 2] - samples[i * 2]) * t,
+                samples[i * 2 + 1] + (samples[(i + 1) * 2 + 1] - samples[i * 2 + 1]) * t,
+            ]
+        } else {
+            [samples[i] + (samples[i + 1] - samples[i]) * t, 0.0]
+        };
+        if let Some(glide) = glide.as_mut() {
+            let send = c.fx.frame(glide, &mut x, stereo);
+            if glide.sends {
+                for (bus, level) in send.into_iter().enumerate() {
+                    sends[bus * n + f] += level * gain;
+                }
+            }
+        }
+        left[hrtf::HISTORY + f] = x[0];
+        right[hrtf::HISTORY + f] = x[1];
+        c.position += step;
+    }
+}
+/// A sound Directional Audio rendered has stopped, paused or been destroyed: its filters fade
+/// out over the next samples it would have played, which it doesn't advance past.
+fn hrtf_stop(c: &mut Channel, n: usize, rate: u32, h: &mut hrtf::Hrtf, muffling: bool) {
+    let (Some(set), Some((samples, source_rate, source_channels))) =
+        (h.set.as_deref(), c.samples.as_ref())
+    else {
+        c.hrtf.reset();
+        return;
+    };
+    let taps = set.taps();
+    let source_channels = usize::from(*source_channels).max(1);
+    let frames = samples.len() / source_channels;
+    let step = f64::from(*source_rate) / f64::from(rate) * f64::from(c.pitch.max(0.0));
+    let [left, right] = &mut *h.inputs;
+    left[hrtf::HISTORY..hrtf::HISTORY + n].fill(0.0);
+    right[hrtf::HISTORY..hrtf::HISTORY + n].fill(0.0);
+    let mut position = c.position;
+    for f in 0..n {
+        let mut i = position as usize;
+        if i + 1 >= frames {
+            if c.looping && frames > 1 {
+                position = 0.0;
+                i = 0;
+            } else {
+                break;
+            }
+        }
+        let t = (position - i as f64) as f32;
+        if source_channels > 1 {
+            left[hrtf::HISTORY + f] = samples[i * 2] + (samples[(i + 1) * 2] - samples[i * 2]) * t;
+            right[hrtf::HISTORY + f] =
+                samples[i * 2 + 1] + (samples[(i + 1) * 2 + 1] - samples[i * 2 + 1]) * t;
+        } else {
+            left[hrtf::HISTORY + f] = samples[i] + (samples[i + 1] - samples[i]) * t;
+        }
+        position += step;
+    }
+    let acc = &mut h.acc[usize::from(muffling && !c.unmuffled)];
+    c.hrtf
+        .stop(&mut h.inputs, source_channels.min(2), n, taps, acc);
+    h.ringing = true;
+}
 /// [`mix`] over `data` in pieces of at most [`MAX_MIX_FRAMES`] frames: the reverbs' send buffer
 /// was sized for that when the mixer was made, so mixing never allocates, however large a buffer
 /// the device asks for. One piece, the whole buffer, for every usual buffer size, and whenever no
@@ -948,54 +1110,59 @@ fn mix_with_effects(
 fn mix_pieces(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     let most = MAX_MIX_FRAMES * channels.max(1);
     if data.len() <= most || !mixer.effects_heard() {
-        return mix(mixer, data, channels, rate);
+        mix(mixer, data, channels, rate);
+    } else {
+        for piece in data.chunks_mut(most) {
+            mix(mixer, piece, channels, rate);
+        }
     }
-    for piece in data.chunks_mut(most) {
-        mix(mixer, piece, channels, rate);
-    }
+    streams::request_pull(&mixer.streams, data.len() / channels, rate);
 }
 // Only the output stream mixes; a build without one (no `audio` feature) never does.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     data.fill(0.0);
-    // The camera's forward and up vectors (`Camera.forwardVector`/`upVector`)
-    // and OpenAL's right = forward x up.
-    let basis = |yaw: f32, pitch: f32| {
-        let (yaw, pitch) = (f64::from(yaw.to_radians()), f64::from(pitch.to_radians()));
-        let (yaw_sin, yaw_cos) = yaw.sin_cos();
-        let (pitch_sin, pitch_cos) = pitch.sin_cos();
-        let forward = [-yaw_sin * pitch_cos, -pitch_sin, yaw_cos * pitch_cos];
-        let up = [-yaw_sin * pitch_sin, pitch_cos, yaw_cos * pitch_sin];
-        let right = [
-            forward[1] * up[2] - forward[2] * up[1],
-            forward[2] * up[0] - forward[0] * up[2],
-            forward[0] * up[1] - forward[1] * up[0],
-        ];
-        (forward, up, right)
-    };
     // Every active listener's camera, in the mixer's scratch buffer.
     mixer.cameras.clear();
     mixer.cameras.extend(
-        std::iter::once((
-            0,
-            (mixer.listener, mixer.listener_yaw, mixer.listener_pitch),
-        ))
-        .chain(
-            mixer
-                .listeners
-                .iter()
-                .map(|(&owner, &camera)| (owner, camera)),
-        )
-        .map(|(owner, (at, yaw, pitch))| {
-            (
-                at,
-                basis(yaw, pitch),
-                mixer.worlds.get(&owner).copied().unwrap_or_default(),
+        std::iter::once((0, (mixer.listener, mixer.listener_orientation)))
+            .chain(
+                mixer
+                    .listeners
+                    .iter()
+                    .map(|(&owner, &camera)| (owner, camera)),
             )
-        }),
+            .map(|(owner, (at, orientation))| {
+                (
+                    at,
+                    orientation.basis(),
+                    mixer.worlds.get(&owner).copied().unwrap_or_default(),
+                )
+            }),
     );
     let shared = mixer.cameras.len() > 1;
-    let dot = |a: [f64; 3], b: [f64; 3]| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) as f32;
+    // OpenAL Soft's HRTF renders only a stereo output (`ALC_HRTF_SOFT` on any other layout is
+    // `ALC_HRTF_UNSUPPORTED_FORMAT_SOFT`: the option-off rendering), here heard from one camera.
+    let hrtf = mixer.directional && channels == 2 && !shared && mixer.hrtf.ready(rate);
+    if hrtf && data.len() > hrtf::UPDATE_FRAMES * 2 {
+        // One mixer update renders at most `BufferLineSize` frames.
+        for piece in data.chunks_mut(hrtf::UPDATE_FRAMES * 2) {
+            mix(mixer, piece, channels, rate);
+        }
+        return;
+    }
+    if !hrtf && mixer.hrtf.ringing {
+        mixer.hrtf.clear();
+    }
+    let frames_out = data.len() / channels.max(1);
+    // The HRTF's listener space, from the camera as floats (`alListenerfv`).
+    let listener = hrtf.then(|| {
+        let (at, (forward, up, _), _) = &mixer.cameras[0];
+        hrtf::Listener::new(*at, forward.map(|v| v as f32), up.map(|v| v as f32))
+    });
+    // A mod's muffle: the sounds it doesn't exempt mix into a bus of their own first.
+    let muffling = mixer.muffle.active();
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     // Gains and pans per source for this buffer.
     let mut voices = std::mem::take(&mut mixer.voices);
     voices.clear();
@@ -1008,6 +1175,13 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         // music and records are stereo. A mono buffer is the positional one.
         let direct = *source_channels > 1;
         if c.state != State::Playing {
+            if c.hrtf.playing() {
+                if hrtf {
+                    hrtf_stop(c, frames_out, rate, &mut mixer.hrtf, muffling);
+                } else {
+                    c.hrtf.reset();
+                }
+            }
             continue;
         }
 
@@ -1035,8 +1209,9 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
                 .min_by(|a, b| length_sq(away(a.0)).total_cmp(&length_sq(away(b.0))))
                 .map(|camera| (camera.0, camera.1))
         };
-        let (listener, (forward, up, right)) = camera.unwrap_or(([0.0; 3], basis(0.0, 0.0)));
-        let d = if c.relative { at } else { away(listener) };
+        let (listener_at, (forward, up, right)) =
+            camera.unwrap_or_else(|| ([0.0; 3], ListenerOrientation::default().basis()));
+        let d = if c.relative { at } else { away(listener_at) };
         let d_sqr = length_sq(d);
 
         let (gain, [left, right]) = if camera.is_none() {
@@ -1055,32 +1230,51 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
             if zero {
                 (0.0, [0.0, 0.0])
             } else {
-                let distance = d_sqr.sqrt() as f32;
-                let gain = c.gain.clamp(0.0, 1.0) * distance_gain(c.linear, distance);
-                let [mut left, mut right] = if c.relative {
-                    stereo_gains_with_length(d[0] as f32, d[1] as f32, -d[2] as f32, distance)
+                let distance = d_sqr.sqrt();
+                let direction = if c.relative {
+                    [d[0], d[1], -d[2]]
                 } else {
-                    stereo_gains_with_length(dot(d, right), dot(d, up), dot(d, forward), distance)
+                    [dot(d, right), dot(d, up), dot(d, forward)]
                 };
-                if shared {
-                    let middle = (left + right) * 0.5;
-                    left = middle + (left - middle) * 0.5;
-                    right = middle + (right - middle) * 0.5;
+                if let Some([mut left, mut right]) = stereo_gains_with_length(direction, distance) {
+                    let gain = c.gain.clamp(0.0, 1.0) * distance_gain(c.linear, distance);
+                    if shared {
+                        let middle = (left + right) * 0.5;
+                        left = middle + (left - middle) * 0.5;
+                        right = middle + (right - middle) * 0.5;
+                    }
+                    (gain, [left * gain, right * gain])
+                } else {
+                    (0.0, [0.0, 0.0])
                 }
-                (gain, [left * gain, right * gain])
             }
         };
+        // Under the HRTF a stereo sound plays from the virtual speakers whatever its position;
+        // a mono one from its direction, at the dry gain alone.
+        let place = listener.as_ref().and_then(|l| {
+            if direct {
+                Some(hrtf::Place::Speakers)
+            } else {
+                l.place(c.at, c.relative)
+            }
+        });
+        // Keep an unreadable voice out of the shared output and reverb buses,
+        // but keep advancing its playhead.
+        let gains = [left, right, gain];
+        let gains = if gains.into_iter().all(f32::is_finite) && (!hrtf || place.is_some()) {
+            gains
+        } else {
+            [0.0; 3]
+        };
         let step = f64::from(*source_rate) / f64::from(rate) * f64::from(c.pitch.max(0.0));
-        voices.push((*id, [left, right, gain], step));
+        voices.push((*id, gains, step, place));
     }
-    // A mod's muffle: the sounds it doesn't exempt mix into a bus of their own first.
-    let muffling = mixer.muffle.active();
     let mut bus = std::mem::take(&mut mixer.muffle.bus);
     if muffling {
         bus.clear();
         bus.resize(data.len(), 0.0);
     }
-    for (id, [left, right, gain], step) in voices.iter().copied() {
+    for (id, [left, right, gain], step, place) in voices.iter().copied() {
         let Some(c) = mixer.channels.get_mut(&id) else {
             continue;
         };
@@ -1089,6 +1283,48 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         };
         let source_channels = source_channels as usize;
         let frames = samples.len() / source_channels;
+        if let Some(place) = place {
+            // Through the HRTF, heard or not: a sound turning silent fades out as any change.
+            let h = &mut mixer.hrtf;
+            let Some(set) = h.set.as_deref() else {
+                continue;
+            };
+            match place {
+                hrtf::Place::Mono {
+                    elevation,
+                    azimuth,
+                    distance,
+                } => set.filter(elevation, azimuth, distance, 0.0, &mut h.filters[0]),
+                hrtf::Place::Speakers => *h.filters = h.speakers,
+            }
+            hrtf_input(
+                c,
+                (samples.as_slice(), source_channels, frames, step),
+                gain,
+                frames_out,
+                rate,
+                &mut mixer.reverbs,
+                &mut h.inputs,
+            );
+            let acc = &mut h.acc[usize::from(muffling && !c.unmuffled)];
+            let used = source_channels.min(2);
+            c.hrtf.mix(
+                &mut h.inputs,
+                &h.filters,
+                used,
+                gain,
+                frames_out,
+                set.taps(),
+                acc,
+            );
+            h.ringing = true;
+            if c.state == State::Stopped {
+                // It reached its end: the rest of the update played its silence.
+                c.hrtf.reset();
+            }
+            continue;
+        }
+        c.hrtf.reset();
         let inaudible = if channels >= 2 {
             left == 0.0 && right == 0.0
         } else {
@@ -1175,6 +1411,21 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
             c.position += step;
         }
     }
+    if hrtf {
+        // Destroyed sounds fade out too, then `HrtfPostProcess`: the accumulators into the output.
+        for c in &mut mixer.fading {
+            if c.hrtf.playing() {
+                hrtf_stop(c, frames_out, rate, &mut mixer.hrtf, muffling);
+            }
+        }
+        let [acc, muffled] = &mut mixer.hrtf.acc;
+        acc.post(data, frames_out);
+        muffled.post(if muffling { &mut bus } else { &mut *data }, frames_out);
+    } else {
+        for c in &mut mixer.fading {
+            c.hrtf.reset();
+        }
+    }
     // Mods' audio streams join the sounds the muffle takes, as any sound does.
     let out: &mut [f32] = if muffling { &mut bus } else { &mut *data };
     streams::mix(
@@ -1230,6 +1481,13 @@ fn output_disabled(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<S
         .components()
         .any(|c| c.as_os_str() == "vscreen")
         .then(|| "audio off on a virtual screen (vscreen); SUNRISE_AUDIO=1 opens it".into())
+}
+/// Whether microphone capture is suppressed by an explicit opt-out (`SUNRISE_NO_AUDIO`).
+/// Unlike [`output_disabled`], capture does not inherit the `WAYLAND_DISPLAY` `vscreen`
+/// speaker-suppression heuristic.
+#[cfg(any(feature = "audio", test))]
+fn capture_disabled(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    var("SUNRISE_NO_AUDIO").is_some()
 }
 /// An output stream on `device` in its default configuration, whatever its
 /// sample format: the mixer works in f32 and converts.
@@ -1390,7 +1648,7 @@ fn audio_stream_config(config: &cpal::SupportedStreamConfig) -> cpal::StreamConf
 }
 
 #[cfg(feature = "audio")]
-fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32> + 'static>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     stream_config: &cpal::StreamConfig,
@@ -1398,11 +1656,30 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) -> Result<cpal::Stream> {
     let rate = config.sample_rate().0;
     let channels = config.channels() as usize;
+    // The HRTF data set at the output's rate, converted here rather than in the callback.
+    if let Some(set) = hrtf::Hrtf::prepare(rate)
+        && let Ok(mut m) = mixer.lock()
+    {
+        m.hrtf.install(set);
+    }
+    let (mut output, on_error) = output_callbacks::<T>(rate, channels, mixer);
+    let stream =
+        device.build_output_stream(stream_config, move |data, _| output(data), on_error, None)?;
+    Ok(stream)
+}
+
+#[cfg(feature = "audio")]
+fn output_callbacks<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    rate: u32,
+    channels: usize,
+    mixer: Arc<Mutex<Mixer>>,
+) -> (impl FnMut(&mut [T]), impl FnMut(cpal::StreamError)) {
     let mut scratch = Vec::new();
     let on_error = mixer.clone();
-    let stream = device.build_output_stream(
-        stream_config,
-        move |data: &mut [T], _| {
+    (
+        move |data: &mut [T]| {
+            #[cfg(target_os = "linux")]
+            sunrise_threads::heap_sample::ignore_this_thread();
             scratch.resize(data.len(), 0.0f32);
             if let Ok(mut m) = mixer.lock() {
                 mix_pieces(&mut m, &mut scratch, channels, rate);
@@ -1414,6 +1691,8 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         },
         move |e| {
+            #[cfg(target_os = "linux")]
+            sunrise_threads::heap_sample::ignore_this_thread();
             log::warn!("Sunrise: audio stream error: {e}");
             if let Ok(mut m) = on_error.lock() {
                 let dead = match e {
@@ -1430,10 +1709,17 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 }
             }
         },
-        None,
-    )?;
-    Ok(stream)
+    )
 }
+
+/// Runs the real output callbacks without opening an audio device.
+#[doc(hidden)]
+#[cfg(all(feature = "audio", feature = "test-support", target_os = "linux"))]
+pub fn test_output_callbacks() -> (impl FnMut(&mut [f32]), impl FnMut()) {
+    let (data, mut error) = output_callbacks(48_000, 2, Arc::new(Mutex::new(Mixer::default())));
+    (data, move || error(cpal::StreamError::DeviceNotAvailable))
+}
+
 /// Available audio output device names.
 #[cfg(feature = "audio")]
 pub fn output_devices() -> Vec<String> {
@@ -1464,11 +1750,20 @@ impl Audio {
         Self::with_device(root, "")
     }
     pub fn with_device(root: &ResourceSource, device_name: &str) -> Self {
-        Self::with_output(root, true, device_name)
+        Self::with_output(root, SoundRegistry::load(root), true, device_name)
     }
-    /// No output device: the dedicated server.
+    /// Keep the client's sound registry but open no output device.
     pub fn silent(root: &ResourceSource) -> Self {
-        Self::with_output(root, false, "")
+        Self::with_output(root, SoundRegistry::load(root), false, "")
+    }
+    /// Dedicated servers send sound events to clients without opening their sound files.
+    pub fn for_server() -> Self {
+        Self::with_output(
+            &ResourceSource::default(),
+            SoundRegistry::default(),
+            false,
+            "",
+        )
     }
     /// The output device asked for (`soundDevice`), empty for the system's default; the
     /// default plays when that one can't be opened, as in vanilla.
@@ -1481,12 +1776,46 @@ impl Audio {
     }
     /// Replace the loop context when a resource generation starts or reloads, and tell
     /// the sound hooks the engine is loaded with it.
+    /// Prepares the start of `id` for the game's `play_sound` (see `SoundEngine::begin_play`).
+    pub fn begin_play(&mut self, id: InstanceId) -> Option<crate::sound_engine::PreparedPlay> {
+        self.engine.begin_play(id)
+    }
+
+    /// The next start made without the game, for it to fire `play_sound` for.
+    pub fn next_deferred(&mut self) -> Option<crate::sound_engine::PreparedPlay> {
+        self.engine.next_deferred()
+    }
+
+    /// Apply the game's `play_sound` answer to a prepared start, and start it at once.
+    pub fn finish_prepared(
+        &mut self,
+        id: InstanceId,
+        answer: Option<mod_api::SoundPlay>,
+    ) -> PlayResult {
+        self.sync_volumes();
+        self.engine.finish_prepared(id, answer, &mut self.backend)
+    }
+
+    /// The live refreshes the game fires `play_sound` for this tick.
+    pub fn live_requests(&mut self) -> Vec<crate::sound_engine::PreparedPlay> {
+        self.engine.live_requests()
+    }
+
+    /// The game's `play_sound` answer to a live refresh request.
+    pub fn set_live_answer(&mut self, id: InstanceId, answer: Option<mod_api::SoundPlay>) {
+        self.engine.set_live_answer(id, answer);
+    }
+
     pub fn set_loop_context(&mut self, context: sunrise_world::native_load_context::LoopContext) {
         self.engine.set_loop_context(context);
         self.engine.notify_loaded();
     }
-    fn with_output(root: &ResourceSource, output: bool, target_device: &str) -> Self {
-        let registry = SoundRegistry::load(root);
+    fn with_output(
+        root: &ResourceSource,
+        registry: SoundRegistry,
+        output: bool,
+        target_device: &str,
+    ) -> Self {
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
             log::warn!(
@@ -1528,6 +1857,10 @@ impl Audio {
         } else {
             Vec::new()
         };
+        #[cfg(feature = "audio")]
+        let mics_enabled = output && !capture_disabled(|k| std::env::var_os(k));
+        #[cfg(not(feature = "audio"))]
+        let mics_enabled = false;
         Self {
             _stream: stream,
             device_name: target_device.to_owned(),
@@ -1544,10 +1877,10 @@ impl Audio {
                 world: 0,
                 shares: Arc::default(),
             },
+            mics: Arc::new(mic::MicPool::new(mics_enabled)),
             record_heard: false,
             listener: [0.0; 3],
-            listener_yaw: 0.0,
-            listener_pitch: 0.0,
+            listener_orientation: ListenerOrientation::default(),
             master: 1.0,
             random: crate::random_source::create(),
             source_override: None,
@@ -1557,7 +1890,7 @@ impl Audio {
             preview: Default::default(),
             muffle: None,
             stream_gain_sent: [f32::NAN; 11],
-            entities_stale: Default::default(),
+            directional: None,
             #[cfg(feature = "audio")]
             default_seen: if live { default_output_name() } else { None },
             #[cfg(feature = "audio")]
@@ -1672,30 +2005,29 @@ impl Audio {
             self.backend.world = id;
             mixer.worlds.insert(self.backend.owner, id);
         }
-        // The primary listener changed dimension: no stream's place of the old one is heard.
+        // The primary listener changed dimension: stop all mod streams (matching vanilla's
+        // `updateLevelInEngines` -> `SoundEngine.stopAll`).
         // After the mixer's lock is released: the pool is locked before the mixer elsewhere.
         if changed && self.backend.owner == 0 {
-            self.backend.streams.unplace();
+            self.backend.streams.stop_all();
         }
     }
 
-    /// `SoundManager.updateSource`: the camera position and rotation
-    /// (`Listener.setTransform` takes its forward and up vectors).
-    pub fn set_listener(&mut self, position: [f64; 3], yaw: f32, pitch: f32) {
-        if self.listener == position && self.listener_yaw == yaw && self.listener_pitch == pitch {
+    /// `SoundEngine.updateSource`: the effective camera position and its forward and up vectors.
+    pub fn set_listener(&mut self, position: [f64; 3], forward: [f32; 3], up: [f32; 3]) {
+        let orientation = ListenerOrientation { forward, up };
+        if self.listener == position && self.listener_orientation == orientation {
             return;
         }
         self.listener = position;
-        self.listener_yaw = yaw;
-        self.listener_pitch = pitch;
+        self.listener_orientation = orientation;
         if let Ok(mut m) = self.backend.mixer.lock() {
             if self.backend.owner == 0 {
                 m.listener = position;
-                m.listener_yaw = yaw;
-                m.listener_pitch = pitch;
+                m.listener_orientation = orientation;
             } else {
                 m.listeners
-                    .insert(self.backend.owner, (position, yaw, pitch));
+                    .insert(self.backend.owner, (position, orientation));
             }
         }
     }
@@ -1725,10 +2057,10 @@ impl Audio {
                 world: self.backend.world,
                 shares: self.backend.shares.clone(),
             },
+            mics: self.mics.clone(),
             record_heard: false,
             listener: [0.0; 3],
-            listener_yaw: 0.0,
-            listener_pitch: 0.0,
+            listener_orientation: ListenerOrientation::default(),
             master: self.master,
             random: crate::random_source::create(),
             source_override: None,
@@ -1738,7 +2070,7 @@ impl Audio {
             preview: Default::default(),
             muffle: None,
             stream_gain_sent: [f32::NAN; 11],
-            entities_stale: Default::default(),
+            directional: None,
             // The primary backend owns and maintains the output device.
             #[cfg(feature = "audio")]
             default_seen: self.default_seen.clone(),
@@ -1884,45 +2216,55 @@ impl Audio {
             }
         }
     }
-    /// Opens a stream for the mod `owner` (`ClientHost::open_audio_stream`): the ring is
-    /// allocated here, and the mod pushes PCM into it from any thread.
+    /// Opens a mod stream on the separate mod stream pool. The shared worker reads `source`
+    /// on demand.
     pub fn open_stream(
         &self,
-        owner: &str,
+        owner: &'static str,
         spec: &mod_api::StreamSpec,
+        entity_pos: Option<[f64; 3]>,
+        source: Box<dyn mod_api::AudioStream>,
     ) -> std::result::Result<Arc<dyn mod_api::AudioStreamSource>, mod_api::AudioRefusal> {
         if !self.backend.live {
+            mod_api::__private::game::CallbackOwner::for_mod(owner).dispose(
+                "audio stream",
+                "AudioStream::drop",
+                source,
+            );
             return Err(mod_api::AudioRefusal::NoOutput);
         }
-        self.backend.streams.open(&self.backend.mixer, owner, spec)
+        self.backend
+            .streams
+            .open(&self.backend.mixer, owner, spec, entity_pos, source)
+    }
+    /// Lists available microphone input devices on this client.
+    pub fn microphone_devices(
+        &self,
+    ) -> std::result::Result<Vec<mod_api::MicDevice>, mod_api::MicRefusal> {
+        self.mics.devices()
+    }
+    /// Opens a live microphone capture stream on this client.
+    pub fn open_microphone(
+        &self,
+        spec: &mod_api::MicSpec,
+    ) -> std::result::Result<Arc<dyn mod_api::MicSource>, mod_api::MicRefusal> {
+        self.mics.open(spec)
     }
     /// Places each entity-placed stream at its entity's position as `resolve` finds it now, or
-    /// leaves it unplaced where it finds none. Called once a frame; it does nothing, and locks
-    /// nothing the output callback takes, with no stream open. While mod audio is off it follows
-    /// nothing, and the first frame after it is back follows before any stream is heard.
+    /// stops it where it finds none, even while mod audio gain is zero (matching vanilla
+    /// `SoundEngine.tickInGameSound`, which ticks and checks `isStopped()` before applying gain).
+    /// Called once a frame; it does nothing, and locks nothing the output callback takes, with no
+    /// stream open.
     pub fn follow_stream_entities(
         &self,
         resolve: impl FnMut(mod_api::EntityRef) -> Option<[f64; 3]>,
     ) {
-        self.follow_entities_at(sunrise_hooks::sound::engine::mod_stream_gain(), resolve);
+        self.backend.streams.follow_entities(resolve);
     }
-    fn follow_entities_at(
-        &self,
-        mod_gain: f32,
-        resolve: impl FnMut(mod_api::EntityRef) -> Option<[f64; 3]>,
-    ) {
-        if mod_gain > 0.0 {
-            self.backend.streams.follow_entities(resolve);
-        }
-        self.entities_stale
-            .store(mod_gain <= 0.0, std::sync::atomic::Ordering::Relaxed);
-    }
-    /// The listener left its level (`updateLevelInEngines(null)`): every vanilla sound stops, and
-    /// every positional mod stream is unplaced until its mod places it again; flat streams play
-    /// on. The one thing every way out of a level calls, so none can forget the streams.
+    /// The listener left its level (`updateLevelInEngines(null)`): every vanilla sound and mod
+    /// stream stops. The one thing every way out of a level calls, so none can forget the streams.
     pub fn leave_level(&mut self) {
         self.stop_all();
-        self.backend.streams.unplace();
     }
     /// `SoundManager.tick(paused)`, once per client tick.
     pub fn tick(&mut self, paused: bool, ctx: &TickContext) {
@@ -1946,25 +2288,19 @@ impl Audio {
             let level = fade.level();
             if fade.left == 0 {
                 self.muffle = None;
-                self.engine.set_unmuffled(Vec::new(), &mut self.backend);
+                self.engine
+                    .set_unmuffled(Default::default(), &mut self.backend);
             }
             self.set_muffle_level(level);
         }
     }
-    /// Gives the mixer the volume each stream plays at: the sound's own times `mod_gain`, held at
-    /// zero while entity-placed streams have stale positions. The mixer is locked only when the
-    /// volumes changed.
+    /// Gives the mixer the volume each stream plays at: the sound's own times `mod_gain`. The
+    /// mixer is locked only when the volumes changed.
     fn sync_stream_gain(&mut self, mod_gain: f32) {
-        let mod_gain = if self
-            .entities_stale
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            0.0
-        } else {
-            mod_gain
-        };
         let gain = std::array::from_fn(|source| {
-            self.engine.final_source_volume(source).clamp(0.0, 1.0) * mod_gain
+            self.engine.final_source_volume(source).clamp(0.0, 1.0)
+                * self.engine.source_scale(source)
+                * mod_gain
         });
         if gain != self.stream_gain_sent
             && let Ok(mut m) = self.backend.mixer.lock()
@@ -1990,7 +2326,7 @@ impl Audio {
                 .map(|e| crate::sound_events::normalize(e))
                 .collect()
         } else {
-            Vec::new()
+            Default::default()
         };
         self.engine.set_unmuffled(exempt, &mut self.backend);
         self.muffle = on.then_some(MuffleFade {
@@ -2005,6 +2341,36 @@ impl Audio {
     fn set_muffle_level(&mut self, level: [f32; 2]) {
         if let Ok(mut m) = self.backend.mixer.lock() {
             m.muffle.target = level;
+        }
+    }
+    /// Vanilla's `directionalAudio` option, which asks OpenAL Soft for its HRTF
+    /// (`ALC_HRTF_SOFT` 1, `ALC_HRTF_ID_SOFT` 0: the built-in `Default HRTF.mhr`): on a stereo
+    /// output every sound is rendered through that HRTF as vanilla renders it ([`hrtf`], spec
+    /// #3511), mono sounds from their direction and stereo ones from two virtual speakers at
+    /// ±30°. On any other output layout, and off, the output is the option-off mix. A change
+    /// after the first setting reloads the sound manager, as the option's own update does
+    /// (`SoundManager.reload`: every sound stops and the device starts afresh), then plays the
+    /// button click it plays.
+    pub fn set_directional_audio(&mut self, on: bool) {
+        let changed = match self.directional.replace(on) {
+            Some(was) if was == on => return,
+            Some(_) => true,
+            None => false,
+        };
+        if let Ok(mut m) = self.backend.mixer.lock() {
+            m.directional = on;
+            if changed {
+                // A reopened device holds no HRTF state.
+                m.hrtf.clear();
+                for c in m.channels.values_mut() {
+                    c.hrtf.reset();
+                }
+                m.fading.clear();
+            }
+        }
+        if changed {
+            self.stop_all();
+            self.play_button_click();
         }
     }
     /// The `uiSoundReserve` extra: positional sounds leave
@@ -2023,6 +2389,15 @@ impl Audio {
             &mut self.backend,
         );
     }
+    /// Every playing sound paused, music and the interface's included (a client mod's pause).
+    pub fn pause_all(&mut self) {
+        self.engine.pause_all_except(&[], &mut self.backend);
+    }
+    /// A client mod's scale over `source`'s volume, applied to the sounds playing now.
+    pub fn set_source_scale(&mut self, source: usize, scale: f32) {
+        self.engine
+            .set_source_scale(source, scale, &mut self.backend);
+    }
     /// `SoundManager.resume`.
     pub fn resume(&mut self) {
         self.engine.resume(&mut self.backend);
@@ -2030,6 +2405,9 @@ impl Audio {
     /// `SoundManager.stop()`: every sound.
     pub fn stop_all(&mut self) {
         self.engine.stop_all(&mut self.backend);
+        if self.backend.owner == 0 {
+            self.backend.streams.stop_all();
+        }
     }
     /// `SoundManager.reload` (resource packs changed): stop every sound, then
     /// read sound events and sound files from the new resource root.
@@ -2047,9 +2425,14 @@ impl Audio {
         self.backend.decoder = None;
         self.backend.cache = Arc::new(Mutex::new(SoundCache::default()));
     }
-    /// Reserve the seed of a local level request before its cancellable hooks run.
+    /// Reserve the seed of a client `Level.playSound` request (`Level.soundSeedGenerator.nextLong`)
+    /// before its cancellable hooks run.
     pub fn next_sound_seed(&mut self) -> i64 {
         self.random.next_long()
+    }
+    /// The client's sound-seed stream (`Level.soundSeedGenerator`), separate from `ClientLevel.random`.
+    pub fn sound_seed_random(&mut self) -> &mut LegacyRandom {
+        &mut self.random
     }
     /// Play a sound event at a world position, as `ClientLevel.playLocalSound`
     /// (a `SimpleSoundInstance` seeded from the level random), or relative to
@@ -2106,15 +2489,22 @@ impl Audio {
         let source = self
             .source_override
             .unwrap_or_else(|| crate::settings::sound_source(&event));
-        let instance =
+        let mut instance =
             SoundInstance::at(&event, source, volume, pitch, LegacyRandom::new(seed), at);
+        instance.seed = Some(seed);
         let id = self.engine.add(instance, false);
-        self.engine.play_delayed(id, ticks);
+        self.engine.play_delayed(id, i64::from(ticks));
     }
     /// A client mod's sound (`ClientHost::play_local_sound`), as its `SoundPlay` gives it,
     /// starting `after` sound-engine ticks from now (`SoundEngine.playDelayed`) or at once.
     pub fn play_mod_sound(&mut self, sound: &mod_api::SoundPlay, after: u32) -> InstanceId {
-        let seed = self.random.next_long();
+        // The caller draws a positioned play's seed from `ClientLevel.random` (see
+        // `ClientHost::play_local_sound`); an unseeded play (listener-relative, or with no client
+        // level) uses an unseeded random and advances no stream, as `forUI` does.
+        let (seed, random) = match sound.seed {
+            Some(seed) => (Some(seed), LegacyRandom::new(seed)),
+            None => (None, crate::random_source::create()),
+        };
         if let Some(capture) = self.capture.as_mut().filter(|_| !sound.relative) {
             capture.push(CapturedSound {
                 event: sound.identifier.clone(),
@@ -2124,12 +2514,13 @@ impl Audio {
                 source: sound.source.index(),
                 entity: None,
                 except_entity: None,
-                seed,
+                seed: seed.unwrap_or(0),
                 particles_before: crate::particles::requested_count(),
             });
         }
         *self.heard.entry(sound.identifier.clone()).or_default() += 1;
-        let mut instance = SoundInstance::from_play(sound, LegacyRandom::new(seed));
+        let mut instance = SoundInstance::from_play(sound, random);
+        instance.seed = seed;
         instance.identifier = crate::sound_events::normalize(&sound.identifier);
         // Tickable, so the engine applies a fade's volume each tick it plays; and it may start
         // silent (`canStartSilent`, as vanilla's tickable loops), so a play at volume 0 is
@@ -2141,7 +2532,7 @@ impl Audio {
         } else {
             self.sync_volumes();
             let id = self.engine.add(instance, false);
-            self.engine.play_delayed(id, after as i32);
+            self.engine.play_delayed(id, i64::from(after));
             id
         }
     }
@@ -2153,7 +2544,7 @@ impl Audio {
     pub fn stop_mod_sound(&mut self, id: InstanceId) {
         self.engine.stop_for_good(id, &mut self.backend);
     }
-    /// A client mod's `SoundRef::fade`; a fade to 0 at once stops it as `stop_mod_sound` does.
+    /// A client mod's `SoundRef::fade`; an immediate nonpositive target stops the sound.
     pub fn fade_mod_sound(&mut self, id: InstanceId, volume: f32, ticks: u32) {
         if ticks == 0 && volume <= 0.0 {
             self.stop_mod_sound(id);
@@ -2179,7 +2570,7 @@ impl Audio {
         *self.heard.entry(instance.identifier.clone()).or_default() += 1;
         self.sync_volumes();
         let id = self.engine.add(instance, false);
-        self.engine.play_delayed(id, ticks);
+        self.engine.play_delayed(id, i64::from(ticks));
     }
     /// `play` for this client only: a sound a packet's handler plays
     /// (`playLocalSound`), which the guests play from that packet themselves.
@@ -2219,7 +2610,7 @@ impl Audio {
     ) {
         *self.heard.entry(event.to_owned()).or_default() += 1;
         let event = crate::sound_events::normalize(event);
-        let instance = SoundInstance::entity_bound(
+        let mut instance = SoundInstance::entity_bound(
             &event,
             source,
             volume,
@@ -2227,6 +2618,7 @@ impl Audio {
             LegacyRandom::new(seed),
             entity,
         );
+        instance.seed = Some(seed);
         self.play_instance(instance, false);
     }
     /// A level's entity overload: preserve the emitter and excluded player for
@@ -2302,7 +2694,7 @@ impl Audio {
             .source_override
             .unwrap_or_else(|| crate::settings::sound_source(&event));
         let random = LegacyRandom::new(seed);
-        let instance = match at {
+        let mut instance = match at {
             Some(at) => SoundInstance::at(&event, source, volume, pitch, random, at),
             None => SoundInstance::new(
                 &event,
@@ -2317,6 +2709,7 @@ impl Audio {
                 true,
             ),
         };
+        instance.seed = Some(seed);
         self.play_instance(instance, false);
     }
     /// Play a sound on a given `SoundSource` index (`/playsound`).
@@ -2421,7 +2814,15 @@ impl Audio {
     }
     /// Mixes one buffer of audio into `data` (channels: 1 or 2, rate in Hz).
     pub fn mix_buffer(&mut self, data: &mut [f32], channels: usize, rate: u32) {
+        let set = self.backend.mixer.lock().ok().and_then(|m| {
+            (m.directional && !m.hrtf.ready(rate))
+                .then(|| hrtf::Hrtf::prepare(rate))
+                .flatten()
+        });
         if let Ok(mut m) = self.backend.mixer.lock() {
+            if let Some(set) = set {
+                m.hrtf.install(set);
+            }
             mix_pieces(&mut m, data, channels, rate);
         }
     }
@@ -2437,13 +2838,6 @@ impl Audio {
     #[doc(hidden)]
     pub fn backend_live_for_bench(&mut self) {
         self.backend.live = true;
-    }
-    /// Each open mod stream's `prebuffer_ms` and how many times it ran dry, for a test of a mod's
-    /// pacing that has no device.
-    // hidden: a measurement read for the compiled-guest daily test in sunrise-client, not an API.
-    #[doc(hidden)]
-    pub fn stream_underruns_for_bench(&self) -> Vec<(u32, u32)> {
-        self.backend.streams.underruns()
     }
 }
 impl Sounds for Audio {
@@ -2764,6 +3158,93 @@ mod tests {
         audio.stop_all();
     }
 
+    /// An explicit `SoundPlay::seed` seeds the sound instance with vanilla's
+    /// `RandomSource.create(seed)` (`LegacyRandom::new(seed)`) without advancing `audio.random`,
+    /// picking the exact weighted variant vanilla chooses; an unseeded UI play leaves
+    /// `audio.random` untouched.
+    #[test]
+    fn seeded_mod_sound_picks_vanilla_variant_without_advancing_audio_random() {
+        use mod_api::{SoundPlay, SoundSource};
+        let mut audio = Audio::silent(&sunrise_assets::resource_source::ResourceSource::directory(
+            (Path::new("/nonexistent/sunrise-test-assets")).to_path_buf(),
+        ));
+        // Three variants with distinct weights (1 + 3 + 2 = 6), matching WeighedSoundEvents.getSound.
+        audio.engine.registry.add_file(
+            "minecraft",
+            br#"{"item.bundle.insert":{"sounds":[
+                {"name":"item/bundle/insert1","weight":1},
+                {"name":"item/bundle/insert2","weight":3},
+                {"name":"item/bundle/insert3","weight":2}
+            ]}}"#,
+            &|_, _| true,
+        );
+        audio.engine.loaded = true;
+        audio.backend.live = true;
+        audio.capture = Some(Vec::new());
+
+        let expected_variant = |seed: i64| -> &'static str {
+            let mut oracle = LegacyRandom::new(seed);
+            match oracle.next_int_bound(6).unwrap() {
+                0 => "minecraft:item/bundle/insert1",
+                1..=3 => "minecraft:item/bundle/insert2",
+                _ => "minecraft:item/bundle/insert3",
+            }
+        };
+
+        // Simulate a sequence of bundle inserts (nextFloat for pitch, then nextLong for seed).
+        let mut level_stream = LegacyRandom::new(0x5eed_1234);
+        let mut expected_audio_random = audio.random.clone();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..24 {
+            let pitch = 0.8 + level_stream.next_float() * 0.4;
+            let seed = if i == 0 {
+                0
+            } else if i == 1 {
+                -1
+            } else {
+                level_stream.next_long()
+            };
+            let play = SoundPlay::at(
+                "minecraft:item.bundle.insert",
+                SoundSource::Players,
+                [1.0, 64.0, 2.0],
+            )
+            .with_volume(0.8)
+            .with_pitch(pitch)
+            .with_seed(seed);
+            let id = audio.play_mod_sound(&play, 0);
+            let instance = audio.engine.instance(id).expect("sound instance created");
+            let chosen = instance
+                .sound
+                .as_ref()
+                .expect("resolved sound")
+                .location
+                .as_str();
+            let want = expected_variant(seed);
+            assert_eq!(chosen, want, "seed {seed} must pick vanilla's variant");
+            assert_eq!(instance.seed, Some(seed));
+            seen.insert(want);
+        }
+        assert_eq!(seen.len(), 3, "test seeds exercised every variant");
+        assert_eq!(
+            audio.random.next_long(),
+            expected_audio_random.next_long(),
+            "explicit seed must not advance audio.random"
+        );
+
+        // Unseeded UI play uses an unseeded random (SimpleSoundInstance.forUI) and leaves
+        // audio.random alone.
+        let mut expected_after_ui = audio.random.clone();
+        let ui_id = audio.play_mod_sound(&SoundPlay::ui("minecraft:item.bundle.insert"), 0);
+        assert_eq!(audio.engine.instance(ui_id).unwrap().seed, None);
+        assert_eq!(
+            audio.random.next_long(),
+            expected_after_ui.next_long(),
+            "unseeded UI play must not advance audio.random"
+        );
+        audio.stop_all();
+    }
+
     fn channel(samples: Vec<f32>, linear: Option<f32>, at: [f32; 3], looping: bool) -> Channel {
         Channel {
             samples: Some((Arc::new(samples), 48_000, 1)),
@@ -2780,6 +3261,94 @@ mod tests {
             started: None,
             unmuffled: false,
             fx: fx::VoiceFx::default(),
+            hrtf: hrtf::Voice::default(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_pan_does_not_silence_other_voices() {
+        let clear = || stereo_channel(vec![0.25; 130], None, [0.0; 3], false);
+        for directional in [false, true] {
+            let mut mixer = Mixer {
+                directional,
+                ..Mixer::default()
+            };
+            mixer.channels.insert(1, clear());
+            let mut plain = [0.0; 128];
+            mix(&mut mixer, &mut plain, 2, 48_000);
+            assert!(plain.iter().any(|&sample| sample != 0.0));
+
+            let mut mixer = Mixer {
+                directional,
+                ..Mixer::default()
+            };
+            mixer.channels.insert(1, clear());
+            // Keep the silent voice short of its end after 64 output frames.
+            mixer
+                .channels
+                .insert(2, channel(vec![0.5; 66], None, [f32::NAN, 0.0, 0.0], false));
+            let mut mixed = [0.0; 128];
+            mix(&mut mixer, &mut mixed, 2, 48_000);
+            assert_eq!(mixed, plain);
+            assert_eq!(mixer.channels[&2].position, 64.0);
+            assert_eq!(mixer.channels[&2].state, State::Playing);
+        }
+    }
+
+    #[test]
+    fn a_readable_extreme_position_pans_alongside_an_ordinary_voice() {
+        let max = f64::from(f32::MAX);
+        let axis = f32::MAX * 0.75;
+        let poses = [
+            // Nearly level with the pitched listener: 2 MAX left, 0.75 sqrt(2) MAX forward.
+            // This exceeds the stereo decoder's 60-degree full-left angle.
+            (
+                [-max, 0.0, 0.0],
+                45.0,
+                [f32::MAX, -axis, axis],
+                false,
+                [0.75, 0.25],
+            ),
+            // Directly left at 60 degrees elevation: 1 MAX left and sqrt(3) MAX up.
+            // The elevation halves the left-right spread, so the gains are 0.75 and 0.25.
+            (
+                [0.0, (1.0 - 3.0_f64.sqrt()) * max, 0.0],
+                0.0,
+                [f32::MAX, f32::MAX, 0.0],
+                false,
+                [0.625, 0.375],
+            ),
+            // Listener-relative right and ahead (Z negated), ignoring the listener pose:
+            // length sqrt(1.25) MAX > f32::MAX, azimuth atan2(1, 0.5) > 60 degrees -> full right.
+            (
+                [max, 0.0, 0.0],
+                45.0,
+                [f32::MAX, 0.0, -(f32::MAX * 0.5)],
+                true,
+                [0.25, 0.75],
+            ),
+        ];
+        for (listener, listener_pitch, at, relative, [left, right]) in poses {
+            for (linear, expected) in [
+                (None, [left, right, left, right]),
+                (Some(f32::MAX), [0.25; 4]),
+                (Some(f32::INFINITY), [left, right, left, right]),
+            ] {
+                let mut mixer = Mixer {
+                    listener,
+                    listener_orientation: camera_orientation(0.0, listener_pitch, 0.0),
+                    ..Mixer::default()
+                };
+                mixer
+                    .channels
+                    .insert(1, stereo_channel(vec![0.25; 6], None, [0.0; 3], false));
+                let mut voice = channel(vec![0.5; 4], linear, at, false);
+                voice.relative = relative;
+                mixer.channels.insert(2, voice);
+                let mut mixed = [0.0; 4];
+                mix(&mut mixer, &mut mixed, 2, 48_000);
+                assert_eq!(mixed, expected);
+            }
         }
     }
 
@@ -2835,6 +3404,26 @@ mod tests {
         assert!(
             output_disabled(env(&[("SUNRISE_NO_AUDIO", "1"), ("SUNRISE_AUDIO", "1")])).is_some()
         );
+    }
+    #[test]
+    fn capture_ignores_virtual_screen_heuristic_but_honors_no_audio_override() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(*v))
+            }
+        };
+        const VSCREEN: &str = "/run/user/1000/vscreen/main/wayland-1";
+        assert!(!capture_disabled(env(&[])));
+        assert!(!capture_disabled(env(&[("WAYLAND_DISPLAY", "wayland-1")])));
+        assert!(!capture_disabled(env(&[("WAYLAND_DISPLAY", VSCREEN)])));
+        assert!(capture_disabled(env(&[("SUNRISE_NO_AUDIO", "1")])));
+        assert!(capture_disabled(env(&[
+            ("SUNRISE_NO_AUDIO", "1"),
+            ("SUNRISE_AUDIO", "1"),
+        ])));
     }
     #[test]
     #[cfg(feature = "audio")]
@@ -2962,6 +3551,14 @@ mod tests {
         }
     }
 
+    fn camera_orientation(yaw: f32, pitch: f32, roll: f32) -> ListenerOrientation {
+        let rotation = crate::camera::rotation_with_roll(yaw, pitch, roll);
+        ListenerOrientation {
+            forward: rotation.transform([0.0, 0.0, -1.0]),
+            up: rotation.transform([0.0, 1.0, 0.0]),
+        }
+    }
+
     #[test]
     fn stereo_sounds_play_direct_without_panning_or_distance() {
         // OpenAL Soft plays a multi-channel buffer direct (its non-spatialized path), so vanilla's
@@ -2977,7 +3574,7 @@ mod tests {
         ] {
             let mut m = Mixer {
                 listener,
-                listener_yaw: yaw,
+                listener_orientation: camera_orientation(yaw, 0.0, 0.0),
                 ..Mixer::default()
             };
             m.channels
@@ -2992,8 +3589,7 @@ mod tests {
     fn panning_follows_the_camera_rotation() {
         let gains = |yaw: f32, pitch: f32, at: [f32; 3]| {
             let mut m = Mixer {
-                listener_yaw: yaw,
-                listener_pitch: pitch,
+                listener_orientation: camera_orientation(yaw, pitch, 0.0),
                 ..Mixer::default()
             };
             m.channels.insert(1, channel(vec![1.0; 4], None, at, true));
@@ -3012,13 +3608,37 @@ mod tests {
     }
 
     #[test]
+    fn changing_only_camera_roll_changes_the_stereo_image() {
+        let mut audio = Audio::silent(&ResourceSource::indexed(Default::default()));
+        let mut gains = |roll| {
+            let orientation = camera_orientation(180.0, 0.0, roll);
+            audio.set_listener([0.0; 3], orientation.forward, orientation.up);
+            let mut mixer = audio.backend.mixer.lock().unwrap();
+            mixer
+                .channels
+                .insert(1, channel(vec![1.0; 4], None, [0.0, 1.0, 0.0], true));
+            let mut stereo = [0.0; 2];
+            mix(&mut mixer, &mut stereo, 2, 48_000);
+            stereo
+        };
+        let [left, right] = gains(0.0);
+        assert_eq!(left, right, "source directly above an upright camera");
+        let [left, right] = gains(90.0);
+        assert!(
+            left > right,
+            "the same source is to the rolled camera's left"
+        );
+    }
+
+    #[test]
     fn shared_sounds_are_heard_from_the_nearest_camera() {
         // The primary listener is far away; the nearer listener hears full, centred gain.
         let mut m = Mixer {
             listener: [100.0, 0.0, 0.0],
             ..Mixer::default()
         };
-        m.listeners.insert(1, ([0.0, 0.0, 1.0], 0.0, 0.0));
+        m.listeners
+            .insert(1, ([0.0, 0.0, 1.0], ListenerOrientation::default()));
         m.channels
             .insert(1, channel(vec![1.0; 4], Some(16.0), [0.0, 0.0, 2.0], true));
         let mut data = [0.0; 2];
@@ -3042,7 +3662,7 @@ mod tests {
         host.set_world("minecraft:overworld");
         let mut guest = host.share(1);
         guest.set_world("minecraft:overworld");
-        guest.set_listener([1.0, 2.0, 3.0], 0.0, 0.0);
+        guest.set_listener([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
         let id = guest.backend.create(false).unwrap();
         let mixer = host.backend.mixer.lock().unwrap();
         let overworld = mixer
@@ -3060,7 +3680,8 @@ mod tests {
             listener: [100.0, 0.0, 0.0],
             ..Default::default()
         };
-        m.listeners.insert(1, ([0.0, 0.0, 1.0], 0.0, 0.0));
+        m.listeners
+            .insert(1, ([0.0, 0.0, 1.0], ListenerOrientation::default()));
         let nether = m.world_id("nether");
         m.worlds.insert(1, nether);
         m.channels
@@ -3157,7 +3778,7 @@ mod tests {
             .lock()
             .unwrap()
             .listeners
-            .insert(1, ([0.0; 3], 0.0, 0.0));
+            .insert(1, ([0.0; 3], ListenerOrientation::default()));
         let started = |b: &mut MixerBackend, at: [f64; 3]| {
             let id = b.create(false).unwrap();
             b.set_position(id, at);
@@ -3191,7 +3812,7 @@ mod tests {
         ));
         let mut guest = host.share(1);
         guest.set_world("overworld");
-        guest.set_listener([1.0, 0.0, 0.0], 0.0, 0.0);
+        guest.set_listener([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
         let old = guest.backend.create(false).unwrap();
         drop(guest);
         {
@@ -3431,6 +4052,261 @@ mod tests {
         assert!(jump <= largest * 1.05, "{jump} > {largest}");
     }
 
+    /// A 1.0 impulse at frame 0 heard with Directional Audio on, as the HRTF oracle of #3511
+    /// plays it: a listener at the origin facing -z with +y up, no attenuation, and four
+    /// updates of 1024 frames of stereo output at `rate`.
+    fn impulse_heard(at: [f32; 3], stereo: bool, rate: u32) -> Vec<f32> {
+        let mut m = Mixer {
+            directional: true,
+            listener_orientation: ListenerOrientation {
+                forward: [0.0, 0.0, -1.0],
+                ..ListenerOrientation::default()
+            },
+            ..Mixer::default()
+        };
+        m.hrtf.install(hrtf::data_set(rate).unwrap());
+        let mut c = if stereo {
+            let mut s = vec![0.0; 8192];
+            s[0] = 1.0;
+            stereo_channel(s, None, at, false)
+        } else {
+            let mut s = vec![0.0; 4096];
+            s[0] = 1.0;
+            channel(s, None, at, false)
+        };
+        if let Some((_, r, _)) = c.samples.as_mut() {
+            *r = rate;
+        }
+        m.channels.insert(1, c);
+        let mut out = Vec::new();
+        let mut buffer = vec![0.0; 2048];
+        for _ in 0..4 {
+            mix(&mut m, &mut buffer, 2, rate);
+            out.extend_from_slice(&buffer);
+        }
+        out
+    }
+
+    /// Each ear's first nonzero sample and energy (to six places).
+    fn first_and_energy(out: &[f32]) -> [(usize, String); 2] {
+        std::array::from_fn(|ear| {
+            let ear: Vec<f32> = out.iter().skip(ear).step_by(2).copied().collect();
+            let first = ear.iter().position(|s| *s != 0.0).unwrap();
+            let energy: f64 = ear.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
+            (first, format!("{energy:.6}"))
+        })
+    }
+
+    /// #3511's measurements of vanilla's own OpenAL Soft (LWJGL 3.4.3, 1.25.2), less its
+    /// limiter's look-ahead (48 samples at 48 kHz, 44 at 44.1 kHz), which this mixer's limiter
+    /// does not have.
+    #[test]
+    fn directional_audio_matches_vanillas_measured_hrtf() {
+        let rows: [([f32; 3], bool, u32, [(usize, &str); 2]); 9] = [
+            (
+                [1.0, 0.0, 0.0],
+                false,
+                48_000,
+                [(88, "0.024430"), (48, "0.748976")],
+            ),
+            (
+                [-1.0, 0.0, 0.0],
+                false,
+                48_000,
+                [(48, "0.748976"), (88, "0.024430")],
+            ),
+            (
+                [0.0, 0.0, -1.0],
+                false,
+                48_000,
+                [(71, "0.280182"), (71, "0.280182")],
+            ),
+            (
+                [0.0, 0.0, 0.0],
+                false,
+                48_000,
+                [(71, "0.280182"), (71, "0.280182")],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                false,
+                48_000,
+                [(55, "0.115947"), (55, "0.115947")],
+            ),
+            (
+                [0.0, -1.0, 0.0],
+                false,
+                48_000,
+                [(55, "0.237611"), (55, "0.237611")],
+            ),
+            (
+                [-0.5, 0.0, -0.866_025_4],
+                false,
+                48_000,
+                [(66, "0.490800"), (78, "0.054868")],
+            ),
+            // A stereo buffer with the impulse in its left channel only.
+            ([0.0; 3], true, 48_000, [(66, "0.490800"), (78, "0.054868")]),
+            (
+                [1.0, 0.0, 0.0],
+                false,
+                44_100,
+                [(80, "0.022444"), (44, "0.687850")],
+            ),
+        ];
+        for (at, stereo, rate, want) in rows {
+            let look_ahead = rate as usize / 1000;
+            let got = first_and_energy(&impulse_heard(at, stereo, rate));
+            let want = want.map(|(first, energy)| (first - look_ahead, energy.to_owned()));
+            assert_eq!(got, want, "{at:?} stereo {stereo} at {rate} Hz");
+        }
+        // Measured identical: a sound at the listener and one straight ahead; the stereo
+        // buffer's left channel and a mono sound 30° to the left.
+        assert_eq!(
+            impulse_heard([0.0; 3], false, 48_000),
+            impulse_heard([0.0, 0.0, -1.0], false, 48_000)
+        );
+        assert_eq!(
+            impulse_heard([0.0; 3], true, 48_000),
+            impulse_heard([-0.5, 0.0, -0.866_025_4], false, 48_000)
+        );
+    }
+
+    #[test]
+    fn directional_audio_renders_only_a_stereo_output() {
+        // A tone 3 blocks to the listener's right (+x is left of a camera facing +z).
+        let at = [-3.0, 0.0, 0.0];
+        let heard = |directional: bool, channels: usize| {
+            let mut m = Mixer {
+                directional,
+                ..Mixer::default()
+            };
+            m.channels.insert(1, channel(sine(3000.0), None, at, true));
+            let mut out = Vec::new();
+            let mut buffer = vec![0.0; 480 * channels];
+            for _ in 0..20 {
+                mix(&mut m, &mut buffer, channels, 48_000);
+                out.extend_from_slice(&buffer);
+            }
+            out
+        };
+        let ear = |out: &[f32], e: usize| -> Vec<f32> {
+            out.iter().skip(e).step_by(2).copied().collect()
+        };
+        let on = heard(true, 2);
+        let (left, right) = (rms(&ear(&on, 0)), rms(&ear(&on, 1)));
+        // The head shadows the far ear.
+        assert!(right > left * 2.0, "{left} {right}");
+        assert_ne!(on, heard(false, 2));
+        // Mono, quad and 5.1 outputs get no HRTF: the option-off output, sample for sample.
+        for channels in [1, 4, 6] {
+            assert_eq!(heard(true, channels), heard(false, channels), "{channels}");
+        }
+    }
+
+    #[test]
+    fn directional_audio_renders_updates_of_at_most_1024_frames() {
+        // A 4096-frame buffer is four updates, the same as four buffers of 1024.
+        let heard = |buffer_frames: usize| {
+            let mut m = Mixer {
+                directional: true,
+                ..Mixer::default()
+            };
+            m.channels
+                .insert(1, channel(sine(440.0), None, [2.0, 1.0, 1.0], true));
+            let mut out = Vec::new();
+            let mut buffer = vec![0.0; buffer_frames * 2];
+            for _ in 0..8192 / buffer_frames {
+                mix(&mut m, &mut buffer, 2, 48_000);
+                out.extend_from_slice(&buffer);
+            }
+            out
+        };
+        assert_eq!(heard(4096), heard(1024));
+    }
+
+    #[test]
+    fn a_sound_the_hrtf_renders_fades_out_when_it_stops_or_goes() {
+        for destroyed in [false, true] {
+            let mut m = Mixer {
+                directional: true,
+                ..Mixer::default()
+            };
+            m.channels
+                .insert(1, channel(vec![0.5; 48_000], None, [0.0, 0.0, 2.0], true));
+            let mut buffer = vec![0.0; 2048];
+            mix(&mut m, &mut buffer, 2, 48_000);
+            if destroyed {
+                let c = m.channels.remove(&1).unwrap();
+                m.fading.push(c);
+            } else {
+                m.channels.get_mut(&1).unwrap().state = State::Stopped;
+            }
+            mix(&mut m, &mut buffer, 2, 48_000);
+            // 64 samples of fade, then the responses' tails (64 taps, delays under 64).
+            assert!(buffer[..128].iter().any(|s| *s != 0.0));
+            assert!(buffer[2 * 192..].iter().all(|s| *s == 0.0), "{destroyed}");
+            let c = if destroyed {
+                &m.fading[0]
+            } else {
+                &m.channels[&1]
+            };
+            assert!(!c.hrtf.playing());
+            mix(&mut m, &mut buffer, 2, 48_000);
+            assert!(buffer.iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
+    fn turning_directional_audio_off_returns_to_the_plain_mix_exactly() {
+        let mut m = Mixer {
+            directional: true,
+            ..Mixer::default()
+        };
+        m.channels
+            .insert(1, channel(sine(440.0), None, [2.0, 1.0, 1.0], true));
+        listen(&mut m, 0.1);
+        m.directional = false;
+        let mut plain = Mixer::default();
+        let mut c = channel(sine(440.0), None, [2.0, 1.0, 1.0], true);
+        c.position = m.channels[&1].position;
+        plain.channels.insert(1, c);
+        assert_eq!(listen(&mut m, 0.1), listen(&mut plain, 0.1));
+    }
+
+    #[test]
+    fn changing_directional_audio_reloads_the_sounds_as_vanilla_does() {
+        let mut audio = Audio::silent(&sunrise_assets::resource_source::ResourceSource::directory(
+            (Path::new("/nonexistent/sunrise-test-assets")).to_path_buf(),
+        ));
+        audio.engine.registry.add_file(
+            "minecraft",
+            br#"{"ui.button.click":{"sounds":["gui/button"]},"block.hum":{"sounds":["hum"]}}"#,
+            &|_, _| true,
+        );
+        audio.engine.loaded = true;
+        audio.backend.live = true;
+        audio.play("minecraft:block.hum", Some([1.0, 2.0, 3.0]), 1.0, 1.0);
+        let playing = |audio: &Audio| audio.engine.census()["events"].to_string();
+        // The options file's first value only sets it.
+        audio.set_directional_audio(false);
+        assert!(playing(&audio).contains("block.hum"));
+        assert!(!audio.backend.mixer.lock().unwrap().directional);
+        // A change stops every sound, then clicks.
+        audio.set_directional_audio(true);
+        assert!(audio.backend.mixer.lock().unwrap().directional);
+        let now = playing(&audio);
+        assert!(
+            !now.contains("block.hum") && now.contains("ui.button.click"),
+            "{now}"
+        );
+        // Setting it again as it is changes nothing.
+        audio.play("minecraft:block.hum", Some([1.0, 2.0, 3.0]), 1.0, 1.0);
+        audio.set_directional_audio(true);
+        assert!(playing(&audio).contains("block.hum"));
+        audio.stop_all();
+    }
+
     #[test]
     fn a_muffle_dulls_and_quietens_every_sound_but_the_exempt_ones() {
         // A looping tone heard through a muffle of `[amount, lowpass]`, once it has settled.
@@ -3541,7 +4417,12 @@ mod tests {
         // Two sounds already playing, and one exempt sound started under the muffle.
         audio.play("ambient.cave", None, 1.0, 1.0);
         audio.play("hztest:ear.ringing", None, 1.0, 1.0);
-        assert!(audio.muffle(0.8, 1.0, 4, &["hztest:ear.ringing"]));
+        let exempt: Vec<_> = (0..65)
+            .map(|n| format!("hztest:other.{n}"))
+            .chain(std::iter::once("hztest:ear.ringing".to_owned()))
+            .collect();
+        let exempt: Vec<_> = exempt.iter().map(String::as_str).collect();
+        assert!(audio.muffle(0.8, 1.0, 4, &exempt));
         audio.play("hztest:ear.ringing", None, 1.0, 1.0);
         assert_eq!(marks(&audio), [(1, false), (2, true), (3, true)]);
         assert!(close(level(&audio), [0.8, 1.0]));
@@ -3596,8 +4477,14 @@ mod tests {
         let ctx = TickContext::default();
         let click = mod_api::SoundPlay::ui("minecraft:ui.button.click");
         let sound = audio.play_mod_sound(&click, 2);
+        let long = audio.play_mod_sound(&click, u32::MAX);
         assert_eq!(audio.mod_sound_state(sound), Waiting);
         audio.tick(false, &ctx);
+        assert_eq!(
+            audio.mod_sound_state(long),
+            Waiting,
+            "the long delay did not wrap"
+        );
         assert_eq!(audio.mod_sound_state(sound), Waiting, "one tick of two");
         audio.tick(false, &ctx);
         assert_eq!(audio.mod_sound_state(sound), Playing);
@@ -3623,17 +4510,29 @@ mod tests {
         let play = mod_api::SoundPlay::at(
             "minecraft:ui.button.click",
             mod_api::SoundSource::Blocks,
-            [1.0, 2.0, 3.0],
+            [31_000_000.0, 2.0, 3.0],
         )
-        .looping(0);
+        .with_volume(-1.0)
+        .with_pitch(3.0)
+        .looping(-1);
         let sound = audio.play_mod_sound(&play, 0);
-        audio.move_mod_sound(sound, [10.0, 20.0, 30.0]);
-        audio.set_mod_sound_pitch(sound, 1.5);
+        let channel = audio.engine.channel(sound).unwrap();
+        {
+            let mixer = audio.backend.mixer.lock().unwrap();
+            let voice = &mixer.channels[&channel];
+            assert_eq!(voice.at, [31_000_000.0, 2.0, 3.0]);
+            assert_eq!((voice.gain, voice.pitch), (0.0, 2.0));
+            assert!(voice.looping);
+        }
+        audio.move_mod_sound(sound, [10.0, 32_000_000.0, 30.0]);
+        audio.set_mod_sound_pitch(sound, -1.0);
         audio.tick(false, &ctx);
-        let instance = audio.engine.instance(sound).expect("the same instance");
-        assert_eq!(instance.position, [10.0, 20.0, 30.0]);
-        assert_eq!(instance.pitch, 1.5);
-        assert_eq!(audio.mod_sound_state(sound), Playing, "not restarted");
+        assert_eq!(audio.engine.channel(sound), Some(channel), "not restarted");
+        let mixer = audio.backend.mixer.lock().unwrap();
+        let voice = &mixer.channels[&channel];
+        assert_eq!(voice.at, [10.0, 32_000_000.0, 30.0]);
+        assert_eq!(voice.pitch, 0.5);
+        assert_eq!(audio.mod_sound_state(sound), Playing);
     }
 
     #[test]
@@ -3670,7 +4569,7 @@ mod tests {
         let other = audio.play_mod_sound(&mod_api::SoundPlay::ui("minecraft:ui.button.click"), 0);
         audio.fade_mod_sound(other, 0.3, 0);
         assert_eq!(volume_of(&audio, other), Some(0.3));
-        audio.fade_mod_sound(other, 0.0, 0);
+        audio.fade_mod_sound(other, -1.0, 0);
         for _ in 0..2 {
             audio.tick(false, &ctx);
         }
@@ -3702,6 +4601,19 @@ mod tests {
         audio.stop_mod_sound(sound);
         audio.tick(false, &ctx);
         assert_eq!(audio.mod_sound_state(sound), Stopped);
+    }
+
+    #[test]
+    fn a_fade_between_extreme_finite_volumes_stays_finite() {
+        let mut audio = live_audio();
+        let ctx = TickContext::default();
+        let play = mod_api::SoundPlay::ui("minecraft:ui.button.click").with_volume(-f32::MAX);
+        let sound = audio.play_mod_sound(&play, 0);
+        audio.fade_mod_sound(sound, f32::MAX, 2);
+        audio.tick(false, &ctx);
+        assert_eq!(volume_of(&audio, sound), Some(0.0));
+        audio.tick(false, &ctx);
+        assert_eq!(volume_of(&audio, sound), Some(f32::MAX));
     }
 
     /// A mod sound at volume 0 starts silent and keeps its handle, so a fade raises it.

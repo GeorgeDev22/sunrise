@@ -7,6 +7,8 @@ use std::{
 };
 use syn::{Attribute, Item, Meta, UseTree, Visibility};
 
+use crate::modules::{IncludeScope, gate_items, generated_include, standard_include};
+
 /// The first of `values` this tool's own target has, as `cfg!` saw it when the tool was built.
 macro_rules! built_for {
     ($key:ident: $($value:literal),+) => {
@@ -212,6 +214,7 @@ pub struct Module {
     pub krate: String,
     pub path: Vec<String>,
     pub items: Vec<Item>,
+    child_scopes: ChildScopes,
 }
 
 /// A named item a signature refers to.
@@ -317,6 +320,19 @@ struct GlobLookup {
     indexed: Option<Found>,
 }
 
+type ChildScopes = HashMap<usize, IncludeScope>;
+
+/// Items supplied by a custom module loader, with an optional effect to repeat on a cache hit.
+/// For example, a loader may need to report a tentative cfg decision to each caller.
+pub struct LoadedItems<'a> {
+    pub items: Vec<Item>,
+    pub on_reuse: Option<Box<dyn Fn() + 'a>>,
+}
+
+type ModuleLoader<'a> = dyn FnMut(&str, &[String]) -> Result<LoadedItems<'a>, String> + 'a;
+type ItemFilter<'a> = dyn Fn(&Item) -> bool + 'a;
+type SourceExpander<'a> = dyn Fn(&Path, &str) -> Result<String, String> + 'a;
+
 /// The indexed crates' modules, parsed as they are first reached.
 pub struct Index<'a> {
     root: &'a Path,
@@ -329,7 +345,7 @@ pub struct Index<'a> {
     /// Every source file read, for the build script to track.
     pub read: std::cell::RefCell<Vec<std::path::PathBuf>>,
     /// Rewrites a source file's text before it is parsed: the game's generated module lists.
-    expand: fn(&Path, &str) -> Result<String, String>,
+    expand: Option<Box<SourceExpander<'a>>>,
     /// Crates added for one consumer beside its crates ([`Index::add_crate`]).
     extra: Vec<(String, String)>,
     /// A crate's root file where it is not `lib.rs` (a library's `[lib] path`).
@@ -337,6 +353,9 @@ pub struct Index<'a> {
     /// Cargo names for dependencies whose source is in this index, by importing crate.
     dependency_aliases: HashMap<String, HashMap<String, String>>,
     default_features: HashMap<String, HashSet<String>>,
+    load_module: Option<Box<ModuleLoader<'a>>>,
+    on_module_reuse: HashMap<usize, Box<dyn Fn() + 'a>>,
+    item_enabled: Option<Box<ItemFilter<'a>>>,
 }
 
 /// The file a module's `#[path = "..."]` names.
@@ -384,7 +403,7 @@ impl<'a> Index<'a> {
         Self {
             root,
             crates,
-            expand: |_, source| Ok(source.to_owned()),
+            expand: None,
             included,
             modules: Vec::new(),
             by_path: HashMap::new(),
@@ -393,6 +412,9 @@ impl<'a> Index<'a> {
             root_files: HashMap::new(),
             dependency_aliases: HashMap::new(),
             default_features: HashMap::new(),
+            load_module: None,
+            on_module_reuse: HashMap::new(),
+            item_enabled: None,
         }
     }
 
@@ -402,8 +424,11 @@ impl<'a> Index<'a> {
     }
 
     /// Reads each source file through `expand` before parsing it.
-    pub fn expanding(mut self, expand: fn(&Path, &str) -> Result<String, String>) -> Self {
-        self.expand = expand;
+    pub fn expanding(
+        mut self,
+        expand: impl Fn(&Path, &str) -> Result<String, String> + 'a,
+    ) -> Self {
+        self.expand = Some(Box::new(expand));
         self
     }
 
@@ -423,6 +448,29 @@ impl<'a> Index<'a> {
         self.default_features.extend(features.clone());
     }
 
+    /// Resolve items using the caller's view of the active module tree.
+    pub fn loading_items(
+        mut self,
+        load: impl FnMut(&str, &[String]) -> Result<LoadedItems<'a>, String> + 'a,
+    ) -> Self {
+        self.load_module = Some(Box::new(load));
+        self
+    }
+
+    /// Filter items lazily when name resolution actually matches them, rather than when a module
+    /// is loaded.
+    pub fn filtering_items(mut self, enabled: impl Fn(&Item) -> bool + 'a) -> Self {
+        self.item_enabled = Some(Box::new(enabled));
+        self
+    }
+
+    fn item_active(&self, module: usize, item: &Item, attrs: &[Attribute]) -> bool {
+        match &self.item_enabled {
+            Some(enabled) => enabled(item),
+            None => self.default_build(module, attrs),
+        }
+    }
+
     /// Whether an item's attributes admit the default build of its owning crate.
     pub fn default_build(&self, module: usize, attrs: &[Attribute]) -> bool {
         let features = self.default_features.get(&self.modules[module].krate);
@@ -435,12 +483,15 @@ impl<'a> Index<'a> {
         let krate = self.modules[module].krate.clone();
         let root = self.module(&krate, &[])?;
         let spelling = self.modules[root].items.iter().find_map(|item| {
-            let Item::ExternCrate(item) = item else {
+            let Item::ExternCrate(extern_item) = item else {
                 return None;
             };
-            let alias = item.rename.as_ref().map_or(&item.ident, |(_, name)| name);
-            (self.default_build(root, &item.attrs) && *alias == name)
-                .then(|| item.ident.to_string())
+            let alias = extern_item
+                .rename
+                .as_ref()
+                .map_or(&extern_item.ident, |(_, name)| name);
+            (*alias == name && self.item_active(root, item, &extern_item.attrs))
+                .then(|| extern_item.ident.to_string())
         });
         if spelling.as_deref() == Some("self") {
             return Ok(Some(krate));
@@ -521,34 +572,64 @@ impl<'a> Index<'a> {
             .crate_name(requested)
             .ok_or_else(|| format!("{requested} is not a crate the mod API builds on"))?;
         if let Some(&id) = self.by_path.get(&(krate.clone(), path.to_vec())) {
+            if let Some(replay) = self.on_module_reuse.get(&id) {
+                replay();
+            }
             return Ok(id);
         }
-        let items = match path.split_last() {
+        let (items, child_scopes) = if let Some(load) = &mut self.load_module {
+            let LoadedItems { items, on_reuse } = load(&krate, path)?;
+            if let Some(replay) = on_reuse {
+                self.on_module_reuse.insert(self.modules.len(), replay);
+            }
+            (items, ChildScopes::new())
+        } else {
+            self.parse_module(&krate, path)?
+        };
+        let id = self.modules.len();
+        self.modules.push(Module {
+            krate: krate.clone(),
+            path: path.to_vec(),
+            items,
+            child_scopes,
+        });
+        self.by_path.insert((krate, path.to_vec()), id);
+        Ok(id)
+    }
+
+    fn parse_module(
+        &mut self,
+        krate: &str,
+        path: &[String],
+    ) -> Result<(Vec<Item>, ChildScopes), String> {
+        Ok(match path.split_last() {
             None => {
-                let file = self
-                    .root_files
-                    .get(krate.as_str())
-                    .map_or("lib.rs", String::as_str);
-                self.parse(&krate, file)?
+                let file = self.root_files.get(krate).map_or("lib.rs", String::as_str);
+                self.parse(krate, file, IncludeScope::default())?
             }
             Some((last, parent)) => {
-                let parent = self.module(&krate, parent)?;
-                let declarations = &self.modules[parent].items;
+                let parent = self.module(krate, parent)?;
+                let scope = &self.modules[parent];
+                let declarations = &scope.items;
                 let has_declaration = declarations
                     .iter()
                     .any(|item| matches!(item, Item::Mod(item) if item.ident == last.as_str()));
-                let declared = declarations.iter().find_map(|item| match item {
-                    Item::Mod(item)
-                        if item.ident == last.as_str()
-                            && self.default_build(parent, &item.attrs) =>
-                    {
-                        Some((
-                            item.content.clone(),
-                            path_attribute(&item.attrs, self.default_features.get(&krate)),
-                        ))
-                    }
-                    _ => None,
-                });
+                let declared = declarations
+                    .iter()
+                    .enumerate()
+                    .find_map(|(at, item)| match item {
+                        Item::Mod(item)
+                            if item.ident == last.as_str()
+                                && self.default_build(parent, &item.attrs) =>
+                        {
+                            Some((
+                                scope.child_scopes[&at],
+                                item.content.clone(),
+                                path_attribute(&item.attrs, self.default_features.get(krate)),
+                            ))
+                        }
+                        _ => None,
+                    });
                 if declared.is_none() && has_declaration {
                     return Err(format!(
                         "{}::{} is excluded from the default build",
@@ -556,71 +637,91 @@ impl<'a> Index<'a> {
                         path.join("::")
                     ));
                 }
+                let (include_scope, declared) = declared
+                    .map_or((IncludeScope::default(), None), |(scope, content, path)| {
+                        (scope, Some((content, path)))
+                    });
                 match declared {
-                    Some((Some((_, items)), _)) => self.expand_includes(items)?,
+                    Some((Some((_, items)), _)) => self.expand_includes(items, include_scope)?,
                     // A generated `#[path]` is absolute.
                     Some((None, Some(file))) if Path::new(&file).is_absolute() => {
-                        self.parse(&krate, &file)?
+                        self.parse(krate, &file, include_scope)?
                     }
                     // `#[path]` is relative to the declaring file's directory: `parent.rs`
                     // sits beside it, `parent/mod.rs` below.
                     Some((None, Some(file))) => {
                         let beside = parent_dir(&path[..path.len() - 1]);
                         let below = parent_dir(path);
-                        self.parse(&krate, &format!("{beside}{file}"))
-                            .or_else(|_| self.parse(&krate, &format!("{below}{file}")))?
+                        self.parse(krate, &format!("{beside}{file}"), include_scope)
+                            .or_else(|_| {
+                                self.parse(krate, &format!("{below}{file}"), include_scope)
+                            })?
                     }
                     _ => {
                         let dir = path.join("/");
-                        self.parse(&krate, &format!("{dir}.rs"))
-                            .or_else(|_| self.parse(&krate, &format!("{dir}/mod.rs")))?
+                        self.parse(krate, &format!("{dir}.rs"), include_scope)
+                            .or_else(|_| {
+                                self.parse(krate, &format!("{dir}/mod.rs"), include_scope)
+                            })?
                     }
                 }
             }
-        };
-        let id = self.modules.len();
-        self.modules.push(Module {
-            krate: krate.clone(),
-            path: path.to_vec(),
-            items,
-        });
-        self.by_path.insert((krate, path.to_vec()), id);
-        Ok(id)
+        })
     }
 
-    fn parse(&self, krate: &str, file: &str) -> Result<Vec<Item>, String> {
+    fn parse(
+        &self,
+        krate: &str,
+        file: &str,
+        include_scope: IncludeScope,
+    ) -> Result<(Vec<Item>, ChildScopes), String> {
         let dir = self.crate_dir(krate).expect("a known crate").1;
         let path = self.root.join(dir).join(file);
         let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.read.borrow_mut().push(path.clone());
-        let source = (self.expand)(self.root, &source)?;
+        let source = match &self.expand {
+            Some(expand) => expand(self.root, &source)?,
+            None => source,
+        };
         let file = syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.expand_includes(file.items)
+        self.expand_includes(file.items, include_scope)
     }
 
-    /// `items` with each `include!` of a generated file replaced by that file's items.
-    fn expand_includes(&self, items: Vec<Item>) -> Result<Vec<Item>, String> {
+    /// `items` with each standard `include!` of a generated file replaced by that file's items,
+    /// under the invocation's `cfg` gates. Any other standard `include!` is an error; a bare one
+    /// in a scope that shadows the name is that macro's and stays.
+    fn expand_includes(
+        &self,
+        items: Vec<Item>,
+        include_scope: IncludeScope,
+    ) -> Result<(Vec<Item>, ChildScopes), String> {
+        let mut cursor = include_scope.with_imports(&items);
         let mut out = Vec::new();
+        let mut child_scopes = ChildScopes::new();
         for item in items {
-            match &item {
-                Item::Macro(mac) if mac.mac.path.is_ident("include") => {
-                    let tokens = mac.mac.tokens.to_string();
-                    // The wire impls are generated from what this reads, so it never reads them.
-                    if tokens.contains("wire_") {
-                        continue;
-                    }
-                    let (name, source) = self
-                        .included
-                        .iter()
-                        .find(|(name, _)| tokens.contains(name))
-                        .ok_or_else(|| format!("include!({tokens}) is not a generated file"))?;
-                    let file = syn::parse_file(source).map_err(|e| format!("{name}: {e}"))?;
-                    out.extend(file.items);
+            let include_scope = cursor.before(&item);
+            let Some(mac) = standard_include(&item, include_scope.shadowed()) else {
+                if matches!(item, Item::Mod(_)) {
+                    child_scopes.insert(out.len(), include_scope.child());
                 }
-                _ => out.push(item),
+                out.push(item);
+                continue;
+            };
+            let (name, source, attrs) = generated_include(&item, include_scope.shadowed())
+                .and_then(|(file, attrs)| {
+                    let (name, source) = self.included.iter().find(|(name, _)| *name == file)?;
+                    Some((name, source, attrs))
+                })
+                .ok_or_else(|| format!("include!({}) is not a generated file", mac.mac.tokens))?;
+            let file = syn::parse_file(source).map_err(|e| format!("{name}: {e}"))?;
+            for item in gate_items(file.items, attrs).map_err(|e| format!("{name}: {e}"))? {
+                if matches!(item, Item::Mod(_)) {
+                    child_scopes.insert(out.len(), include_scope.child());
+                }
+                out.push(item);
             }
         }
-        Ok(out)
+        Ok((out, child_scopes))
     }
 
     /// What `name` means in `module`: an item defined there, a `use` of it, or a glob import
@@ -776,8 +877,8 @@ impl<'a> Index<'a> {
         let mut shadowed = false;
         for (item, definition_item) in items.iter().enumerate() {
             if let Some((attrs, visibility)) = definition(definition_item)
-                && self.default_build(module, attrs)
                 && defines(definition_item, name, namespace)
+                && self.item_active(module, definition_item, attrs)
             {
                 if reachable(visibility) {
                     if let Item::Mod(child) = definition_item {
@@ -796,29 +897,41 @@ impl<'a> Index<'a> {
         let mut named = Vec::new();
         for item in items {
             match item {
-                Item::Use(item) if self.default_build(module, &item.attrs) => {
-                    let open = reachable(&item.vis);
+                Item::Use(use_item) => {
+                    let open = reachable(&use_item.vis);
+                    let leading_colon = use_item.leading_colon.is_some();
+                    let mut matched_named = Vec::new();
+                    let mut matched_globs = Vec::new();
                     uses(
-                        &item.tree,
+                        &use_item.tree,
                         &mut Vec::new(),
                         &mut |path, alias| match alias {
                             Some(alias) if alias == name => {
-                                named.push((path, item.leading_colon.is_some(), open));
+                                matched_named.push((path, leading_colon, open));
                             }
-                            None if open => globs.push((path, item.leading_colon.is_some())),
+                            None if open => matched_globs.push((path, leading_colon)),
                             _ => {}
                         },
                     );
+                    if (!matched_named.is_empty() || !matched_globs.is_empty())
+                        && self.item_active(module, item, &use_item.attrs)
+                    {
+                        named.extend(matched_named);
+                        globs.extend(matched_globs);
+                    }
                 }
-                Item::ExternCrate(item) if self.default_build(module, &item.attrs) => {
-                    let alias = item.rename.as_ref().map_or(&item.ident, |(_, alias)| alias);
-                    if *alias == name {
-                        let (source, rooted) = if item.ident == "self" {
+                Item::ExternCrate(extern_item) => {
+                    let alias = extern_item
+                        .rename
+                        .as_ref()
+                        .map_or(&extern_item.ident, |(_, alias)| alias);
+                    if *alias == name && self.item_active(module, item, &extern_item.attrs) {
+                        let (source, rooted) = if extern_item.ident == "self" {
                             ("crate".to_owned(), false)
                         } else {
-                            (item.ident.to_string(), true)
+                            (extern_item.ident.to_string(), true)
                         };
-                        named.push((vec![source], rooted, reachable(&item.vis)));
+                        named.push((vec![source], rooted, reachable(&extern_item.vis)));
                     }
                 }
                 _ => {}
@@ -883,6 +996,44 @@ impl<'a> Index<'a> {
                     .is_some_and(|(owner, prefix)| owner == *krate && path.starts_with(&prefix))
             }
         }
+    }
+
+    /// What `path`, written inside a block with local `use` items `imports`, names.
+    pub fn resolve_with_imports(
+        &mut self,
+        module: usize,
+        path: &[String],
+        imports: &[&UseTree],
+    ) -> Result<Found, String> {
+        if imports.is_empty() {
+            return self.resolve_path(module, path);
+        }
+        let mut path = path.to_vec();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(first) = path.first() {
+            let mut named = None;
+            for tree in imports {
+                uses(tree, &mut Vec::new(), &mut |prefix, alias| {
+                    if named.is_none() && alias.as_ref() == Some(first) {
+                        named = Some(prefix);
+                    }
+                });
+                if named.is_some() {
+                    break;
+                }
+            }
+            let Some(mut prefix) = named else { break };
+            if !seen.insert(first.clone()) {
+                return Err(format!("{first} imports itself"));
+            }
+            let same_name = prefix.first() == Some(first);
+            prefix.extend_from_slice(&path[1..]);
+            path = prefix;
+            if same_name {
+                break;
+            }
+        }
+        self.resolve_path(module, &path)
     }
 
     /// What the path `path`, written in `module`, names.
@@ -1080,7 +1231,7 @@ impl<'a> Index<'a> {
                 m.path[..m.path.len().checked_sub(1)?].to_vec(),
             ),
             name if m.items.iter().any(|item| {
-                matches!(item, Item::Mod(item) if item.ident == name && self.default_build(module, &item.attrs))
+                matches!(item, Item::Mod(mod_item) if mod_item.ident == name && self.item_active(module, item, &mod_item.attrs))
             }) =>
             {
                 let mut path = m.path.clone();
@@ -1410,6 +1561,130 @@ mod index_tests {
             Some(vec!["z".into(), "y".into()])
         );
         assert_eq!(resolves(lib, &["z", "w"], "Hidden"), None);
+    }
+
+    /// The index of a one-crate fixture whose `lib.rs` is `lib`, with `generated` as the files a
+    /// build script would write; the root module's id on success.
+    fn index_of(lib: &str, generated: &[(&str, &str)]) -> Result<usize, String> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("k/src")).unwrap();
+        fs::write(dir.path().join("k/src/lib.rs"), lib).unwrap();
+        let mut index = Index::new(dir.path(), generated, &[("k", "k/src")]);
+        index.module("k", &[])
+    }
+
+    #[test]
+    fn a_generated_include_keeps_its_cfg_gates_and_its_items_own() {
+        let os = std::env::consts::OS;
+        let on = format!("#[cfg(target_os = \"{os}\")]");
+        let off = format!("#[cfg(not(target_os = \"{os}\"))]");
+        let fragment =
+            format!("pub struct Plain;\n{on} pub struct ItemOn;\n{off} pub struct ItemOff;");
+        let lib = format!(
+            "{on} include!(concat!(env!(\"OUT_DIR\"), \"/gen_on.rs\"));\n\
+             {off} include!(concat!(env!(\"OUT_DIR\"), \"/gen_off.rs\"));"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("k/src")).unwrap();
+        fs::write(dir.path().join("k/src/lib.rs"), lib).unwrap();
+        let generated = [
+            ("gen_on.rs", fragment.as_str()),
+            ("gen_off.rs", fragment.as_str()),
+        ];
+        let mut index = Index::new(dir.path(), &generated, &[("k", "k/src")]);
+        let root = index.module("k", &[]).unwrap();
+        // The gate of the include and the gate of an item in the fragment both apply.
+        for (name, found) in [("Plain", true), ("ItemOn", true), ("ItemOff", false)] {
+            assert_eq!(index.resolve(root, name).is_ok(), found, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_generated_include_under_a_gate_that_is_off_defines_nothing() {
+        let os = std::env::consts::OS;
+        let lib = format!(
+            "#[cfg(not(target_os = \"{os}\"))] include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("k/src")).unwrap();
+        fs::write(dir.path().join("k/src/lib.rs"), lib).unwrap();
+        let generated = [("gen.rs", "pub struct Gated;")];
+        let mut index = Index::new(dir.path(), &generated, &[("k", "k/src")]);
+        let root = index.module("k", &[]).unwrap();
+        assert!(index.resolve(root, "Gated").is_err());
+    }
+
+    #[test]
+    fn only_the_exact_generated_basename_in_the_out_dir_shape_is_expanded() {
+        let generated = [("gen.rs", "pub struct Gen;")];
+        let real = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));";
+        assert!(index_of(real, &generated).is_ok());
+        // A look-alike beside a real one is an ordinary include, not generated code.
+        for lookalike in [
+            "include!(concat!(env!(\"OUT_DIR\"), \"/not_gen.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs.orig\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/nested/gen.rs\"));",
+            "include!(concat!(env!(\"MANIFEST\"), \"/gen.rs\"));",
+            "include!(\"gen.rs\");",
+            "include!(\"wire_gen.rs\");",
+        ] {
+            let lib = format!("{real}\n{lookalike}");
+            let error = index_of(&lib, &generated).expect_err(lookalike);
+            assert!(error.contains("is not a generated file"), "{error}");
+        }
+    }
+
+    /// Only the standard `include!` is read: a custom one shadowing the name stays an ordinary
+    /// macro item, and a qualified standard one is expanded like a bare one.
+    #[test]
+    fn a_shadowed_include_stays_ordinary_and_a_qualified_standard_one_expands() {
+        let generated = [("gen.rs", "pub struct Gen;")];
+        let call = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));";
+        let shadowed = format!("macro_rules! include {{ ($($t:tt)*) => {{}}; }}\n{call}");
+        for (lib, expanded) in [(shadowed, false), (format!("std::{call}"), true)] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("k/src")).unwrap();
+            fs::write(dir.path().join("k/src/lib.rs"), lib).unwrap();
+            let mut index = Index::new(dir.path(), &generated, &[("k", "k/src")]);
+            let root = index.module("k", &[]).unwrap();
+            assert_eq!(index.resolve(root, "Gen").is_ok(), expanded);
+        }
+    }
+
+    #[test]
+    fn children_inherit_include_shadowing_from_a_parent_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("k/src");
+        fs::create_dir_all(src.join("parent")).unwrap();
+        let call = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));";
+        fs::write(
+            src.join("lib.rs"),
+            format!("mod parent {{ macro_rules! include {{ ($($t:tt)*) => {{}}; }} mod inline {{ {call} }} mod file; }}"),
+        ).unwrap();
+        fs::write(
+            src.join("parent/file.rs"),
+            format!("{call} std::include!(concat!(env!(\"OUT_DIR\"), \"/qualified.rs\"));"),
+        )
+        .unwrap();
+        let generated = [
+            ("gen.rs", "pub struct Gen;"),
+            ("qualified.rs", "pub struct Qualified;"),
+        ];
+        let mut index = Index::new(dir.path(), &generated, &[("k", "k/src")]);
+        for child in ["inline", "file"] {
+            let module = index.module("k", &["parent".into(), child.into()]).unwrap();
+            assert!(index.resolve(module, "Gen").is_err());
+            assert_eq!(index.resolve(module, "Qualified").is_ok(), child == "file");
+        }
+    }
+
+    #[test]
+    fn a_generated_include_with_cfg_attr_is_refused() {
+        let error = index_of(
+            "#[cfg_attr(unix, allow(dead_code))] include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));",
+            &[("gen.rs", "pub struct Gen;")],
+        ).unwrap_err();
+        assert!(error.contains("cfg_attr"), "{error}");
     }
 
     #[test]

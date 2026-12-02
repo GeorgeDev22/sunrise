@@ -24,10 +24,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools import lab  # noqa: E402
+
 RESOURCES = lab.RESOURCES
 RUN = ROOT / '.local' / 'world-reopen'
 CYCLES = 3
@@ -54,7 +54,7 @@ def main():
     args = parser.parse_args()
     bin_dir = Path(args.bin_dir).resolve() if args.bin_dir else None
     if bin_dir is None:
-        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib', '--bins'], cwd=ROOT, check=True)
+        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib', '--bins', *lab.VANILLA_GAME], cwd=ROOT, check=True)
         bin_dir = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target') / 'fast'
     shutil.rmtree(RUN, ignore_errors=True)
     RUN.mkdir(parents=True)
@@ -103,6 +103,9 @@ def main():
             ok = got == expected
             failures += not ok
             print(f'reopen {cycle}: {len(got)} minecarts', 'ok' if ok else f'FAIL (expected {len(expected)})')
+            if not ok:
+                print(f'  before close (kind, x, y, z): {expected}')
+                print(f'  after reopen (kind, x, y, z): {got}')
     finally:
         ctl('quit', check=False)
         if not args.keep and not failures:
