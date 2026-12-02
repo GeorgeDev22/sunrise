@@ -236,11 +236,11 @@ pub enum Outcome {
     /// first.
     Open(Box<Screen>),
     /// Text for the clipboard: the Disconnected screen's report.
-    Copy(String),
+    CopyReport(String),
 }
 
 /// The Disconnected screen's button that copies the report.
-const COPY_REPORT: u8 = 61;
+const COPY_REPORT: u8 = 66;
 
 impl Screen {
     /// The id native mods see for this screen (`ScreenView.id`, the
@@ -1801,7 +1801,7 @@ impl Screen {
                 Some(COPY_REPORT),
             ) => {
                 report.copied = true;
-                return Outcome::Copy(report.text(reason));
+                return Outcome::CopyReport(report.text(reason));
             }
             (Self::Direct { address }, Some(52)) => {
                 let address = direct_address(address);
