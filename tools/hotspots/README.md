@@ -10,10 +10,18 @@ out, and carry old-style PRs across a switch. Standard library Python and git on
 | `open_prs.py` | Lists the open PRs whose own diff touches a path. Run it before a switch PR; the list goes in that PR's body. |
 | `carry.py` | Writes an old-style PR's addition to a switched list in the new form, into the working tree. |
 | `check_lists.py` | `verify-static`: a `pub use` brace list under `crates/sunrise-mod-vocab/src/exports/` names at most 12 items; the longer ones in its table may not grow past their entry (shortening needs no edit). A fragment a switch removed (`part_table.rs`) may not come back. |
-| `check_stand_ins.py` | `verify-static`: the dispatch tests' stand-ins are one file each (`fixtures/stubs/<Name>.rs`, `fixtures/api/<Name>.rs`, a name in one folder only, none back in `shared.rs`); every type a hook signature names has one; the wire loopback's hand-written impls of vocabulary traits have every required method, and of `CapabilityProviders` every member trait. Its docstring lists what it cannot see (names the generator adds, derives, stub methods). |
+| `check_stand_ins.py` | `verify-static`: the dispatch tests' stand-ins are one file each (`fixtures/stubs/<Name>.rs`, `fixtures/api/<Name>.rs`, a name in one folder only, none back in `shared.rs`); every type a hook signature names has one. Its docstring lists what it cannot see (names the generator adds, derives, stub methods). |
 
 The nightly schedule of `dyna-checks` runs `measure.py --days 3 --report` and rewrites the issue
 "Conflict hotspots: churn report" (files with 3 or more rollup conflicts or 15 or more PRs in 3 days). It is never a gate.
+
+`watched/` holds one descriptor per file whose monolith a split PR broke up (`realms.rs`, `lan/hub.rs`,
+`entity_nbt.rs`), so two split PRs never edit the same watch list. Each `<name>.toml` names its `path`, the
+`split` PR and the `landing` commit the split landed in; the baseline is the line count at that commit, not a
+number that can drift from the file. When a later crate split moved the monolith, `landing_path` names where
+it was at `landing`, so the growth follows the file to its new `path`. `measure.py --report` puts a "Watched splits" section before the
+conflict details, with the count at `main` and the growth since; it is a report, not a gate, so the PRs
+already in flight on those files are not blocked.
 
 ## Measuring
 
@@ -51,26 +59,3 @@ writes each name the PR added to the old `crates/sunrise-mod-vocab/src/exports/p
 `exports/parts_<file>.rs`, the fragment of the parts file that defines it on the PR's head, in the same scope and
 `#[cfg]`; run `rustfmt --edition 2024` on the files it names. Taking main's side alone would drop the export, so a
 forgotten carry fails to compile.
-
-## `game.rs` sync remnants
-
-After resolving a sync, run `python3 tools/hotspots/game_rs.py <sync-branch> <upstream-commit>`.
-`--repo` defaults to this checkout. Use the upstream commit actually being synced, not its later head.
-This is intentionally not wired into CI: CI need not have that ref.
-
-The report separates genuine remnants and classified name-only matches, with function and line counts,
-plus unchanged, changed-in-place, fork-only and missing-from-fork sections. Exit 1 means genuine remnants
-or stale classifications; exit 0 means neither. No automatic rename or move is performed.
-
-The parser records impl target types (`impl Trait for Type` is owned by `Type`), or `free` for free
-functions, by brace depth. It is approximate: comments, strings, macros, cfg branches and complex or
-multiline impl headers are not Rust-parsed. Counts are a sync aid, not a semantic equivalence proof.
-
-`game_rs.txt` is a whitespace table: fork owner, name, upstream owner, upstream path, then a reason.
-Each row pins both sides of a verified name-only collision. A same-owner destination method always
-counts as genuine, even if a row matches an unrelated destination. Free functions have no type owner:
-for them a destination inside `game/` overrides a row, while an explicitly pinned helper outside
-`game/` may be classified. Unclassified collisions conservatively count as genuine. Thus adding a
-real `Game` method move with any classified name cannot be hidden by that classification. Rows that
-match nothing (including rows superseded by genuine moves) fail with a request to delete them.
-This table only shrinks or stays true; new remnants must not be classified away.

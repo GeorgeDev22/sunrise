@@ -72,7 +72,7 @@ fn clicked_suggestion_reports_the_actual_length_limited_input() {
     screen.type_text(&m, &c, "hi st");
     screen.key(&m, &c, &[], K::Tab, false, false);
     let [x, y, _, _] = screen.suggestions.as_ref().unwrap().rect;
-    assert!(screen.click(&m, &c, f64::from(x + 1), f64::from(y + 1)));
+    assert!(screen.click(&m, &c, f64::from(x + 1), f64::from(y + 1), false));
     assert_eq!(screen.value(), "hi Ste");
     assert_eq!(
         screen.take_suggestion_completion(),
@@ -204,6 +204,49 @@ fn clicking_seed_copies_the_raw_value_only_inside_the_link() {
 }
 
 #[test]
+fn inline_images_rewrap_chat_and_keep_source_and_link_targets() {
+    let atlas = HudAtlas::fonts(&Default::default()).unwrap();
+    let mut chat = Chat::default();
+    chat.options.width = 0.0;
+    let click = ClickEvent::SuggestCommand("/help".into());
+    let token = ":long_token:";
+    let source = Text::literal(token)
+        .with_style(&text::Style {
+            click: Some(click.clone()),
+            ..Default::default()
+        })
+        .append(Text::literal(" end"));
+    chat.add(&atlas, source.clone(), None, ChatSource::Server, 1, false);
+    assert!(chat.lines.len() > 1);
+    let revision = Some([1, 0, 0]);
+    assert!(chat.inline_images_stale(revision));
+    chat.refresh_inline_images(&atlas, revision, |source| {
+        let mut spans = source.spans.clone();
+        spans[0] = spans[0].with_text("\u{fffc}");
+        spans[0].style.inline_object = Some(text::InlineObject::Atlas {
+            atlas: "minecraft:gui".into(),
+            sprite: "demo:token".into(),
+            fallback: token.into(),
+        });
+        Some(Text::from_spans(spans))
+    });
+    assert!(!chat.inline_images_stale(revision));
+    assert_eq!(chat.lines.len(), 1);
+    assert_eq!(chat.messages[0].content, source);
+    assert_eq!(chat.message_at(360, 5.0, 315.0), Some(":long_token: end"));
+    assert_eq!(chat.click_at(&atlas.font, 360, 11.5, 315.0), Some(click));
+    assert_eq!(chat.click_at(&atlas.font, 360, 12.0, 315.0), None);
+    chat.set_search(&atlas, Some("long_token"));
+    assert_eq!(chat.lines.len(), 1);
+    // Atlas generation changed: the sprite can no longer resolve.
+    let revision = Some([2, 0, 0]);
+    assert!(chat.inline_images_stale(revision));
+    chat.refresh_inline_images(&atlas, revision, |_| None);
+    assert!(chat.lines.len() > 1);
+    assert_eq!(chat.messages[0].content, source);
+}
+
+#[test]
 fn click_targets_match_rendered_spans_when_scaled_wrapped_and_scrolled() {
     let font = font();
     let screenshot = ClickEvent::OpenFile("/tmp/My screenshots/世界.png".into());
@@ -282,7 +325,7 @@ fn locate_coordinates_fill_chat_with_teleport_without_submitting() {
         add(&mut chat, &font, Text::literal("Found at ").append(link));
         let mut screen = ChatScreen::new(&m, &commands, "draft", false, 0, 640, 360, full());
         let x = 4.0 + f64::from(font.width("Found at "));
-        assert!(!screen.click(&m, &commands, x, 315.0));
+        assert!(!screen.click(&m, &commands, x, 315.0, false));
         let Some(ClickEvent::SuggestCommand(command)) = chat.click_at(&font, 360, x, 315.0) else {
             panic!("locate coordinates must suggest a command");
         };
@@ -318,14 +361,15 @@ fn a_double_click_in_the_chat_box_selects_the_word() {
     };
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "hello world");
-    // The pointer on the last letter: the first click places the caret there,
-    // the second takes the word.
+    // Two single clicks on the last letter still only move the caret.
     let x = f64::from(screen.input.x) + f64::from(font.width("hello world")) - 1.0;
     let y = f64::from(screen.input.y) + 2.0;
-    assert!(screen.click(&m, &c, x, y));
+    assert!(screen.click(&m, &c, x, y, false));
     assert!((10..=11).contains(&screen.input.cursor));
     assert_eq!(screen.input.highlight, screen.input.cursor);
-    assert!(screen.click(&m, &c, x, y));
+    assert!(screen.click(&m, &c, x, y, false));
+    assert_eq!(screen.input.highlight, screen.input.cursor);
+    assert!(screen.click(&m, &c, x, y, true));
     assert_eq!((screen.input.highlight, screen.input.cursor), (6, 11));
     assert_eq!(screen.input.selected_text(), "world");
 }
@@ -825,7 +869,12 @@ fn a_deleted_message_shows_60_ticks_then_becomes_the_marker() {
     assert_eq!(lines(&chat), ["<Alex> hi".to_owned(), marker.clone()]);
     assert!(chat.deletions.is_empty());
     let line = &chat.lines[1];
-    assert_eq!(line.tag.as_ref().map(|t| t.color), Some(SYSTEM_INDICATOR));
+    let tag = line.tag.as_ref().expect("a deleted marker has a tag");
+    assert_eq!(tag.color, 0xD0D0D0);
+    assert_eq!(tag.text.translation_key(), Some("chat.tag.system"));
+    assert!(!tag.icon);
+    assert_eq!(chat.messages[1].source, ChatSource::Server);
+    assert!(chat.messages[1].signature.is_none());
     assert_eq!(line.added, 100, "the marker keeps the message's time");
     assert!(
         line.content
@@ -915,7 +964,7 @@ fn a_chat_message_is_cut_to_the_256_utf16_units_the_packet_holds() {
     assert_eq!(normalize_chat_message(&mixed), "b".repeat(255));
 }
 
-/// PvP & HUD's chat options: the time before each message, and a repeated message counted on
+/// chat options: the time before each message, and a repeated message counted on
 /// its own lines instead of filling the chat.
 #[test]
 fn timestamps_and_compact_chat_change_the_lines_not_the_messages() {
@@ -959,7 +1008,7 @@ fn timestamps_and_compact_chat_change_the_lines_not_the_messages() {
     assert_eq!(shown(&chat), ["gg", "wp", "gg (x3)"]);
 }
 
-/// PvP & HUD's chat search: only the messages holding the query show, in any case; clearing
+/// chat search: only the messages holding the query show, in any case; clearing
 /// it brings every line back.
 #[test]
 fn the_chat_search_keeps_the_matching_messages() {
@@ -1224,4 +1273,359 @@ fn the_suggestion_list_asks_for_the_pointing_hand() {
     let _ = crate::widgets::take_cursor();
     screen.draw(&m, (rect[0] - 1, rect[1] + 2), 0, 0);
     assert_eq!(crate::widgets::take_cursor(), crate::widgets::Cursor::Arrow);
+}
+
+/// `ChatComponent.MAX_CHAT_HISTORY` (#5598): the chat keeps 100 messages, wrapped lines and sent
+/// lines until a mod sets another cap; a higher cap keeps more, a lower one trims the oldest at
+/// once, and the cap stays within `1..=MAX_CHAT_HISTORY_LIMIT`.
+#[test]
+fn the_chat_history_cap_is_vanillas_100_until_a_mod_sets_another() {
+    let font = font();
+    let mut chat = Chat::default();
+    let post = |chat: &mut Chat, from: usize, n: usize| {
+        for i in from..from + n {
+            chat.add_message(
+                &font,
+                Text::literal(format!("m{i}")),
+                None,
+                ChatSource::Client,
+                0,
+                false,
+            );
+            chat.add_recent(&format!("s{i}"));
+        }
+    };
+    let sizes = |chat: &Chat| (chat.messages.len(), chat.lines.len(), chat.recent.len());
+    post(&mut chat, 0, 150);
+    assert_eq!(chat.history_limit(), DEFAULT_CHAT_HISTORY_LIMIT);
+    assert_eq!(sizes(&chat), (100, 100, 100));
+    chat.set_history_limit(300);
+    post(&mut chat, 150, 150);
+    assert_eq!(sizes(&chat), (250, 250, 250));
+    chat.set_history_limit(10);
+    assert_eq!(sizes(&chat), (10, 10, 10));
+    assert_eq!(chat.recent.first().map(String::as_str), Some("s290"));
+    assert_eq!(chat.recent.last().map(String::as_str), Some("s299"));
+    chat.set_history_limit(0);
+    assert_eq!(chat.history_limit(), 1);
+    chat.set_history_limit(usize::MAX);
+    assert_eq!(chat.history_limit(), MAX_CHAT_HISTORY_LIMIT);
+}
+
+/// A mod's keyed line (#6038): added once, a second call replaces its text in place, so the
+/// status line is not repeated; it keeps its place among the messages while others come after.
+#[test]
+fn a_keyed_chat_line_is_replaced_in_place_and_keeps_its_position() {
+    let font = font();
+    let mut chat = Chat::default();
+    let says = |chat: &mut Chat, owner: Option<&str>, text: &str| {
+        if let Some(owner) = owner {
+            chat.set_next_key(owner, "status");
+        }
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Client,
+            0,
+            false,
+        );
+        chat.clear_next_key();
+    };
+    says(&mut chat, None, "before");
+    says(&mut chat, Some("bloodmagic"), "altar: 10");
+    says(&mut chat, None, "after");
+    assert_eq!(chat.recent_lines(5), ["after", "altar: 10", "before"]);
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("altar: 25"),
+        40,
+        false
+    ));
+    assert_eq!(chat.recent_lines(5), ["after", "altar: 25", "before"]);
+    assert_eq!(chat.messages.len(), 3);
+    let shown: Vec<_> = chat.lines.iter().map(|l| l.content.plain()).collect();
+    assert_eq!(shown, ["after", "altar: 25", "before"]);
+    assert_eq!(
+        chat.messages[1].added, 40,
+        "a replaced line counts as new for the fade"
+    );
+    // No line under another key: nothing changes, the caller adds it.
+    assert!(!chat.replace_keyed_with(&font, "bloodmagic", "other", Text::literal("x"), 41, false));
+    assert_eq!(chat.messages.len(), 3);
+}
+
+/// `ChatComponent.deleteMessage` for a mod's own line: the line leaves the messages and the
+/// wrapped lines, the others stay, and a later keyed add starts a new line.
+#[test]
+fn a_keyed_chat_line_can_be_removed() {
+    let font = font();
+    let mut chat = Chat::default();
+    for (owner, text) in [(None, "a"), (Some("bloodmagic"), "status"), (None, "b")] {
+        if let Some(owner) = owner {
+            chat.set_next_key(owner, "status");
+        }
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Client,
+            0,
+            false,
+        );
+        chat.clear_next_key();
+    }
+    assert_eq!(chat.remove_keyed_with(&font, "bloodmagic", "status"), 1);
+    assert_eq!(chat.recent_lines(5), ["b", "a"]);
+    let shown: Vec<_> = chat.lines.iter().map(|l| l.content.plain()).collect();
+    assert_eq!(shown, ["b", "a"]);
+    assert_eq!(chat.remove_keyed_with(&font, "bloodmagic", "status"), 0);
+    assert!(!chat.replace_keyed_with(&font, "bloodmagic", "status", Text::literal("x"), 1, false));
+}
+
+/// A mod may only replace or remove its own lines: the same key from another mod finds nothing,
+/// and unkeyed lines are never found.
+#[test]
+fn another_mods_chat_line_with_the_same_key_is_left_alone() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.set_next_key("bloodmagic", "status");
+    chat.add_message(
+        &font,
+        Text::literal("mine"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("plain"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    assert!(chat.next_key.is_none(), "the first message took the mark");
+    assert!(!chat.replace_keyed_with(
+        &font,
+        "othermod",
+        "status",
+        Text::literal("theirs"),
+        1,
+        false
+    ));
+    assert_eq!(chat.remove_keyed_with(&font, "othermod", "status"), 0);
+    assert_eq!(chat.recent_lines(5), ["plain", "mine"]);
+}
+
+/// A keyed line is not merged into an equal line by compact chat, nor is an equal line merged
+/// into it, so replacing it never changes another message's count.
+#[test]
+fn compact_chat_does_not_merge_a_keyed_line() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.compact = true;
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    chat.set_next_key("bloodmagic", "status");
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    assert_eq!(chat.messages.len(), 3);
+}
+
+/// A keyed replacement that wraps to more or to fewer lines (#6038): a reader scrolled up keeps the
+/// line at the bottom of their view, a reader at the bottom stays there, a focused chat notes a new
+/// message (`addMessageToDisplayQueue`), and the scroll never passes the lines there are.
+#[test]
+fn a_keyed_replacement_that_wraps_to_more_or_fewer_lines_keeps_the_readers_place() {
+    let font = font();
+    let mut chat = Chat::default();
+    let add = |chat: &mut Chat, text: &str| {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Client,
+            0,
+            true,
+        );
+    };
+    for i in 0..40 {
+        add(&mut chat, &format!("old {i}"));
+    }
+    chat.set_next_key("bloodmagic", "status");
+    add(&mut chat, "short");
+    chat.clear_next_key();
+    for i in 0..5 {
+        add(&mut chat, &format!("new {i}"));
+    }
+    let long = "word ".repeat(120);
+    let wrapped = |chat: &Chat| chat.messages[5].wrapped;
+    assert_eq!(wrapped(&chat), 1);
+    // A reader at the bottom stays at the bottom.
+    assert!(chat.replace_keyed_with(&font, "bloodmagic", "status", Text::literal(&long), 1, true));
+    let more = wrapped(&chat);
+    assert!(more > 1, "the long text wraps to several lines");
+    assert_eq!(chat.scroll, 0);
+    assert!(!chat.new_since_scroll);
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("short"),
+        2,
+        true
+    ));
+    assert_eq!(wrapped(&chat), 1);
+    // A reader above the line, ten lines up: the same line stays at the bottom of the view.
+    chat.scroll_by(10, true);
+    assert_eq!(chat.scroll, 10);
+    let seen = chat.lines[chat.scroll].content.plain();
+    assert!(chat.replace_keyed_with(&font, "bloodmagic", "status", Text::literal(&long), 3, true));
+    assert_eq!(wrapped(&chat), more);
+    assert_eq!(chat.scroll, 10 + more - 1);
+    assert_eq!(chat.lines[chat.scroll].content.plain(), seen);
+    assert!(
+        chat.new_since_scroll,
+        "a replacement counts as a new message"
+    );
+    chat.new_since_scroll = false;
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("short"),
+        4,
+        true
+    ));
+    assert_eq!(wrapped(&chat), 1);
+    assert_eq!(chat.scroll, 10);
+    assert_eq!(chat.lines[chat.scroll].content.plain(), seen);
+    // An unfocused chat notes no new message.
+    chat.new_since_scroll = false;
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal(&long),
+        5,
+        false
+    ));
+    assert!(!chat.new_since_scroll);
+    // A reader above the line still sees it: the view stays inside the line's lines.
+    chat.scroll = 5 + 1;
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("short"),
+        6,
+        true
+    ));
+    assert!(chat.scroll <= 5 + 1);
+    // A reader at the far end of the history: a shorter text cannot leave the scroll past the lines.
+    assert!(chat.replace_keyed_with(&font, "bloodmagic", "status", Text::literal(&long), 7, true));
+    chat.scroll_by(1000, true);
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("short"),
+        8,
+        true
+    ));
+    assert!(chat.scroll <= chat.lines.len().saturating_sub(chat.lines_per_page(true)));
+}
+
+/// A keyed replacement is logged and counted as received like a message added, takes the new time
+/// with PvP & HUD's timestamps on, and follows the chat search (hidden while it does not match).
+#[test]
+fn a_keyed_replacement_follows_the_timestamps_and_the_search() {
+    let font = font();
+    let mut chat = Chat {
+        clock: Some((9, 5)),
+        ..Chat::default()
+    };
+    chat.qol.timestamps = true;
+    let shown =
+        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
+    chat.set_next_key("bloodmagic", "status");
+    chat.add_message(
+        &font,
+        Text::literal("altar 10"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    chat.clear_next_key();
+    chat.add_message(
+        &font,
+        Text::literal("other"),
+        None,
+        ChatSource::Client,
+        0,
+        false,
+    );
+    assert_eq!(shown(&chat), ["[09:05] other", "[09:05] altar 10"]);
+    assert_eq!(chat.received, 2);
+    chat.clock = Some((9, 6));
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("altar 25"),
+        1,
+        false
+    ));
+    assert_eq!(shown(&chat), ["[09:05] other", "[09:06] altar 25"]);
+    assert_eq!(chat.received, 3, "a replacement counts as received");
+    // With the search on, a text that does not match leaves no line and a later one that does
+    // brings it back.
+    chat.set_search_with(&font, Some("altar"));
+    assert_eq!(shown(&chat), ["[09:06] altar 25"]);
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("gone"),
+        2,
+        false
+    ));
+    assert!(shown(&chat).is_empty());
+    assert_eq!(chat.messages.len(), 2, "the message is kept while hidden");
+    chat.clock = Some((9, 7));
+    assert!(chat.replace_keyed_with(
+        &font,
+        "bloodmagic",
+        "status",
+        Text::literal("altar 3"),
+        3,
+        false
+    ));
+    assert_eq!(shown(&chat), ["[09:07] altar 3"]);
+    assert_eq!(chat.received, 5);
 }

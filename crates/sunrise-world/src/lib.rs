@@ -31,10 +31,13 @@ pub mod collision_exclusions;
 pub mod combat_rules;
 pub mod component_durability;
 pub mod component_patch;
+pub mod component_value;
 pub mod compression;
 pub mod conditions;
 pub mod consumable;
 pub mod consume_effect;
+#[doc(hidden)]
+pub mod crash_fixture;
 pub mod custom_data;
 pub mod damage_immunity;
 pub mod damage_reduction;
@@ -105,6 +108,7 @@ pub mod movement_properties;
 pub mod movement_restitution;
 pub mod movement_statistics;
 pub mod movement_support;
+pub mod moving_colliders;
 pub mod native_load_context;
 pub mod native_load_hooks;
 pub mod native_worldgen_hooks;
@@ -112,6 +116,8 @@ pub mod nbt_path;
 pub mod object_open_map;
 pub mod object_open_set;
 pub mod part_collision;
+pub mod particle_options;
+pub mod particle_type;
 pub mod piston_movement;
 pub mod piston_push;
 pub mod piston_shape;
@@ -138,12 +144,17 @@ pub mod synced_floats;
 pub mod tag_layers;
 pub mod teleport_consume;
 pub mod tick_data;
+pub mod travel;
 pub mod use_remainder;
 pub mod view_direction;
 pub mod water_splash;
 pub mod world_movement;
 pub mod world_ray;
 pub mod worldgen;
+
+#[cfg(test)]
+#[path = "../../sunrise-core/src/prepared_test_root.rs"]
+pub(crate) mod prepared_test_root;
 
 pub const DATA_VERSION: i32 = sunrise_core::version::DATA_VERSION;
 

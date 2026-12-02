@@ -58,7 +58,7 @@ pub fn filtered_message(
 /// `CommandHistory.PERSISTED_COMMANDS_FILE_NAME` and its size cap.
 const COMMAND_HISTORY_FILE: &str = "command_history.txt";
 const MAX_PERSISTED_COMMAND_HISTORY: usize = 50;
-/// GuiMessageTag.systemSinglePlayer's indicator colour.
+/// The indicator colour shared by `GuiMessageTag.system` and `systemSinglePlayer`.
 pub const SYSTEM_INDICATOR: u32 = 0xD0D0D0;
 /// `GuiMessageTag.CHAT_MODIFIED_INDICATOR_COLOR`.
 const MODIFIED_INDICATOR: u32 = 0x60_6060;
@@ -213,17 +213,22 @@ impl ChatOptions {
 #[derive(Clone, Debug)]
 struct Message {
     added: u64,
-    /// Local hour and minute it came in (PvP & HUD's chat timestamps).
+    /// Local hour and minute it came in (chat timestamps).
     time: (u8, u8),
-    /// How many times in a row it came (PvP & HUD's compact chat), 1 for once.
+    /// How many times in a row it came (compact chat), 1 for once.
     repeats: u32,
     /// The lines it wrapped to the last time it was laid out (0 while hidden).
     wrapped: usize,
     content: Text,
+    /// Cached visual substitutions. `None` is pending; `Some(None)` is unchanged text.
+    inline_images: Option<Option<Text>>,
     tag: Option<std::sync::Arc<Tag>>,
     source: ChatSource,
     /// `GuiMessage.signature`: a signed player message's, for deletion.
     signature: Option<Box<Signature>>,
+    /// The mod and its key for a line a mod added to replace or remove later
+    /// ([`Chat::replace_keyed`]); the key is the mod's own, so two mods' equal keys are two lines.
+    key: Option<(Box<str>, Box<str>)>,
 }
 /// A wrapped line (`GuiMessage.Line`).
 #[derive(Clone, Debug)]
@@ -231,11 +236,11 @@ struct Line {
     added: u64,
     content: Text,
     tag: Option<std::sync::Arc<Tag>>,
-    /// The whole message's text, for PvP & HUD's copy on click.
+    /// The whole message's text, for copy on click.
     message: std::sync::Arc<str>,
 }
 
-/// PvP & HUD's chat options (`pvp::ChatQol`): each changes the lines, so a change rewraps them.
+/// chat options (`ChatQol`): each changes the lines, so a change rewraps them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChatQol {
     /// Each message starts with the local time it came in.
@@ -248,6 +253,8 @@ pub struct ChatQol {
 fn repeats(last: &Message, next: &Message) -> bool {
     last.signature.is_none()
         && next.signature.is_none()
+        && last.key.is_none()
+        && next.key.is_none()
         && last.source == next.source
         && last.tag == next.tag
         && last.content == next.content
@@ -269,6 +276,14 @@ pub struct Tag {
     pub text: Text,
 }
 impl Tag {
+    /// `GuiMessageTag.system`: disguised chat and deleted-message markers.
+    pub fn system() -> Self {
+        Self {
+            color: SYSTEM_INDICATOR,
+            icon: false,
+            text: Text::translate("chat.tag.system", &[]),
+        }
+    }
     /// `GuiMessageTag.systemSinglePlayer`, in `color`.
     pub fn system_single_player(color: u32) -> Self {
         Self {
@@ -316,6 +331,9 @@ fn time_alpha(ticks: f32, added: u64) -> f32 {
 #[derive(Default)]
 pub struct Chat {
     messages: Vec<Message>,
+    /// Atlas, mod and colour settings used by the cached substitutions.
+    inline_images_revision: Option<([u64; 3], bool)>,
+    inline_images_pending: bool,
     /// Wrapped lines, newest first.
     lines: Vec<Line>,
     /// Sent messages and commands (ChatComponent.recentChat).
@@ -345,14 +363,24 @@ pub struct Chat {
     /// too new to replace, with the tick from which they may be.
     deletions: Vec<(Box<Signature>, u64)>,
     qol: ChatQol,
-    /// PvP & HUD's chat search is on: the screen shows its prompt.
+    /// chat search is on: the screen shows its prompt.
     pub search_prompt: bool,
-    /// PvP & HUD's chat search: only messages holding this (lower case) show.
+    /// chat search: only messages holding this (lower case) show.
     search: Option<String>,
+    /// A mod's chat history cap in place of `MAX_CHAT_HISTORY` ([`Chat::history_limit`]).
+    history_limit: Option<usize>,
+    /// The mod and key the next message added carries ([`Chat::set_next_key`] sets it, the caller
+    /// clears it with [`Chat::clear_next_key`]).
+    next_key: Option<(Box<str>, Box<str>)>,
     /// The tests' clock in place of the local time.
     #[cfg(test)]
     clock: Option<(u8, u8)>,
 }
+/// `ChatComponent.MAX_CHAT_HISTORY`: the messages, wrapped lines and sent lines vanilla keeps.
+pub const DEFAULT_CHAT_HISTORY_LIMIT: usize = 100;
+/// The most a mod may raise the chat history cap to, so a mistaken value can't hold the whole
+/// session's chat in memory.
+pub const MAX_CHAT_HISTORY_LIMIT: usize = 16_384;
 /// `ChatComponent.QUEUE_EXPAND_ID`: the queue row's click event, handled by
 /// the chat screen itself (`ChatListener.acceptNextDelayedMessage`).
 pub const QUEUE_EXPAND_ID: &str = "minecraft:internal/expand_chat_queue";
@@ -373,6 +401,119 @@ pub fn queue_line(queued: usize) -> Text {
     })
 }
 impl Chat {
+    /// How many messages, wrapped lines and sent lines (`recentChat`) the chat keeps:
+    /// `ChatComponent.MAX_CHAT_HISTORY`, 100, unless a mod set another cap.
+    pub fn history_limit(&self) -> usize {
+        self.history_limit.unwrap_or(DEFAULT_CHAT_HISTORY_LIMIT)
+    }
+    /// Sets the chat history cap, clamped to `1..=`[`MAX_CHAT_HISTORY_LIMIT`]: a lower cap trims
+    /// the oldest messages, lines and sent lines now; a higher one lets later ones gather up to
+    /// it. The saved command history keeps its own cap.
+    pub fn set_history_limit(&mut self, limit: usize) {
+        let limit = limit.clamp(1, MAX_CHAT_HISTORY_LIMIT);
+        self.history_limit = Some(limit);
+        self.messages.truncate(limit);
+        self.lines.truncate(limit);
+        let excess = self.recent.len().saturating_sub(limit);
+        self.recent.drain(..excess);
+        self.scroll = self.scroll.min(self.lines.len());
+    }
+    /// A line a mod keeps under `key`, in the mod `owner`'s own keys: the line already added
+    /// under it takes `content` in place (its position among the messages is kept; it counts as
+    /// new for the fade, and the lines are wrapped again as `refreshTrimmedMessages` does) and
+    /// `true` is returned. Like a message added, it is logged as `[CHAT]` and counted in
+    /// [`Chat::received`]. A reader scrolled up keeps the line they were on, and a chat that is
+    /// `focused` and scrolled up notes a new message (`newMessageSinceScroll`), as
+    /// `addMessageToDisplayQueue` does. With no line under `key`, nothing changes and `false` is
+    /// returned: the caller adds the line after [`Chat::set_next_key`].
+    pub fn replace_keyed(
+        &mut self,
+        atlas: &HudAtlas,
+        owner: &str,
+        key: &str,
+        content: Text,
+        ticks: u64,
+        focused: bool,
+    ) -> bool {
+        self.replace_keyed_with(&atlas.font, owner, key, content, ticks, focused)
+    }
+    fn replace_keyed_with(
+        &mut self,
+        font: &crate::font::Font,
+        owner: &str,
+        key: &str,
+        content: Text,
+        ticks: u64,
+        focused: bool,
+    ) -> bool {
+        let Some(index) = self.messages.iter().position(|m| {
+            m.key
+                .as_ref()
+                .is_some_and(|k| &*k.0 == owner && &*k.1 == key)
+        }) else {
+            return false;
+        };
+        self.log_message(&content);
+        self.received += 1;
+        let time = self.now();
+        // The lines newer than the message and the ones it had: where its lines start.
+        let newer: usize = self.messages[..index].iter().map(|m| m.wrapped).sum();
+        let old = self.messages[index].wrapped;
+        let message = &mut self.messages[index];
+        message.content = content;
+        message.added = ticks;
+        message.time = time;
+        message.inline_images = None;
+        self.inline_images_pending = true;
+        self.rewrap(font);
+        let new = self.messages[index].wrapped;
+        // A reader scrolled up keeps their view: a view that ends below the message's lines moves
+        // by the lines the message gained or lost, one that ends inside them stays inside, and a
+        // reader at the bottom stays there.
+        self.scroll = if self.scroll == 0 {
+            0
+        } else if self.scroll >= newer + old {
+            (self.scroll + new).saturating_sub(old)
+        } else {
+            self.scroll.min(newer + new)
+        };
+        if focused && self.scroll > 0 {
+            self.new_since_scroll = true;
+        }
+        // The lines may now be too few for the scroll position.
+        self.scroll_by(0, focused);
+        true
+    }
+    /// Marks the next message added as `owner`'s line `key` (for [`Chat::replace_keyed`] and
+    /// [`Chat::remove_keyed`]). Clear the mark afterwards with [`Chat::clear_next_key`]: a
+    /// message that is not added (the Chat option hides it, or a mod replaced [`Chat::add`])
+    /// leaves it set.
+    pub fn set_next_key(&mut self, owner: &str, key: &str) {
+        self.next_key = Some((owner.into(), key.into()));
+    }
+    /// Drops the mark [`Chat::set_next_key`] left when no message took it.
+    pub fn clear_next_key(&mut self) {
+        self.next_key = None;
+    }
+    /// Removes `owner`'s lines kept under `key` from the messages and the wrapped lines; how
+    /// many messages went. Another mod's lines and unkeyed lines are never touched.
+    pub fn remove_keyed(&mut self, atlas: &HudAtlas, owner: &str, key: &str) -> usize {
+        self.remove_keyed_with(&atlas.font, owner, key)
+    }
+    fn remove_keyed_with(&mut self, font: &crate::font::Font, owner: &str, key: &str) -> usize {
+        let before = self.messages.len();
+        self.messages.retain(|m| {
+            !m.key
+                .as_ref()
+                .is_some_and(|k| &*k.0 == owner && &*k.1 == key)
+        });
+        let removed = before - self.messages.len();
+        if removed > 0 {
+            self.rewrap(font);
+            self.scroll = self.scroll.min(self.lines.len());
+        }
+        removed
+    }
     pub fn lines_per_page(&self, focused: bool) -> usize {
         (self.options.height_px(focused) / self.options.line_height().max(1)) as usize
     }
@@ -380,7 +521,7 @@ impl Chat {
     fn max_width(&self) -> i32 {
         (f64::from(self.options.width_px()) / self.options.scale).floor() as i32
     }
-    /// ChatComponent.addMessage: wrap, prepend and trim to 100 lines. A
+    /// ChatComponent.addMessage: wrap, prepend and trim to the history cap (100). A
     /// message the Chat option hides is dropped, unlogged.
     #[sunrise_mod_api_macros::replaceable]
     pub fn add(
@@ -437,9 +578,11 @@ impl Chat {
                 repeats: 1,
                 wrapped: 0,
                 content,
+                inline_images: None,
                 tag: tag.map(std::sync::Arc::new),
                 source: ChatSource::Player,
                 signature: signature.map(Box::new),
+                key: None,
             },
             focused,
         );
@@ -461,9 +604,11 @@ impl Chat {
                 repeats: 1,
                 wrapped: 0,
                 content,
+                inline_images: None,
                 tag,
                 source,
                 signature: None,
+                key: None,
             },
             focused,
         );
@@ -472,13 +617,9 @@ impl Chat {
         if !self.abilities.shows(message.source) {
             return;
         }
-        // ChatComponent.logChatMessage: every message shown is in the log.
-        let plain = message.content.plain();
-        crate::logging::write_only(log::Level::Info, &format!("[CHAT] {plain}"));
-        if self.log {
-            println!("[CHAT] {plain}");
-        }
+        self.log_message(&message.content);
         message.time = self.now();
+        message.key = self.next_key.take();
         self.received += 1;
         if self.qol.compact
             && let Some(last) = self.messages.first()
@@ -503,8 +644,17 @@ impl Chat {
             return;
         }
         message.wrapped = self.add_lines(font, &message, focused);
+        self.inline_images_pending = true;
         self.messages.insert(0, message);
-        self.messages.truncate(100);
+        self.messages.truncate(self.history_limit());
+    }
+    /// `ChatComponent.logChatMessage`: every message shown is in the log.
+    fn log_message(&self, content: &Text) {
+        let plain = format!("[CHAT] {}", content.plain());
+        crate::logging::write_current(log::Level::Info, &plain, self.log);
+        if self.log {
+            println!("{plain}");
+        }
     }
     fn now(&self) -> (u8, u8) {
         #[cfg(test)]
@@ -548,7 +698,7 @@ impl Chat {
                 },
             );
         }
-        self.lines.truncate(100);
+        self.lines.truncate(self.history_limit());
         count
     }
     /// What a message's lines wrap (ComponentRenderUtils.wrapComponents):
@@ -561,10 +711,15 @@ impl Chat {
             content.strip_legacy()
         }
     }
-    /// A message's lines before wrapping: [`Chat::displayed`], with PvP & HUD's time before it
+    /// A message's lines before wrapping: [`Chat::displayed`], with time before it
     /// and count after it, in grey.
     fn message_text(&self, message: &Message) -> Text {
-        let content = self.displayed(&message.content);
+        let content = message
+            .inline_images
+            .as_ref()
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or_else(|| self.displayed(&message.content));
         if !self.qol.timestamps && message.repeats <= 1 {
             return content;
         }
@@ -587,7 +742,41 @@ impl Chat {
         }
         out
     }
-    /// PvP & HUD's chat options; a change lays the lines out again.
+    /// Whether chat needs to sample a changed image resolver or newly stored messages.
+    pub fn inline_images_stale(&self, revision: Option<[u64; 3]>) -> bool {
+        self.inline_images_revision != revision.map(|rev| (rev, self.options.colors))
+            || revision.is_some() && self.inline_images_pending
+    }
+
+    /// Prepare image substitutions on stored messages, without changing their source or tags.
+    /// Refreshing the displayed lines also updates their click and hover positions.
+    pub fn refresh_inline_images(
+        &mut self,
+        atlas: &HudAtlas,
+        revision: Option<[u64; 3]>,
+        substitute: impl Fn(&Text) -> Option<Text>,
+    ) {
+        let revision = revision.map(|rev| (rev, self.options.colors));
+        let refresh_all = self.inline_images_revision != revision;
+        self.inline_images_revision = revision;
+        self.inline_images_pending = false;
+        let mut changed = false;
+        for i in 0..self.messages.len() {
+            let message = &self.messages[i];
+            if !refresh_all && message.inline_images.is_some() {
+                continue;
+            }
+            let image_text = revision.map(|_| substitute(&self.displayed(&message.content)));
+            changed |= message.inline_images.as_ref().and_then(Option::as_ref)
+                != image_text.as_ref().and_then(Option::as_ref);
+            self.messages[i].inline_images = image_text;
+        }
+        if changed {
+            self.rewrap(&atlas.font);
+        }
+    }
+
+    /// chat options; a change lays the lines out again.
     pub fn set_qol(&mut self, atlas: &HudAtlas, qol: ChatQol) {
         if self.qol != qol {
             self.qol = qol;
@@ -596,7 +785,7 @@ impl Chat {
             self.rewrap(&atlas.font);
         }
     }
-    /// PvP & HUD's chat search: only the messages holding `query` (any case) show; `None` or
+    /// chat search: only the messages holding `query` (any case) show; `None` or
     /// an empty query shows them all again.
     pub fn set_search(&mut self, atlas: &HudAtlas, query: Option<&str>) {
         self.set_search_with(&atlas.font, query);
@@ -712,12 +901,13 @@ impl Chat {
             repeats: 1,
             wrapped: 0,
             content: Self::deleted_marker(),
-            tag: Some(std::sync::Arc::new(Tag::system_single_player(
-                SYSTEM_INDICATOR,
-            ))),
+            inline_images: None,
+            tag: Some(std::sync::Arc::new(Tag::system())),
             source: ChatSource::Server,
             signature: None,
+            key: None,
         };
+        self.inline_images_pending = true;
         // refreshTrimmedMessages.
         self.rewrap(font);
         None
@@ -741,7 +931,7 @@ impl Chat {
     /// `ChatComponent.addRecentChat`: a command also goes to the saved history.
     pub fn add_recent(&mut self, message: &str) {
         if self.recent.last().map(String::as_str) != Some(message) {
-            if self.recent.len() >= 100 {
+            if self.recent.len() >= self.history_limit() {
                 self.recent.remove(0);
             }
             self.recent.push(message.to_owned());
@@ -1013,7 +1203,7 @@ impl Chat {
         });
         self.prompt_above(font, height, prompt, 1)
     }
-    /// PvP & HUD's chat search: a yellow "Search chat:" line above the lines while the box holds
+    /// chat search: a yellow "Search chat:" line above the lines while the box holds
     /// the query.
     fn search_prompt(&self, font: &crate::font::Font, height: i32, row: i32) -> Vec<GuiDraw> {
         let label = Text::translate_with_fallback("sunrise.chat.search", "Search chat:", &[]);
@@ -1085,8 +1275,7 @@ impl Chat {
     ) -> Option<ClickEvent> {
         self.style_at(font, height, x, y)?.click
     }
-    /// The whole text of the message under a GUI-space cursor while chat is focused (PvP &
-    /// HUD's copy on click), without its time or count.
+    /// The whole text of the message under a GUI-space cursor while chat is focused (copy on click), without its time or count.
     pub fn message_at(&self, height: i32, x: f64, y: f64) -> Option<&str> {
         let (line, x) = self.line_at(height, x, y)?;
         (x >= 0.0).then_some(&*line.message)
@@ -1384,8 +1573,7 @@ pub struct ChatScreen {
     /// `CommandSuggestions.setRestrictions`: what the Chat option allows.
     pub abilities: ChatAbilities,
     pub layout: SuggestLayout,
-    /// `MouseHandler.lastClick`: a click within 250 ms of the last one on
-    /// this screen is a double click.
+    /// The last non-suggestion left press seen by this screen's live click path.
     last_click: Option<std::time::Instant>,
 }
 /// Local completions waiting for the server's reply to request `id`.
@@ -1555,6 +1743,10 @@ impl ChatScreen {
     }
     pub fn value(&self) -> &str {
         &self.input.value
+    }
+    /// `ChatScreen.isDraft`: true while the restored draft has not been edited.
+    pub fn is_draft(&self) -> bool {
+        self.is_draft
     }
     /// Take the most recently accepted suggestion, at most once. Call after
     /// each key or click to observe every acceptance, including Tab cycling.
@@ -1937,35 +2129,44 @@ impl ChatScreen {
         shift: bool,
         ctrl: bool,
     ) -> ChatAction {
+        self.key_input(m, c, history, key, shift, ctrl).1
+    }
+    /// The screen's key result, separate from actions the game must apply.
+    pub fn key_input(
+        &mut self,
+        m: &Measure,
+        c: &Commands,
+        history: &[String],
+        key: winit::keyboard::KeyCode,
+        shift: bool,
+        ctrl: bool,
+    ) -> (bool, ChatAction) {
         use winit::keyboard::KeyCode as K;
         if self.suggestions_key(m, c, key, shift) {
-            return ChatAction::None;
+            return (true, ChatAction::None);
         }
-        // ChatScreen.keyPressed: while the box holds an unedited draft, the
-        // first Backspace clears all of it rather than one character.
+        // An unedited draft is cleared all at once.
         if self.is_draft && key == K::Backspace {
             self.input.set_value(m, "");
             self.is_draft = false;
             self.edited(m, c);
-            return ChatAction::None;
+            return (true, ChatAction::None);
         }
         match key {
-            K::Escape => return ChatAction::Close,
+            K::Escape => return (true, ChatAction::Close),
             K::Enter | K::NumpadEnter => {
-                // ChatScreen.keyPressed: without `hasAllowedInput` the input
-                // stays, unsent, and the screen stays open.
-                if !self.abilities.allows(&self.input.value) {
-                    return ChatAction::None;
-                }
-                return ChatAction::Submit(self.normalized());
+                let action = if self.abilities.allows(&self.input.value) {
+                    ChatAction::Submit(self.normalized())
+                } else {
+                    ChatAction::None
+                };
+                return (true, action);
             }
             K::ArrowUp => self.move_in_history(m, c, history, -1),
             K::ArrowDown => self.move_in_history(m, c, history, 1),
-            _ => {
-                self.field_key(m, c, key, shift, ctrl);
-            }
+            _ => return (self.field_key(m, c, key, shift, ctrl), ChatAction::None),
         }
-        ChatAction::None
+        (true, ChatAction::None)
     }
     /// The input box's own keys (`EditBox.keyPressed`), the suggestions
     /// following an edit: whether the box took the key.
@@ -2049,8 +2250,26 @@ impl ChatScreen {
             self.history_pos = new;
         }
     }
+    /// Classify a live left click before passing it to [`Self::click`].
+    /// Suggestion clicks leave the clock alone; input misses still advance it.
+    pub fn live_double_click(&mut self, x: f64, y: f64) -> bool {
+        if self
+            .suggestions
+            .as_ref()
+            .is_some_and(|l| l.contains(x as i32, y as i32))
+        {
+            return false;
+        }
+        // Keep the existing per-screen timing for live presses.
+        let now = std::time::Instant::now();
+        let double_click = self
+            .last_click
+            .is_some_and(|at| now.duration_since(at).as_millis() < 250);
+        self.last_click = Some(now);
+        double_click
+    }
     /// A left click (`ChatScreen.mouseClicked`): a suggestion, else the input.
-    pub fn click(&mut self, m: &Measure, c: &Commands, x: f64, y: f64) -> bool {
+    pub fn click(&mut self, m: &Measure, c: &Commands, x: f64, y: f64, double_click: bool) -> bool {
         if let Some(mut l) = self.suggestions.take() {
             let (xi, yi) = (x as i32, y as i32);
             if l.contains(xi, yi) {
@@ -2064,15 +2283,8 @@ impl ChatScreen {
             }
             self.suggestions = Some(l);
         }
-        // MouseHandler: the same screen's click within 250 ms is a double
-        // click, which selects the word under the pointer.
-        let now = std::time::Instant::now();
-        let double = self
-            .last_click
-            .is_some_and(|at| now.duration_since(at).as_millis() < 250);
-        self.last_click = Some(now);
         if self.input.contains(x, y) {
-            self.input.click(m, x, false, double);
+            self.input.click(m, x, false, double_click);
             return true;
         }
         false

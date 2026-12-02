@@ -1,4 +1,5 @@
 //! Host backends: what the game answers the API with.
+use crate::world::random::with_random_draw;
 use crate::*;
 
 /// Why a fake player's `perform_action` did nothing at all: it was refused before any of the
@@ -12,6 +13,11 @@ pub enum ActionRefused {
     /// The handle is stale, or its fake is gone.
     Stale,
     /// Another player's turn, an open transaction, or another `perform_action` is running.
+    /// A `level_tick_pre` or `level_tick_post` listener's own failure boundary is not an open
+    /// transaction here: the action runs outside it, so the listener's panic doesn't undo the
+    /// action. That panic still rolls back the listener's own writes, and a write it made
+    /// before the action, at a place the action then changed, is put back over the action's
+    /// result there. A `host.transaction` the listener opens is an open transaction.
     Busy,
     /// The block or entity is out of the player's reach, or the hit isn't on the block
     /// (`ServerGamePacketListenerImpl`'s `handleUseItemOn`, `handleInteract` and
@@ -34,6 +40,14 @@ pub enum ActionRefused {
 pub trait NoBackend {
     /// The error for a host without a game.
     fn no_backend() -> Self;
+
+    /// The error for a call made on the side that does not have it.
+    fn wrong_side() -> Self
+    where
+        Self: Sized,
+    {
+        Self::no_backend()
+    }
 }
 
 impl NoBackend for ActionRefused {
@@ -154,7 +168,7 @@ impl<'a> BackendMutRef<'a> {
 
 /// The read backend behind `host`, or `None` where the host has none; the
 /// caller answers its typed refusal instead of running on.
-// hidden: a game-side helper, the wasm host half serves backend calls through it
+// hidden: a game-side helper, not part of the mod authoring API
 #[doc(hidden)]
 pub fn backend_of(host: &dyn Host) -> Option<&dyn Backend> {
     host.backend().map(|wrapper| wrapper.open())
@@ -227,44 +241,80 @@ impl HostSide<'_> {
     }
 }
 
+/// A mutable host on either logical side (`&mut dyn ServerHost`, `&mut dyn ClientHost`,
+/// `&mut HostSide<'_>`, or a concrete `ServerHost`). Passed to handle operations that act on
+/// both sides, such as [`PlayerRef::anvil_update`], [`LevelRef::check_light`], and [`EntityRef`]
+/// movement writes.
+pub trait HostSideMut {
+    /// Borrows the active hook host with its logical side.
+    fn host_side_mut(&mut self) -> HostSide<'_>;
+}
+
+impl<H: ServerHost> HostSideMut for H {
+    fn host_side_mut(&mut self) -> HostSide<'_> {
+        HostSide::Server(self)
+    }
+}
+
+impl HostSideMut for dyn ServerHost + '_ {
+    fn host_side_mut(&mut self) -> HostSide<'_> {
+        HostSide::Server(self)
+    }
+}
+
+impl HostSideMut for dyn ClientHost + '_ {
+    fn host_side_mut(&mut self) -> HostSide<'_> {
+        HostSide::Client(self)
+    }
+}
+
+impl HostSideMut for HostSide<'_> {
+    fn host_side_mut(&mut self) -> HostSide<'_> {
+        self.reborrow()
+    }
+}
+
 /// The write backend behind `host`, or `None` where the host has none; the
 /// caller answers its typed refusal instead of running on.
-// hidden: a game-side helper, the wasm host half serves backend calls through it
+// hidden: a game-side helper, not part of the mod authoring API
 #[doc(hidden)]
 pub fn backend_mut_of(host: &mut dyn ServerHost) -> Option<&mut dyn BackendMut> {
     host.backend_mut().map(|wrapper| wrapper.open())
 }
 
-// hidden: a game-side helper, the wasm host half serves backend calls through it
+// hidden: a game-side helper, not part of the mod authoring API
 #[doc(hidden)]
 pub fn client_backend_mut_of(host: &mut dyn ClientHost) -> Option<&mut dyn ClientBackendMut> {
     host.client_backend_mut().map(|wrapper| wrapper.open())
 }
 
-/// A host is the store of its holders' attachments, so `TYPE.get(host, holder)` reads one.
+/// A host is the store of its holders' attachments, so `key.get(host, holder, read)` reads one.
 macro_rules! host_attachment_store {
     ($($host:ident),+) => { $(
         impl AttachmentStore for dyn $host + '_ {
-            fn validate_attachment(&mut self, namespace: &str, name: &str, sync: bool) -> AttachmentResult<()> {
-                crate::parts::validate_attachment_use(namespace, name, sync)
+            fn read_only(&mut self, holder: Holder) -> AttachmentResult<bool> {
+                self.attachments().read_only(holder)
             }
-            fn holds(&mut self, holder: Holder, namespace: &str, name: &str) -> AttachmentResult<bool> {
-                self.attachments().holds(holder, namespace, name)
+            fn holds(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>) -> AttachmentResult<bool> {
+                self.attachments().holds(holder, key)
             }
-            fn decoded(&mut self, holder: Holder, namespace: &str, name: &str) -> AttachmentResult<Option<AttachmentValue>> {
-                self.attachments().decoded(holder, namespace, name)
+            fn lend_decoded(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>, read: AttachmentLoan<'_>) -> AttachmentResult<()> {
+                self.attachments().lend_decoded(holder, key, read)
             }
-            fn saved(&mut self, holder: Holder, namespace: &str, name: &str) -> AttachmentResult<Option<Compound>> {
-                self.attachments().saved(holder, namespace, name)
+            fn binding(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>) -> AttachmentResult<Option<AttachmentBinding>> {
+                self.attachments().binding(holder, key)
             }
-            fn store(&mut self, holder: Holder, namespace: &str, name: &str, value: AttachmentValue, form: AttachmentForm) -> AttachmentResult<()> {
-                self.attachments().store(holder, namespace, name, value, form)
+            fn store(&mut self, holder: Holder, write: AttachmentStoreWrite<'_>) -> AttachmentResult<()> {
+                self.attachments().store(holder, write)
             }
-            fn discard(&mut self, holder: Holder, namespace: &str, name: &str, sync: bool) -> AttachmentResult<()> {
-                self.attachments().discard(holder, namespace, name, sync)
+            fn discard(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>) -> AttachmentResult<()> {
+                self.attachments().discard(holder, key)
             }
-            fn queue_sync(&mut self, holder: Holder, namespace: &str, name: &str) -> AttachmentResult<()> {
-                self.attachments().queue_sync(holder, namespace, name)
+            fn queue_sync(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>) -> AttachmentResult<()> {
+                self.attachments().queue_sync(holder, key)
+            }
+            fn decode_context(&mut self) -> sunrise_mod_runtime::attachments::SharedCodecContext {
+                self.attachments().decode_context()
             }
         }
     )+ };
@@ -281,13 +331,14 @@ host_attachment_store!(
 macro_rules! level_random_draws {
     ($($host:ident),+) => { $(
         impl dyn $host + '_ {
-            /// Draw from the level's own random stream, in vanilla's order: `draw` gets the
-            /// stream and the level keeps it after. None on a non-authoritative level.
+            /// Borrow the hook's level stream (`Level.getRandom`) for the closure only:
+            /// `host.with_random(|rng| rng.next_int_bound(bound))`. Returns `None` without
+            /// invoking `draw` if the host does not lend an authoritative level stream.
+            ///
+            /// Draws advance the live stream directly in vanilla's order and are not rolled
+            /// back on panic/unwind or transaction abort, matching vanilla `Level.getRandom()`.
             pub fn with_random<T>(&mut self, draw: impl FnOnce(&mut dyn RandomSource) -> T) -> Option<T> {
-                let mut random = self.random()?;
-                let drawn = draw(&mut random);
-                self.set_random(random);
-                Some(drawn)
+                with_random_draw(draw, |draw| self.lend_random(draw))
             }
         }
     )+ };

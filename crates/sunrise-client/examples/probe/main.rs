@@ -14,6 +14,7 @@ use dispatch::{args, args_os};
 
 mod allay_interaction_fixture;
 mod ambient_fixture;
+mod anvil_name_fixture;
 mod arrow_probe;
 mod audio_attributes_fixture;
 /// Sound-engine fakes the audio probes share.
@@ -59,6 +60,7 @@ mod firework_tooltip_fixture;
 mod first_person_probe;
 mod frame_limiter_probe;
 mod furnace_fixture;
+mod game_event_param_fixture;
 mod game_loop_probe;
 mod ghost_recipe_fixture;
 mod held_drop_fixture;
@@ -107,6 +109,7 @@ mod sheep_dye_fixture;
 mod shulker_bullet_probe;
 mod situational_music_fixture;
 mod skin_image_fixture;
+mod skull_profile_fixture;
 mod sound_engine_fixture;
 mod sound_event_fixture;
 mod spawn_rules_fixture;
@@ -127,6 +130,7 @@ mod trading_fixture;
 mod translucency_fixture;
 mod trident_probe;
 mod vehicle_container_fixture;
+mod visibility_fixture;
 mod weather_fixture;
 mod world_border_render_fixture;
 mod world_options_fixture;
@@ -134,6 +138,7 @@ mod zombie_cure_sound_probe;
 
 probes! {
     ambient_fixture,
+    anvil_name_fixture,
     arrow_probe,
     audio_attributes_fixture,
     auto_jump_probe,
@@ -180,6 +185,7 @@ probes! {
     firework_tooltip_fixture,
     first_person_probe,
     frame_limiter_probe,
+    game_event_param_fixture,
     game_loop_probe,
     ghost_recipe_fixture,
     held_drop_fixture,
@@ -224,6 +230,7 @@ probes! {
     server_files_probe,
     situational_music_fixture,
     skin_image_fixture,
+    skull_profile_fixture,
     late_entity_pair_fixture,
     sheep_dye_fixture,
     shulker_bullet_probe,
@@ -247,6 +254,7 @@ probes! {
     translucency_fixture,
     stack_foil_fixture,
     vehicle_container_fixture,
+    visibility_fixture,
     weather_fixture,
     world_border_render_fixture,
     world_options_fixture,

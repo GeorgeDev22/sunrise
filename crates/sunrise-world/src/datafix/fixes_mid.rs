@@ -282,9 +282,9 @@ fn poi_type_rename(cx: &mut Cx, table: &[(&str, &'static str)]) {
         let Some(Tag::Compound(sections)) = poi.get_mut("Sections") else {
             return;
         };
-        for section in sections.values_mut() {
+        sections.for_each_mut(|_, section| {
             let Some(Tag::List(records)) = section.get_mut("Records") else {
-                continue;
+                return;
             };
             for record in records {
                 if let Some(t) = as_str(record.get("type"))
@@ -293,7 +293,7 @@ fn poi_type_rename(cx: &mut Cx, table: &[(&str, &'static str)]) {
                     set(record, "type", string(new));
                 }
             }
-        }
+        });
     });
 }
 
@@ -340,9 +340,9 @@ fn structure_reference_count(cx: &mut Cx) {
 fn force_poi_rebuild(cx: &mut Cx) {
     cx.each(Ty::PoiChunk, |poi| {
         if let Some(Tag::Compound(sections)) = poi.get_mut("Sections") {
-            for section in sections.values_mut() {
+            sections.for_each_mut(|_, section| {
                 remove(section, "Valid");
-            }
+            });
         }
     });
 }
@@ -427,10 +427,10 @@ fn memory_expiry(cx: &mut Cx, entity: &str) {
             return;
         };
         if let Some(Tag::Compound(memories)) = brain.get_mut("memories") {
-            for value in memories.values_mut() {
+            memories.for_each_mut(|_, value| {
                 let inner = std::mem::replace(value, Tag::End);
                 *value = Tag::compound([("value", inner)]);
-            }
+            });
         }
     });
 }
@@ -527,25 +527,10 @@ fn replace_ml(tag: &mut Tag, old: &str, new: &str) {
     }
 }
 
-/// `UUID.fromString`, which takes five hexadecimal groups of any length.
-fn parse_uuid(s: &str) -> Option<(i64, i64)> {
-    if s.len() > 36 {
-        return None;
-    }
-    let mut parts = [0i64; 5];
-    let mut count = 0;
-    for part in s.split('-') {
-        if count == 5 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        parts[count] = i64::from_str_radix(part, 16).ok()?;
-        count += 1;
-    }
-    (count == 5).then(|| {
-        let most = (parts[0] & 0xffff_ffff) << 32 | (parts[1] & 0xffff) << 16 | (parts[2] & 0xffff);
-        let least = (parts[3] & 0xffff) << 48 | (parts[4] & 0xffff_ffff_ffff);
-        (most, least)
-    })
+/// Parse a Java `UUID.fromString` string (up to 36 UTF-16 code units, optional `+` on groups) into `(most, least)`.
+pub(super) fn parse_uuid(s: &str) -> Option<(i64, i64)> {
+    let uuid = sunrise_core::text::parse_java_uuid(s)?;
+    Some(((uuid >> 64) as i64, uuid as i64))
 }
 
 /// `AbstractUUIDFix.replaceUUIDString`.
@@ -776,19 +761,19 @@ fn player_uuids(cx: &mut Cx) {
 fn level_uuids(cx: &mut Cx) {
     cx.each(Ty::Level, |level| {
         if let Some(Tag::Compound(dimensions)) = level.get_mut("DimensionData") {
-            for dimension in dimensions.values_mut() {
+            dimensions.for_each_mut(|_, dimension| {
                 if let Some(fight) = dimension.get_mut("DragonFight") {
                     replace_least_most(fight, "DragonUUID", "Dragon");
                 }
-            }
+            });
         }
         replace_uuid_string(level, "WanderingTraderId", "WanderingTraderId");
         if let Some(Tag::Compound(events)) = level.get_mut("CustomBossEvents") {
-            for event in events.values_mut() {
+            events.for_each_mut(|_, event| {
                 map_elements(event, "Players", |player| {
                     uuid_from_longs(&player, "M", "L").unwrap_or(player)
                 });
-            }
+            });
         }
     });
 }
@@ -1000,10 +985,10 @@ fn bit_storage_align(cx: &mut Cx) {
             }
         }
         if let Some(Tag::Compound(heightmaps)) = level.get_mut("Heightmaps") {
-            for heightmap in heightmaps.values_mut() {
+            heightmaps.for_each_mut(|_, heightmap| {
                 let input = as_long_stream(Some(heightmap)).unwrap_or_default();
                 *heightmap = Tag::LongArray(add_padding(256, 9, &input));
-            }
+            });
         }
     });
 }

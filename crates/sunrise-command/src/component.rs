@@ -164,7 +164,7 @@ fn color(t: &Tag) -> R {
             _ => partial(format!("Invalid color value: {s}")),
         };
     }
-    if sunrise_client_core::text::named_color(&s).is_some() {
+    if sunrise_game_data::text::named_color(&s).is_some() {
         Ok(())
     } else {
         partial(format!("Invalid color name: {s}"))
@@ -278,7 +278,7 @@ fn content(kind: &str, map: &Compound) -> bool {
         "nbt" => {
             let path_ok = get(map, "nbt")
                 .and_then(string_of)
-                .is_some_and(|p| sunrise_client_core::nbt_path::NbtPath::parse(&p).is_ok());
+                .is_some_and(|p| sunrise_game_data::nbt_path::NbtPath::parse(&p).is_ok());
             let source = if let Some(e) = get(map, "entity") {
                 selector_string(e)
             } else if let Some(b) = get(map, "block") {
@@ -353,10 +353,12 @@ fn component(t: &Tag) -> R {
 }
 /// ComponentSerialization.CODEC.parse: the error message on failure.
 pub fn decode(t: &Tag) -> Result<(), String> {
+    sunrise_world::item_defaults::validate_text_tag(t)?;
     component(t).map_err(|e| e.msg)
 }
 /// Style.Serializer.CODEC.parse.
 pub fn decode_style(t: &Tag) -> Result<(), String> {
+    sunrise_world::item_defaults::validate_style_tag(t)?;
     match t {
         Tag::Compound(map) => style_fields(map).map_err(|e| e.msg),
         _ => Err(not_map(t)),

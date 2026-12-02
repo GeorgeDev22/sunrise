@@ -50,15 +50,10 @@ import sys
 import tempfile
 import time
 
-try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
-    from .server_bench import DONE, Server
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import lab
-    import oracle_harness as oh
-    import test_rust_parity as base
-    from server_bench import DONE, Server
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as oh, test_rust_parity as base
+from tools.server_bench import DONE, Server
 
 NAME = 'management-protocol-parity'
 EXE = '.exe' if os.name == 'nt' else ''
@@ -544,7 +539,7 @@ def main():
     shutil.rmtree(build, ignore_errors=True)
     build.mkdir(parents=True)
     oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client',
-                   '-p', 'sunrise-server', '--bin', 'sunrise-server'], build, 'compile-rust')
+                   '-p', 'sunrise-server', '--bin', 'sunrise-server', *lab.VANILLA_GAME], build, 'compile-rust')
     target = lab.cargo_target() / 'fast'
     work = Path(tempfile.mkdtemp(prefix='hz-management-'))
     os.environ['SUNRISE_API_DISCOVERY'] = NO_SERVICES

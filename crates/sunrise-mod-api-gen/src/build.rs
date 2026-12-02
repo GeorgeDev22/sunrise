@@ -1,7 +1,9 @@
 //! Cargo-facing generation: the mod API's and the game's generated files.
-use super::{Catalog, Target, free_function_source, host, sources};
-use quote::ToTokens;
-use std::{fs, path::Path};
+use super::{Catalog, Inputs, Target, host};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 mod vocab_boundary;
 
 fn write_vocab_output(
@@ -9,9 +11,9 @@ fn write_vocab_output(
     name: &str,
     code: &str,
     inventory: &vocab_boundary::Inventory,
-    sources: &std::collections::BTreeSet<std::path::PathBuf>,
+    vocab_root: &Path,
 ) -> Result<(), String> {
-    vocab_boundary::validate_with_modules(name, code, inventory, sources)
+    vocab_boundary::validate_with_modules(name, code, inventory, Some(vocab_root))
         .map_err(|e| format!("{name}: {e}"))?;
     write_if_changed(out_dir.join(name), code).map_err(|e| e.to_string())
 }
@@ -29,125 +31,120 @@ pub fn write_if_changed(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std:
     fs::write(path, bytes)
 }
 
-/// Generate only this crate's files, tracking every source read by the generator.
-/// `root` is supplied at run time by the consuming crate's build script.
-pub fn generate(root: &Path, out_dir: &Path, target: Target) -> Result<(), String> {
-    track(root, !matches!(&target, Target::Vocab))?;
-    let inventory = if matches!(target, Target::Vocab) {
-        let path = root.join("tools/layering/mod_vocab_state.json");
-        crate::rerun_if_changed(&path.display());
-        vocab_boundary::inventory(root)?
-    } else {
-        vocab_boundary::Inventory::new()
-    };
-    let vocab_sources = if matches!(target, Target::Vocab) {
-        vocab_boundary::modules::sources(root)?
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    if matches!(&target, Target::Client) {
-        crate::rerun_if_staged(root);
-    }
-    let generated = sources(root, super::FillMode::Require)?;
-    let outputs = match target {
-        Target::Client => vec![
-            (
-                "native_hook_modules.rs",
-                sunrise_game_discovery::native_hook_modules(root)?,
-            ),
-            ("lan_action_modules.rs", {
-                let directory = root.join("crates/sunrise-client/src/game/network/lan_actions");
-                sunrise_game_discovery::lan_action_modules(
-                    &directory,
-                    Catalog::modules(&directory).map_err(|e| e.to_string())?,
-                )?
-            }),
-            ("game_host_modules.rs", game_host_modules(root)?),
-            ("mod_api_fire_generated.rs", generated.fire),
-            // The mob tick's goal read view (#1077), included beside the
-            // engine's `GoalCx` in `mobs/part_goals.rs`.
-            ("mod_api_goal_view_generated.rs", generated.goal_view),
-        ],
-        Target::Api | Target::Vocab => {
-            if matches!(target, Target::Api) {
-                generate_api_parts(root, out_dir)?;
-            }
-            if matches!(target, Target::Vocab) {
-                write_vocab_output(
-                    out_dir,
-                    super::parts::OUTPUT,
-                    &super::parts::source(root)?,
-                    &inventory,
-                    &vocab_sources,
-                )?;
-                for (name, code) in super::exports::sources(root)? {
-                    write_vocab_output(out_dir, &name, &code, &inventory, &vocab_sources)?;
-                }
-            }
-            let hooks = generated.hooks;
-            let included = [
-                (host::AREAS_OUTPUT, generated.areas.as_str()),
-                ("mod_api_generated.rs", hooks.as_str()),
-                ("mod_api_generated_host.rs", generated.host.as_str()),
-            ];
-            let (providers, sources) = super::capability_providers::generate(root, &included)?;
-            // The resolver recurses through the API's types: give it a deep stack.
-            let generated_wire = std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .stack_size(64 << 20)
-                    .spawn_scoped(scope, || super::wire::generate(root, &included))
-                    .map_err(|e| e.to_string())?
-                    .join()
-                    .map_err(|_| "generating the wire impls panicked".to_string())?
-            })?;
-            for path in sources.iter().chain(&generated_wire.sources) {
-                crate::rerun_if_changed(&path.display());
-            }
-            let outputs = vec![
-                (host::AREAS_OUTPUT, generated.areas),
-                ("mod_api_generated.rs", hooks),
-                ("mod_api_generated_host.rs", generated.host),
-                ("capability_providers_generated.rs", providers),
-                ("wire_generated.rs", generated_wire.wire),
-                (GUEST_OUTPUT, generated_wire.guest),
-            ];
-            outputs
-                .into_iter()
-                // Vocab keeps the mod side's guest transport as well, for `sunrise-mod-api`'s build to
-                // take (`generate_api_parts`): it comes from the sources Vocab has just generated.
-                .filter(|(name, _)| match target {
-                    Target::Api => *name == GUEST_OUTPUT,
-                    Target::Vocab => true,
-                    Target::Client => unreachable!(),
-                })
-                .collect()
+/// Generate only this crate's files, returning the watched source paths quietly for the caller's
+/// Cargo build script to emit. `root` is supplied at run time by the consuming crate's build script.
+pub fn generate(root: &Path, out_dir: &Path, target: Target) -> Result<Vec<PathBuf>, String> {
+    let mut inputs = Inputs::default();
+    generate_with_vocab(root, out_dir, target, None, &mut inputs)?;
+    Ok(inputs.into_paths())
+}
+
+/// Generate the gameplay vocabulary files, returning the watched source paths quietly for the
+/// caller's Cargo build script to emit.
+pub fn generate_gameplay_vocab(root: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut inputs = Inputs::default();
+    let catalog = super::gameplay::Routing::load_tracked(root, &mut inputs)?
+        .catalog_tracked(root, &mut inputs)?;
+    generate_with_vocab(root, out_dir, Target::Vocab, Some(catalog), &mut inputs)?;
+    Ok(inputs.into_paths())
+}
+
+fn generate_with_vocab(
+    root: &Path,
+    out_dir: &Path,
+    target: Target,
+    catalog: Option<Catalog>,
+    inputs: &mut Inputs,
+) -> Result<(), String> {
+    if let Some(package) = gameplay_package(&target) {
+        inputs.record_if_staged(root);
+        for (name, code) in super::gameplay::generate_tracked(root, package, inputs)? {
+            let code = generated_source(root, &target, name, code)?;
+            syn::parse_file(&code).map_err(|e| format!("generated Rust: {name}: {e}"))?;
+            write_if_changed(out_dir.join(name), code).map_err(|e| e.to_string())?;
         }
+        return Ok(());
+    }
+    let inventory = vocab_boundary::inventory(root, inputs)?;
+    let vocab_root = vocab_boundary::modules::vocab_root(root)?;
+    let catalog = match catalog {
+        Some(catalog) => catalog,
+        None => Catalog::load_tracked(root, inputs)?,
     };
+    let areas = host::load_tracked(root, inputs)?;
+    host::check_backend_visibility(root, &areas)?;
+    let areas_code = host::areas_source_from(root, &areas)?;
+    let parts_collected = super::parts::collect_tracked(root, inputs)?;
+    let exports = super::exports::sources_tracked(
+        root,
+        Some(&areas_code),
+        Some(&parts_collected.trait_exports),
+        inputs,
+    )?;
+    let host_code = host::generate_tracked(root, &areas, Some(&exports), inputs)?;
+    let hooks_code = super::hooks_source(&catalog)?;
+
+    let (keys, parts_source) = {
+        let mut expanded_map = exports.clone();
+        expanded_map.insert(
+            super::parts::OUTPUT.to_owned(),
+            parts_collected.prefix.clone(),
+        );
+        let included = [
+            (host::AREAS_OUTPUT, areas_code.as_str()),
+            ("mod_api_generated.rs", hooks_code.as_str()),
+            ("mod_api_generated_host.rs", host_code.as_str()),
+            (super::capability_keys::OUTPUT, ""),
+        ];
+        let mut index = super::index::Index::new(root, &included, super::index::CRATES)
+            .expanding(|_, source| super::exports::expand_with(source, &expanded_map));
+        let keys = super::capability_keys::generate_with_index(&mut index)?;
+        let parts_source = parts_collected.finish(root, &mut index, inputs)?;
+        inputs.extend_paths(index.read.borrow().iter().cloned());
+        (keys, parts_source)
+    };
+
+    write_vocab_output(
+        out_dir,
+        super::parts::OUTPUT,
+        &parts_source,
+        &inventory,
+        &vocab_root,
+    )?;
+    for (name, code) in &exports {
+        write_vocab_output(out_dir, name, code, &inventory, &vocab_root)?;
+    }
+    let outputs = [
+        (host::AREAS_OUTPUT, areas_code),
+        ("mod_api_generated.rs", hooks_code),
+        ("mod_api_generated_host.rs", host_code),
+        (super::capability_keys::OUTPUT, keys),
+    ];
     for (name, code) in outputs {
         let code = generated_source(root, &target, name, code)?;
-        if matches!(target, Target::Vocab) && name != GUEST_OUTPUT {
-            write_vocab_output(out_dir, name, &code, &inventory, &vocab_sources)?;
-        } else {
-            write_if_changed(out_dir.join(name), &code).map_err(|e| e.to_string())?;
-        }
+        write_vocab_output(out_dir, name, &code, &inventory, &vocab_root)?;
         syn::parse_file(&code).map_err(|e| format!("generated Rust: {name}: {e}"))?;
     }
     Ok(())
 }
 
-/// The mod side's WebAssembly guest transport, which `sunrise-mod-api` includes.
-pub const GUEST_OUTPUT: &str = "wire_guest_generated.rs";
+/// Generate the mod API's Part registration modules, returning watched source paths quietly.
+pub fn generate_api_parts(root: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut inputs = Inputs::default();
+    let source = super::parts::registration_source(root, &mut inputs)?;
+    write_if_changed(out_dir.join("parts_registration_modules.rs"), source)
+        .map_err(|e| e.to_string())?;
+    Ok(inputs.into_paths())
+}
 
-/// `sunrise-mod-api`'s own generated file: the modules and re-exports of its Part kinds. Its guest
-/// transport ([`GUEST_OUTPUT`]) comes from `sunrise-mod-vocab`'s build, which generates the same sources:
-/// the API's build script copies it instead of parsing the catalog, the vocabulary and the game again.
-pub fn generate_api_parts(root: &Path, out_dir: &Path) -> Result<(), String> {
-    crate::rerun_if_changed(&root.join("crates/sunrise-mod-api/src/parts").display());
-    write_if_changed(
-        out_dir.join("parts_registration_modules.rs"),
-        super::parts::registration_source(root)?,
-    )
-    .map_err(|e| e.to_string())
+fn gameplay_package(target: &Target) -> Option<super::GameplayPackage> {
+    use super::GameplayPackage::*;
+    match target {
+        Target::GameplayCommon => Some(Common),
+        Target::GameplayServer => Some(Server),
+        Target::GameplayClient => Some(Client),
+        Target::Vocab => None,
+    }
 }
 
 fn generated_source(
@@ -156,7 +153,7 @@ fn generated_source(
     name: &str,
     code: String,
 ) -> Result<String, String> {
-    if matches!(target, Target::Client)
+    if gameplay_package(target).is_some()
         && matches!(
             name,
             "mod_api_fire_generated.rs" | "mod_api_goal_view_generated.rs"
@@ -184,7 +181,7 @@ mod generated_visibility_tests {
             "mod_api_goal_view_generated.rs",
         ] {
             assert_eq!(
-                generated_source(&root, &Target::Client, name, input.into()).unwrap(),
+                generated_source(&root, &Target::GameplayClient, name, input.into()).unwrap(),
                 input
             );
         }
@@ -194,7 +191,7 @@ mod generated_visibility_tests {
             "mod_api_goal_view_generated.rs",
         ] {
             assert_eq!(
-                generated_source(&root, &Target::Client, name, input.into()).unwrap(),
+                generated_source(&root, &Target::GameplayClient, name, input.into()).unwrap(),
                 "impl Game<'_> { pub fn fire(&mut self) {} }"
             );
             assert_eq!(
@@ -206,29 +203,23 @@ mod generated_visibility_tests {
     }
 }
 
-/// The game's side of the host traits: one module for each area file of `game/host/`.
-pub(crate) fn game_host_modules(root: &Path) -> Result<String, String> {
-    let mut modules = sunrise_game_discovery::host_modules(root)?;
-    modules.push_str(&format!(
+/// The game's side of the host traits, which `game/host/mod.rs` includes.
+pub(crate) const HOST_OUTPUT: &str = "game_host_generated.rs";
+
+/// The generated forwarders from each host area's trait to the inherent `Game` functions.
+pub(crate) fn game_host_generated(root: &Path) -> Result<String, String> {
+    Ok(format!(
         "mod generated {{\n{}\n}}\n",
         host::game_forwarders(root)?
-    ));
-    Ok(modules)
+    ))
 }
 
-/// Generate the native-only raw render records, without trait dispatch or subscriptions.
-pub fn generate_render(root: &Path, out_dir: &Path) -> Result<(), String> {
-    let declarations = root.join(super::catalog::DECLARATIONS);
-    crate::rerun_if_changed(&declarations.display());
-    for module in Catalog::modules(&declarations)? {
-        crate::rerun_if_changed(&declarations.join(format!("{module}.rs")).display());
-    }
-    crate::rerun_if_changed(
-        &root
-            .join("crates/sunrise-mod-render/src/render.rs")
-            .display(),
-    );
-    let source = super::dispatch::render(root, &Catalog::load_declarations(root)?)?.render_dispatch;
+/// Generate the native-only raw render records, without trait dispatch or subscriptions,
+/// returning watched source paths quietly.
+pub fn generate_render(root: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut inputs = Inputs::default();
+    let generated = super::dispatch::render(&Catalog::load_tracked(root, &mut inputs)?)?;
+    let source = generated.render_dispatch;
     use syn::spanned::Spanned;
     let file = syn::parse_file(&source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = std::iter::once(0)
@@ -242,15 +233,21 @@ pub fn generate_render(root: &Path, out_dir: &Path) -> Result<(), String> {
         };
         let start = record
             .attrs
-            .iter()
-            .find(|attr| !attr.path().is_ident("doc"))
+            .first()
             .map_or_else(|| record.vis.span().start(), |attr| attr.span().start());
         records.push_str(&source[offset(start)..offset(record.span().end())]);
         records.push('\n');
     }
     syn::parse_file(&records).map_err(|error| error.to_string())?;
     write_if_changed(out_dir.join("native_render_generated.rs"), records)
-        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            write_if_changed(
+                out_dir.join("native_render_fire_generated.rs"),
+                generated.render_fire,
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(inputs.into_paths())
 }
 
 #[test]
@@ -265,11 +262,9 @@ fn render_records_need_no_game_sources() {
             fs::copy(&path, declarations.join(path.file_name().unwrap())).unwrap();
         }
     }
-    let raw = "crates/sunrise-mod-render/src/render.rs";
-    fs::create_dir_all(root.join(raw).parent().unwrap()).unwrap();
-    fs::copy(workspace.join(raw), root.join(raw)).unwrap();
     assert!(!root.join("crates/sunrise-client").exists());
-    generate_render(&root, &root).unwrap();
+    let inputs = generate_render(&root, &root).unwrap();
+    assert!(inputs.contains(&declarations));
     let generated = fs::read_to_string(root.join("native_render_generated.rs")).unwrap();
     let file = syn::parse_file(&generated).unwrap();
     assert_eq!(
@@ -283,178 +278,174 @@ fn render_records_need_no_game_sources() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn listed_render_slots_have_eligible_points() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    super::points::game_points(&root).unwrap();
+fn unchanged_outputs_keep_their_timestamp_but_changed_outputs_replace_bytes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    fs::create_dir_all(&root).unwrap();
+    let output = root.join(format!("write-if-changed-test-{}", std::process::id()));
+    write_if_changed(&output, b"first").unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    fs::File::options()
+        .write(true)
+        .open(&output)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    write_if_changed(&output, b"first").unwrap();
+    assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), old);
+    write_if_changed(&output, b"second").unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"second");
+    fs::remove_file(output).unwrap();
 }
 
-/// The `mod_api` types with a `Wire` layout ([`super::wire`]), for point records.
-/// A source tree without the mod API (a generator fixture's) has none.
-pub(crate) fn wire_types(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
-    if !root.join("crates/sunrise-mod-vocab/src/hooks").is_dir() {
-        return Ok(Default::default());
-    }
-    let generated = sources(root, super::FillMode::Require)?;
-    wire_types_from_sources(root, &generated)
-}
+#[test]
+fn export_module_move_invalidates_tracked_inputs_without_tracking_unrelated_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let src = root.join("crates/sunrise-mod-vocab/src");
+    let out = root.join("out");
+    fs::create_dir_all(root.join("tools/layering")).unwrap();
+    fs::create_dir_all(src.join("exports")).unwrap();
+    fs::create_dir_all(src.join("hooks")).unwrap();
+    fs::create_dir_all(src.join("host")).unwrap();
+    fs::create_dir_all(src.join("parts")).unwrap();
+    fs::create_dir_all(src.join("client")).unwrap();
+    fs::create_dir_all(&out).unwrap();
 
-/// Resolve Wire layouts from already validated, immutable API sources.
-/// The caller has established that the mod API directory exists.
-pub(super) fn wire_types_from_sources(
-    root: &Path,
-    generated: &super::Sources,
-) -> Result<std::collections::BTreeSet<String>, String> {
-    let included = [
-        (host::AREAS_OUTPUT, generated.areas.as_str()),
-        ("mod_api_generated.rs", generated.hooks.as_str()),
-        ("mod_api_generated_host.rs", generated.host.as_str()),
-    ];
-    // The resolver recurses through the API's types: give it a deep stack.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn_scoped(scope, || super::wire::owned_types(root, &included))
-            .map_err(|e| e.to_string())?
-            .join()
-            .map_err(|_| "reading the wire types panicked".to_string())?
-    })
-}
+    fs::write(root.join("tools/layering/mod_vocab_state.json"), "{}\n").unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/mod_api_exports_root.rs\"));\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("hooks/sample.rs"),
+        "pub trait Hooks {\n    /// Sample hook.\n    #[hook(dispatch = \"flat\", side = \"server\", contract = \"listen\")]\n    fn sample();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("host/sample.rs"),
+        "pub trait SampleHost {}\npub trait SampleServerHost {}\npub trait SampleClientHost {}\n#[doc(hidden)]\npub trait SampleBackend {}\n#[doc(hidden)]\npub trait SampleBackendMut {}\n#[doc(hidden)]\npub trait SampleClientBackendMut {}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("parts/unions.rs.in"),
+        "pub trait Registrar {} pub trait CapabilityProviders {}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("exports/attachment_queries.rs"),
+        "mod attachment_queries;\npub use attachment_queries::QueryRow;\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("exports/domains.rs"),
+        "pub mod client;\npub mod runtime;\npub use client::types::*;\npub use client::camera::CameraState;\n",
+    )
+    .unwrap();
+    fs::write(src.join("attachment_queries.rs"), "pub struct QueryRow;\n").unwrap();
+    fs::write(
+        src.join("client/mod.rs"),
+        "pub mod camera;\npub(crate) mod types;\n",
+    )
+    .unwrap();
+    fs::write(src.join("client/camera.rs"), "pub struct CameraState;\n").unwrap();
+    fs::write(src.join("client/types.rs"), "pub struct SampleRef;\n").unwrap();
+    fs::write(src.join("runtime.rs"), "pub struct RuntimeState;\n").unwrap();
 
-/// `sunrise-mod-points`' generated file: each point's record, `PointId` and typed function constructors,
-/// from the game's source, tracking the game module's files.
-pub fn generate_points(root: &Path, out_dir: &Path) -> Result<(), String> {
-    crate::interface_cache::with_cache(out_dir, || {
-        crate::source::with_walk_cache(|| generate_points_inner(root, out_dir))
-    })
-}
-
-/// Generate the engine-owned point vocabulary and typed dispatch.
-pub fn generate_engine_points(root: &Path, out_dir: &Path) -> Result<(), String> {
-    crate::interface_cache::with_cache(out_dir, || {
-        crate::source::with_walk_cache(|| {
-            for path in super::points::tracked(root)? {
-                crate::rerun_if_changed(&path.display());
-            }
-            crate::rerun_if_staged(root);
-            let points = super::points::game_points(root)?;
-            println!("cargo:rerun-if-env-changed=SUNRISE_POINT_NAMES");
-            let selected = std::env::var("SUNRISE_POINT_NAMES")
-                .ok()
-                .map(|json| {
-                    serde_json::from_str::<std::collections::BTreeSet<String>>(&json)
-                        .map_err(|error| format!("SUNRISE_POINT_NAMES: {error}"))
-                })
-                .transpose()?;
-            let code = super::points::engine_records(&points, selected.as_ref());
-            let generated = syn::parse_file(&code).map_err(|e| format!("engine points: {e}"))?;
-            let mut code = String::new();
-            for item in generated.items {
-                code.push_str(&item.to_token_stream().to_string());
-                code.push('\n');
-            }
-            write_if_changed(out_dir.join("engine_points.rs"), code).map_err(|e| e.to_string())
-        })
-    })
-}
-
-pub(super) fn generate_points_inner(root: &Path, out_dir: &Path) -> Result<(), String> {
-    // Phase durations for CI's build report (points-timing.txt beside the output); never read back.
-    let started = std::time::Instant::now();
-    let mut timing = String::new();
-    let mut phase = |name: &str| {
-        timing.push_str(&format!("{name} {:.2}s\n", started.elapsed().as_secs_f64()));
-    };
-    let src = root.join("crates/sunrise-client/src");
-    crate::rerun_if_changed(&src.join("game.rs").display());
-    crate::rerun_if_changed(&src.join("game").display());
-    for path in super::points::tracked(root)? {
-        crate::rerun_if_changed(&path.display());
-    }
-    phase("tracked");
-    println!("cargo:rerun-if-env-changed=SUNRISE_POINT_NAMES");
-    let selected = std::env::var("SUNRISE_POINT_NAMES")
-        .ok()
-        .map(|json| {
-            serde_json::from_str::<std::collections::BTreeSet<String>>(&json)
-                .map_err(|error| format!("SUNRISE_POINT_NAMES: {error}"))
-        })
-        .transpose()?;
-    // Only a staged copy compiles the points' sites into the game; the wasm host's listener
-    // fixture brings its own.
-    crate::rerun_if_staged(root);
-    let staged =
-        root.join(".sunrise-source-staged").is_file() || cfg!(feature = "listener-fixture");
-    let points = super::points::game_points(root)?;
-    phase("game_points");
-    let code = super::points::records_selected(&points, selected.as_ref())
-        + &format!(
-            "/// Whether this build compiled the points' sites into the game: only the prebuilt game, built from a staged copy of the source, has them. A build without them refuses every listener at load.\npub const STAGED: bool = {staged};\n"
+    let first_inputs = generate(&root, &out, Target::Vocab).unwrap();
+    for tracked in &first_inputs {
+        assert!(
+            tracked.exists(),
+            "tracked input must exist on disk so Cargo does not rerun every build: {}",
+            tracked.display()
         );
-    phase("records");
-    let generated = syn::parse_file(&code).map_err(|e| format!("generated Rust: points: {e}"))?;
-    // A single multi-megabyte line makes Clippy's source lookups prohibitively slow.
-    let mut code = String::new();
-    for item in generated.items {
-        code.push_str(&item.to_token_stream().to_string());
-        code.push('\n');
     }
-    phase("format");
-    write_if_changed(out_dir.join("points_generated.rs"), code).map_err(|e| e.to_string())?;
-    phase("written");
-    fs::write(out_dir.join("points-timing.txt"), timing).map_err(|e| e.to_string())
-}
+    let file_root = src.join("attachment_queries.rs");
+    let dir_root = src.join("attachment_queries/mod.rs");
+    let types_file = src.join("client/types.rs");
+    let types_dir = src.join("client/types/mod.rs");
+    let camera = src.join("client/camera.rs");
+    assert!(first_inputs.contains(&file_root), "{first_inputs:?}");
+    assert!(first_inputs.contains(&src.join("client/mod.rs")));
+    assert!(first_inputs.contains(&types_file), "{first_inputs:?}");
+    assert!(!first_inputs.contains(&src.join("runtime/types.rs")));
+    assert!(
+        !first_inputs
+            .iter()
+            .any(|tracked| camera == *tracked || (tracked.is_dir() && camera.starts_with(tracked))),
+        "unrelated client/camera.rs must not be watched by file or directory: {first_inputs:?}"
+    );
+    let root_exports = fs::read_to_string(out.join("mod_api_exports_root.rs")).unwrap();
+    assert!(
+        root_exports.contains(&file_root.to_string_lossy().into_owned()),
+        "{root_exports}"
+    );
 
-pub(super) fn track(root: &Path, all_game: bool) -> Result<(), String> {
-    fn directory(path: &Path, extension: &str, recursive: bool) -> Result<(), String> {
-        // Track the directory as well: adding a helper source or fragment changes the inputs.
-        crate::rerun_if_changed(&path.display());
-        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.is_dir() && recursive {
-                directory(&path, extension, recursive)?;
-            } else if path.extension().is_some_and(|ext| ext == extension) {
-                crate::rerun_if_changed(&path.display());
-            }
-        }
-        Ok(())
+    // Move x.rs -> x/mod.rs for both an exported module and a domain types file without editing exports/.
+    fs::create_dir_all(dir_root.parent().unwrap()).unwrap();
+    fs::rename(&file_root, &dir_root).unwrap();
+    fs::create_dir_all(types_dir.parent().unwrap()).unwrap();
+    fs::rename(&types_file, &types_dir).unwrap();
+    assert!(
+        first_inputs.iter().any(|tracked| !tracked.exists()),
+        "moving x.rs -> x/mod.rs must invalidate a previously tracked input"
+    );
+
+    let second_inputs = generate(&root, &out, Target::Vocab).unwrap();
+    for tracked in &second_inputs {
+        assert!(
+            tracked.exists(),
+            "tracked input after move must exist on disk: {}",
+            tracked.display()
+        );
     }
-    crate::rerun_if_changed(&root.join("crates/sunrise-mod-vocab/src").display());
-    for retired in super::catalog::RETIRED {
-        // Only while present: Cargo reruns a build script on every build for a path that doesn't
-        // exist. One that appears fails the next generation, and every fresh build, such as CI's.
-        let path = root.join(retired);
-        if path.exists() {
-            crate::rerun_if_changed(&path.display());
-        }
-    }
-    directory(&root.join(super::catalog::DECLARATIONS), "rs", false)?;
-    directory(&root.join(super::exports::DIRECTORY), "rs", false)?;
-    directory(
-        &root.join("crates/sunrise-mod-vocab/src/parts"),
-        "rs",
-        false,
-    )?;
-    if all_game {
-        directory(&root.join("crates/sunrise-client/src/game"), "rs", true)?;
-        crate::rerun_if_changed(&root.join("crates/sunrise-client/src/game.rs").display());
-    } else {
-        directory(
-            &root.join("crates/sunrise-client/src/game/native_hooks"),
-            "rs",
-            false,
-        )?;
-    }
-    for hook in Catalog::load(root)?.hooks {
-        if let Some((krate, path)) = free_function_source(&hook.target) {
-            let (module, _) = path.rsplit_once("::").ok_or("target missing module")?;
-            let path = root
-                .join("crates")
-                .join(krate)
-                .join("src")
-                .join(format!("{}.rs", module.replace("::", "/")));
-            crate::rerun_if_changed(&path.display());
-        }
-    }
-    Ok(())
+    assert!(second_inputs.contains(&dir_root), "{second_inputs:?}");
+    assert!(!second_inputs.contains(&file_root), "{second_inputs:?}");
+    assert!(second_inputs.contains(&types_dir), "{second_inputs:?}");
+    assert!(!second_inputs.contains(&types_file), "{second_inputs:?}");
+    let root_exports = fs::read_to_string(out.join("mod_api_exports_root.rs")).unwrap();
+    assert!(
+        root_exports.contains(&dir_root.to_string_lossy().into_owned()),
+        "{root_exports}"
+    );
+
+    // Adding the flat twin beside the directory root without removing it is refused on a clean run.
+    fs::write(&file_root, "pub struct QueryRow;\n").unwrap();
+    let err = generate(&root, &out, Target::Vocab).unwrap_err();
+    assert!(
+        err.contains(&file_root.to_string_lossy().into_owned())
+            && err.contains(&dir_root.to_string_lossy().into_owned()),
+        "expected ambiguity refusal naming both candidates, got: {err}"
+    );
+    fs::remove_file(&file_root).unwrap();
+
+    // Move back x/mod.rs -> x.rs.
+    fs::rename(&dir_root, &file_root).unwrap();
+    fs::rename(&types_dir, &types_file).unwrap();
+    assert!(
+        second_inputs.iter().any(|tracked| !tracked.exists()),
+        "moving x/mod.rs -> x.rs must invalidate a previously tracked input"
+    );
+    let third_inputs = generate(&root, &out, Target::Vocab).unwrap();
+    assert!(third_inputs.contains(&file_root), "{third_inputs:?}");
+    assert!(third_inputs.contains(&types_file), "{third_inputs:?}");
+    let root_exports = fs::read_to_string(out.join("mod_api_exports_root.rs")).unwrap();
+    assert!(
+        root_exports.contains(&file_root.to_string_lossy().into_owned()),
+        "{root_exports}"
+    );
+
+    // An un-hidden handle backend trait is still readable by the catalog reader,
+    // while head-side vocab generation refuses it.
+    fs::write(
+        src.join("host/sample.rs"),
+        "pub trait SampleHost {}\npub trait SampleServerHost {}\npub trait SampleClientHost {}\n#[doc(hidden)]\npub trait SampleBackend {}\npub trait SampleBackendMut {}\n#[doc(hidden)]\npub trait SampleClientBackendMut {}\n",
+    )
+    .unwrap();
+    assert!(host::load(&root).is_ok());
+    let err = generate(&root, &out, Target::Vocab).unwrap_err();
+    assert!(
+        err.contains("SampleBackendMut") && err.contains("#[doc(hidden)]"),
+        "expected un-hidden backend refusal, got: {err}"
+    );
 }

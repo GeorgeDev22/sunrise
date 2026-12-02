@@ -7,16 +7,9 @@ use super::*;
 /// Structure placement's biome checks (`couldStructureExistInColumn` and the start's
 /// noise biome) read the region that owns their own column, on both sides of a border.
 #[test]
+#[ignore = "daily"]
 fn structure_biome_checks_read_the_region_at_their_own_quart() {
-    let root = std::env::var_os("SUNRISE_TEST_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/sunrise-client/26.3")
-        });
-    if !root.join("worldgen/world_presets.json").exists() {
-        eprintln!("skipping: no worldgen bundle at {}", root.display());
-        return;
-    }
+    let root = crate::prepared_test_root::prepared_root(&[&["worldgen/world_presets.json"]]);
     let registry = Box::leak(Box::new(
         crate::level::data::load_registry(&root).expect("registry"),
     ));
@@ -55,16 +48,22 @@ fn structure_biome_checks_read_the_region_at_their_own_quart() {
             &settings,
             true,
             Some((-64, 384)),
-            Some(&layout),
+            Some(BiomeOverride::Regions(&layout)),
         )
         .expect("pipeline"),
     );
     let generator = OverworldGenerator {
         pipeline: pipeline.clone(),
         noise_clamped: None,
+        mod_biome_keys: Default::default(),
+        monster_room_mobs: Default::default(),
+        level_key: None,
     };
     let mut worker = generator.worker();
-    assert!(matches!(pipeline.source, ResolvedBiomeSource::Regions(_)));
+    assert!(matches!(
+        pipeline.source.as_ref(),
+        ResolvedBiomeSource::Regions(_)
+    ));
     let id = |biome| pipeline.data.biome_id(biome).expect("vanilla biome");
     // Seed 12345, cell 4, weights [0, 1, 1]: independently calculated border quarts.
     for (x, expected, other) in [

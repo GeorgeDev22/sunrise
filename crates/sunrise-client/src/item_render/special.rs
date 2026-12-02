@@ -4,7 +4,7 @@
 //! as vanilla's `submit` does (no block-entity placement transform) and
 //! reports `getExtents` over the same posed parts.
 use super::{Foil, ItemQuad, ItemRenderer, ItemSink, SpecialHost, argb};
-use crate::{block_entity_render::ModelPart, hud::Rect, mobs::EntityModelDocument};
+use crate::{block_entity_render::ModelPart, camera::joml, hud::Rect, mobs::EntityModelDocument};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
 use std::{collections::HashMap, f32::consts::PI, path::Path};
@@ -61,7 +61,26 @@ pub(super) fn load_parts(root: &Path) -> HashMap<String, ModelPart> {
 pub(super) fn load_parts_from_document(
     document: &EntityModelDocument,
 ) -> HashMap<String, ModelPart> {
-    load_parts_from_value(document.value())
+    fn render_part(part: crate::mobs::Part) -> ModelPart {
+        ModelPart {
+            pose: part.pose,
+            polygons: part
+                .polygons
+                .into_iter()
+                .map(|poly| poly.vertices)
+                .collect(),
+            children: part
+                .children
+                .into_iter()
+                .map(|mut child| (std::mem::take(&mut child.name), render_part(child)))
+                .collect(),
+        }
+    }
+    LAYERS
+        .iter()
+        .chain(COPPER_GOLEM_LAYERS.iter())
+        .filter_map(|(key, layer)| Some(((*key).to_owned(), render_part(document.model(layer)?))))
+        .collect()
 }
 
 fn load_parts_from_value(all: &Value) -> HashMap<String, ModelPart> {
@@ -95,6 +114,19 @@ impl ItemSink for OitEntity<'_> {
     }
 }
 
+/// Marks every quad passed on as drawn with `RenderTypes.bannerPattern` (`cull = true`,
+/// `BlendFunction.TRANSLUCENT`, no depth writes, no alpha cutout).
+struct BannerPattern<'a>(&'a mut dyn ItemSink);
+impl ItemSink for BannerPattern<'_> {
+    fn quad(&mut self, quad: ItemQuad) {
+        self.0.quad(ItemQuad {
+            cull_back: true,
+            banner_pattern: true,
+            ..quad
+        });
+    }
+}
+
 /// A pose override for a named part (`setupAnim`).
 type Adjust<'a> = &'a dyn Fn(&str, &mut [f32; 9]);
 fn none(_: &str, _: &mut [f32; 9]) {}
@@ -116,6 +148,8 @@ fn draw(
     sprite: Rect,
     color: u32,
     foil: Foil,
+    entity_glint: bool,
+    glint_rect: Option<Rect>,
     sink: &mut dyn ItemSink,
 ) {
     let mut p = part.pose;
@@ -146,38 +180,71 @@ fn draw(
                 ]
             }),
             foil_uv: poly.map(|v| [v[3], v[4]]),
-            gui_glint_uv: None,
+            gui_glint_uv: glint_rect
+                .map(|r| poly.map(|v| [r.u0 + (r.u1 - r.u0) * v[3], r.v0 + (r.v1 - r.v0) * v[4]])),
             normal,
             color,
             foil,
+            entity_glint,
             light_emission: 0,
             cull_back: false,
             translucent: false,
             oit: false,
+            banner_pattern: false,
+            packed_light: None,
+            lightmap_only: false,
+            explicit_alpha_cutoff: false,
+            no_lightmap: false,
+            glint_scale: None,
         });
     }
     for (child_name, child) in &part.children {
-        draw(child, child_name, m, adjust, sprite, color, foil, sink);
+        draw(
+            child,
+            child_name,
+            m,
+            adjust,
+            sprite,
+            color,
+            foil,
+            entity_glint,
+            glint_rect,
+            sink,
+        );
     }
 }
-/// `ModelPart.getExtentsForGui` from an identity pose.
-fn extents_of(part: &ModelPart, name: &str, parent: Mat4, adjust: Adjust, out: &mut Vec<Vec3>) {
+/// `ModelPart.getExtentsForGui` from an identity pose, posed and transformed as JOML does
+/// (`translateAndRotate`: the rotation only when one is set, the scale only when not 1).
+fn extents_of(
+    part: &ModelPart,
+    name: &str,
+    parent: &joml::Mat4,
+    adjust: Adjust,
+    out: &mut Vec<Vec3>,
+) {
     if part.polygons.is_empty() && part.children.is_empty() {
         return;
     }
     let mut p = part.pose;
     adjust(name, &mut p);
-    let m = part_matrix(parent, &p);
+    let mut m = *parent;
+    m.translate(p[0] / 16.0, p[1] / 16.0, p[2] / 16.0);
+    if p[3] != 0.0 || p[4] != 0.0 || p[5] != 0.0 {
+        m.rotate(joml::Quat::rotation_zyx(p[5], p[4], p[3]));
+    }
+    if p[6] != 1.0 || p[7] != 1.0 || p[8] != 1.0 {
+        m.scale(p[6], p[7], p[8]);
+    }
     for poly in &part.polygons {
         for v in poly {
-            let q = m.transform_point3(Vec3::new(v[0], v[1], v[2]) / 16.0);
+            let q = Vec3::from_array(m.transform_position([v[0] / 16.0, v[1] / 16.0, v[2] / 16.0]));
             if !out.contains(&q) {
                 out.push(q);
             }
         }
     }
     for (child_name, child) in &part.children {
-        extents_of(child, child_name, m, adjust, out);
+        extents_of(child, child_name, &m, adjust, out);
     }
 }
 fn child<'a>(part: &'a ModelPart, name: &str) -> Option<&'a ModelPart> {
@@ -324,10 +391,10 @@ fn statue_layer(pose: &str) -> &'static str {
 /// `SpecialModelRenderer.getExtents`.
 pub(super) fn extents(renderer: &ItemRenderer, model: &SpecialModel) -> Vec<Vec3> {
     let mut out = Vec::new();
-    let id = Mat4::IDENTITY;
+    let id = joml::Mat4::IDENTITY;
     let mut add = |key: &str, adjust: Adjust| {
         if let Some(part) = renderer.part(key) {
-            extents_of(part, "root", id, adjust, &mut out);
+            extents_of(part, "root", &id, adjust, &mut out);
         }
     };
     match &model.kind {
@@ -357,7 +424,7 @@ pub(super) fn extents(renderer: &ItemRenderer, model: &SpecialModel) -> Vec<Vec3
                 // `neck`, `top` and `bottom` are posed from an identity stack.
                 for name in ["neck", "top", "bottom"] {
                     if let Some(part) = child(base, name) {
-                        extents_of(part, name, id, &none, &mut out);
+                        extents_of(part, name, &id, &none, &mut out);
                     }
                 }
             }
@@ -443,15 +510,27 @@ pub(super) fn submit_banner_result(
     let Some(flag) = renderer.part("standing_banner_flag") else {
         return;
     };
-    let mut part = |texture: &str, color: u32| {
+    let part = |texture: &str, color: u32, target: &mut dyn ItemSink| {
         if let Some(r) = sprites.get(texture).copied() {
-            draw(flag, "root", pose, &flag_pose, r, color, Foil::None, sink);
+            draw(
+                flag,
+                "root",
+                pose,
+                &flag_pose,
+                r,
+                color,
+                Foil::None,
+                false,
+                None,
+                target,
+            );
         }
     };
-    part("entity/banner/banner_base", argb(-1));
-    part("entity/banner/base", dye(base));
+    part("entity/banner/banner_base", argb(-1), sink);
+    let mut pattern_sink = BannerPattern(sink);
+    part("entity/banner/base", dye(base), &mut pattern_sink);
     for (texture, color) in layers.iter().take(16) {
-        part(texture, dye(color));
+        part(texture, dye(color), &mut pattern_sink);
     }
 }
 
@@ -476,70 +555,174 @@ pub(super) fn submit_book(
     };
     // forAnimation at time 0: (sin(0) * 0.1 + 1.25) * open.
     let pose_for = book_pose(1.25 * open, page1, page2);
-    draw(book, "root", pose, &pose_for, r, argb(-1), Foil::None, sink);
+    draw(
+        book,
+        "root",
+        pose,
+        &pose_for,
+        r,
+        argb(-1),
+        Foil::None,
+        false,
+        None,
+        sink,
+    );
 }
 
-/// `SpecialModelRenderer.submit`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn submit(
-    renderer: &ItemRenderer,
-    model: &SpecialModel,
+#[derive(Clone, Copy)]
+pub(super) enum PartAdjust<'a> {
+    None,
+    Book {
+        openness: f32,
+        flip1: f32,
+        flip2: f32,
+    },
+    Chest {
+        open: f32,
+    },
+    Shulker {
+        progress: f32,
+    },
+    Statue,
+    Skull {
+        kind: &'a str,
+        animation: f32,
+    },
+}
+
+impl PartAdjust<'_> {
+    fn apply(self, name: &str, p: &mut [f32; 9]) {
+        match self {
+            Self::None => {}
+            Self::Book {
+                openness,
+                flip1,
+                flip2,
+            } => book_pose(openness, flip1, flip2)(name, p),
+            Self::Chest { open } => chest_pose(open)(name, p),
+            Self::Shulker { progress } => shulker_pose(progress)(name, p),
+            Self::Statue => statue_pose(name, p),
+            Self::Skull { kind, animation } => skull_pose(kind, animation)(name, p),
+        }
+    }
+}
+
+/// Resolved special-model state ready to submit at one or more poses without repeating
+/// `SpecialHost` lookups (player skins, banner/shield patterns), atlas lookups, or glint
+/// atlas locks.
+pub(super) enum Prepared<'a> {
+    Empty,
+    Part {
+        part: &'a ModelPart,
+        adjust: PartAdjust<'a>,
+        sprite: Rect,
+        color: u32,
+        foil: Foil,
+        entity_glint: bool,
+        oit: bool,
+    },
+    Banner {
+        main: Option<(&'a ModelPart, Rect)>,
+        flag_base: Option<(&'a ModelPart, Rect)>,
+        flag_part: Option<&'a ModelPart>,
+        pattern_base: Option<Rect>,
+        base_color: u32,
+        patterns: Vec<(Rect, u32)>,
+    },
+    Shield {
+        part: &'a ModelPart,
+        base_rect: Option<Rect>,
+        has_patterns: bool,
+        has_foil: bool,
+        glint_rect: Option<Rect>,
+        pattern_base: Option<Rect>,
+        base_dye: u32,
+        patterns: Vec<(Rect, u32)>,
+    },
+    DecoratedPot {
+        base_parts: [Option<(&'a ModelPart, &'static str, Rect)>; 3],
+        side_draws: [Option<(&'a ModelPart, &'static str, Rect)>; 4],
+    },
+}
+
+/// Resolves a `SpecialModelRenderer`'s parts, sprites, skins, patterns, and glint rect once.
+pub(super) fn prepare<'a>(
+    renderer: &'a ItemRenderer,
+    model: &'a SpecialModel,
     argument: &Value,
     has_foil: bool,
-    pose: Mat4,
     sprites: &HashMap<String, Rect>,
     host: &dyn SpecialHost,
-    sink: &mut dyn ItemSink,
-) {
+) -> Prepared<'a> {
     let white = argb(-1);
-    let mut part = |key: &str, adjust: Adjust, texture: &str, color: u32, foil: Foil| {
-        if let (Some(p), Some(r)) = (renderer.part(key), sprites.get(texture).copied()) {
-            draw(p, "root", pose, adjust, r, color, foil, sink);
+    let part = |key: &str, adjust: PartAdjust<'a>, texture: &str, color: u32, foil: Foil| {
+        if let (Some(part), Some(sprite)) = (renderer.part(key), sprites.get(texture).copied()) {
+            Prepared::Part {
+                part,
+                adjust,
+                sprite,
+                color,
+                foil,
+                entity_glint: false,
+                oit: false,
+            }
+        } else {
+            Prepared::Empty
         }
     };
     match &model.kind {
-        SpecialKind::Bell => part("bell", &none, "entity/bell/bell_body", white, Foil::None),
+        SpecialKind::Bell => part(
+            "bell",
+            PartAdjust::None,
+            "entity/bell/bell_body",
+            white,
+            Foil::None,
+        ),
         SpecialKind::Book {
             open_angle,
             page1,
             page2,
         } => part(
             "book",
-            &book_pose(open_angle * (PI / 180.0), *page1, *page2),
+            PartAdjust::Book {
+                openness: open_angle * (PI / 180.0),
+                flip1: *page1,
+                flip2: *page2,
+            },
             "entity/enchantment/enchanting_table_book",
             white,
             Foil::None,
         ),
-        SpecialKind::Conduit => {
-            part(
-                "conduit_shell",
-                &none,
-                "entity/conduit/base",
-                white,
-                Foil::None,
-            );
-        }
+        SpecialKind::Conduit => part(
+            "conduit_shell",
+            PartAdjust::None,
+            "entity/conduit/base",
+            white,
+            Foil::None,
+        ),
         SpecialKind::Chest {
             texture,
             openness,
             chest_type,
         } => part(
             chest_model(chest_type),
-            &chest_pose(*openness),
+            PartAdjust::Chest { open: *openness },
             &mapped("chest", texture),
             white,
             Foil::None,
         ),
         SpecialKind::ShulkerBox { texture, openness } => part(
             "shulker_box",
-            &shulker_pose(*openness),
+            PartAdjust::Shulker {
+                progress: *openness,
+            },
             &mapped("shulker", texture),
             white,
             Foil::None,
         ),
         SpecialKind::CopperGolemStatue { texture, pose: p } => part(
             statue_layer(p),
-            &statue_pose,
+            PartAdjust::Statue,
             &texture_sprite(texture),
             white,
             Foil::None,
@@ -558,11 +741,14 @@ pub(super) fn submit(
                 );
             part(
                 skull_layer(kind),
-                &skull_pose(kind, *animation),
+                PartAdjust::Skull {
+                    kind,
+                    animation: *animation,
+                },
                 &skin,
                 white,
                 Foil::None,
-            );
+            )
         }
         SpecialKind::PlayerHead => {
             let skin = (!argument.is_null())
@@ -570,111 +756,424 @@ pub(super) fn submit(
                 .flatten()
                 .unwrap_or_else(|| "entity/player/slim/steve".to_owned());
             // `PlayerHeadSpecialRenderer`: the skin's `entityTranslucent` render type.
-            if let (Some(p), Some(r)) = (renderer.part("player"), sprites.get(&skin).copied()) {
-                draw(
-                    p,
-                    "root",
-                    pose,
-                    &none,
-                    r,
-                    white,
-                    Foil::None,
-                    &mut OitEntity(sink),
-                );
+            if let (Some(part), Some(sprite)) =
+                (renderer.part("player"), sprites.get(&skin).copied())
+            {
+                Prepared::Part {
+                    part,
+                    adjust: PartAdjust::None,
+                    sprite,
+                    color: white,
+                    foil: Foil::None,
+                    entity_glint: false,
+                    oit: true,
+                }
+            } else {
+                Prepared::Empty
             }
         }
         SpecialKind::Trident => {
             let foil = if has_foil { Foil::Standard } else { Foil::None };
-            part("trident", &none, "entity/trident/trident", white, foil);
+            if let (Some(part), Some(sprite)) = (
+                renderer.part("trident"),
+                sprites.get("entity/trident/trident").copied(),
+            ) {
+                Prepared::Part {
+                    part,
+                    adjust: PartAdjust::None,
+                    sprite,
+                    color: white,
+                    foil,
+                    entity_glint: true,
+                    oit: false,
+                }
+            } else {
+                Prepared::Empty
+            }
         }
         SpecialKind::Banner { color, wall } => {
-            let (main, flag) = if *wall {
+            let (main_key, flag_key) = if *wall {
                 ("wall_banner", "wall_banner_flag")
             } else {
                 ("standing_banner", "standing_banner_flag")
             };
-            part(main, &none, "entity/banner/banner_base", white, Foil::None);
-            part(
-                flag,
-                &flag_pose,
-                "entity/banner/banner_base",
-                white,
-                Foil::None,
-            );
+            let base_rect = sprites.get("entity/banner/banner_base").copied();
+            let main = renderer.part(main_key).zip(base_rect);
+            let flag_part = renderer.part(flag_key);
+            let flag_base = flag_part.zip(base_rect);
+            let pattern_base = sprites.get("entity/banner/base").copied();
+            let base_color = dye(color);
             // `submitPatterns`: the base layer in the banner's colour, then up to 16 layers.
-            part(
-                flag,
-                &flag_pose,
-                "entity/banner/base",
-                dye(color),
-                Foil::None,
-            );
-            for (pattern, color) in pattern_layers(argument).into_iter().take(16) {
-                if let Some(t) = pattern_texture(host, true, &pattern) {
-                    part(flag, &flag_pose, &t, dye(&color), Foil::None);
-                }
+            let patterns: Vec<(Rect, u32)> = if flag_part.is_some() {
+                pattern_layers(argument)
+                    .into_iter()
+                    .take(16)
+                    .filter_map(|(pattern, color)| {
+                        let t = pattern_texture(host, true, &pattern)?;
+                        let r = sprites.get(&t).copied()?;
+                        Some((r, dye(&color)))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Prepared::Banner {
+                main,
+                flag_base,
+                flag_part,
+                pattern_base,
+                base_color,
+                patterns,
             }
         }
         SpecialKind::Shield => {
-            let patterns = pattern_layers(&argument["minecraft:banner_patterns"]);
+            let Some(part) = renderer.part("shield") else {
+                return Prepared::Empty;
+            };
+            let raw_patterns = pattern_layers(&argument["minecraft:banner_patterns"]);
             let base_color = argument["minecraft:base_color"].as_str();
-            let has_patterns = !patterns.is_empty() || base_color.is_some();
+            let has_patterns = !raw_patterns.is_empty() || base_color.is_some();
             let base = if has_patterns {
                 "entity/shield/shield_base"
             } else {
                 "entity/shield/shield_base_nopattern"
             };
-            // Without patterns: `entitySolidGlint`. With them, vanilla draws
-            // `patternedShieldGlint` last, the glint alone over the finished
-            // plate. A foil quad here is its texture with the glint over it
-            // (the GUI adds the glint masked by the layer's alpha, the world
-            // shader composites it), so every layer carries the foil: each
-            // pixel ends with the glint once, over the layers below it.
-            // Redrawing the base with the foil would cover the patterns.
-            let foil = if has_foil { Foil::Standard } else { Foil::None };
-            part("shield", &none, base, white, foil);
-            if has_patterns {
-                part(
-                    "shield",
-                    &none,
-                    "entity/shield/base",
-                    dye(base_color.unwrap_or("white")),
-                    foil,
-                );
-                for (pattern, color) in patterns.into_iter().take(16) {
-                    if let Some(t) = pattern_texture(host, false, &pattern) {
-                        part("shield", &none, &t, dye(&color), foil);
-                    }
-                }
+            let glint_rect = has_foil
+                .then(|| {
+                    let atlas = renderer
+                        .shield_glint_atlas
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    atlas.get_or_missing(base)
+                })
+                .flatten();
+            let base_rect = sprites.get(base).copied();
+            let (pattern_base, base_dye, patterns) = if has_patterns {
+                let pattern_base = sprites.get("entity/shield/base").copied();
+                let base_dye = dye(base_color.unwrap_or("white"));
+                let patterns = raw_patterns
+                    .into_iter()
+                    .take(16)
+                    .filter_map(|(pattern, color)| {
+                        let t = pattern_texture(host, false, &pattern)?;
+                        let r = sprites.get(&t).copied()?;
+                        Some((r, dye(&color)))
+                    })
+                    .collect();
+                (pattern_base, base_dye, patterns)
+            } else {
+                (None, white, Vec::new())
+            };
+            Prepared::Shield {
+                part,
+                base_rect,
+                has_patterns,
+                has_foil,
+                glint_rect,
+                pattern_base,
+                base_dye,
+                patterns,
             }
         }
         SpecialKind::DecoratedPot => {
             let sides = pot_sides(argument);
-            // `DecoratedPotRenderer` draws every part with `entitySolid`.
-            let sink = &mut CullBack(sink);
-            if let Some(base) = renderer.part("decorated_pot_base")
-                && let Some(r) = sprites
-                    .get("entity/decorated_pot/decorated_pot_base")
-                    .copied()
-            {
-                for name in ["neck", "top", "bottom"] {
-                    if let Some(p) = child(base, name) {
-                        draw(p, name, pose, &none, r, white, Foil::None, sink);
+            let base_parts = renderer
+                .part("decorated_pot_base")
+                .zip(
+                    sprites
+                        .get("entity/decorated_pot/decorated_pot_base")
+                        .copied(),
+                )
+                .map_or([None; 3], |(base, r)| {
+                    ["neck", "top", "bottom"].map(|name| child(base, name).map(|p| (p, name, r)))
+                });
+            let side_draws = renderer
+                .part("decorated_pot_sides")
+                .map_or([None; 4], |side_parts| {
+                    let mut draws = [None; 4];
+                    for (i, name) in ["back", "left", "right", "front"].into_iter().enumerate() {
+                        let texture = pot_side(sides[i].as_deref());
+                        draws[i] = child(side_parts, name)
+                            .zip(sprites.get(&texture).copied())
+                            .map(|(p, r)| (p, name, r));
                     }
-                }
-            }
-            if let Some(side_parts) = renderer.part("decorated_pot_sides") {
-                for (i, name) in ["back", "left", "right", "front"].into_iter().enumerate() {
-                    let texture = pot_side(sides[i].as_deref());
-                    if let (Some(p), Some(r)) = (child(side_parts, name), sprites.get(&texture)) {
-                        draw(p, name, pose, &none, *r, white, Foil::None, sink);
-                    }
-                }
+                    draws
+                });
+            Prepared::DecoratedPot {
+                base_parts,
+                side_draws,
             }
         }
         // `EndCubeSpecialRenderer` draws the end portal/gateway effect; no
         // bundled item uses it.
-        SpecialKind::EndCube { .. } => {}
+        SpecialKind::EndCube { .. } => Prepared::Empty,
+    }
+}
+
+impl Prepared<'_> {
+    /// Submits this prepared special model at `pose`.
+    pub(super) fn submit(&self, pose: Mat4, sink: &mut dyn ItemSink) {
+        let white = argb(-1);
+        match self {
+            Self::Empty => {}
+            Self::Part {
+                part,
+                adjust,
+                sprite,
+                color,
+                foil,
+                entity_glint,
+                oit,
+            } => {
+                let adjust_fn = |name: &str, p: &mut [f32; 9]| adjust.apply(name, p);
+                if *oit {
+                    let mut oit_sink = OitEntity(sink);
+                    draw(
+                        part,
+                        "root",
+                        pose,
+                        &adjust_fn,
+                        *sprite,
+                        *color,
+                        *foil,
+                        *entity_glint,
+                        None,
+                        &mut oit_sink,
+                    );
+                } else {
+                    draw(
+                        part,
+                        "root",
+                        pose,
+                        &adjust_fn,
+                        *sprite,
+                        *color,
+                        *foil,
+                        *entity_glint,
+                        None,
+                        sink,
+                    );
+                }
+            }
+            Self::Banner {
+                main,
+                flag_base,
+                flag_part,
+                pattern_base,
+                base_color,
+                patterns,
+            } => {
+                if let Some((p, r)) = *main {
+                    draw(
+                        p,
+                        "root",
+                        pose,
+                        &none,
+                        r,
+                        white,
+                        Foil::None,
+                        false,
+                        None,
+                        sink,
+                    );
+                }
+                if let Some((p, r)) = *flag_base {
+                    draw(
+                        p,
+                        "root",
+                        pose,
+                        &flag_pose,
+                        r,
+                        white,
+                        Foil::None,
+                        false,
+                        None,
+                        sink,
+                    );
+                }
+                if let Some(p) = *flag_part {
+                    let mut pattern_sink = BannerPattern(sink);
+                    if let Some(r) = *pattern_base {
+                        draw(
+                            p,
+                            "root",
+                            pose,
+                            &flag_pose,
+                            r,
+                            *base_color,
+                            Foil::None,
+                            false,
+                            None,
+                            &mut pattern_sink,
+                        );
+                    }
+                    for &(r, c) in patterns {
+                        draw(
+                            p,
+                            "root",
+                            pose,
+                            &flag_pose,
+                            r,
+                            c,
+                            Foil::None,
+                            false,
+                            None,
+                            &mut pattern_sink,
+                        );
+                    }
+                }
+            }
+            Self::Shield {
+                part,
+                base_rect,
+                has_patterns,
+                has_foil,
+                glint_rect,
+                pattern_base,
+                base_dye,
+                patterns,
+            } => {
+                if !*has_patterns {
+                    let foil = if *has_foil {
+                        Foil::Standard
+                    } else {
+                        Foil::None
+                    };
+                    if let Some(r) = *base_rect {
+                        draw(
+                            part,
+                            "root",
+                            pose,
+                            &none,
+                            r,
+                            white,
+                            foil,
+                            true,
+                            *glint_rect,
+                            sink,
+                        );
+                    }
+                } else {
+                    if let Some(r) = *base_rect {
+                        draw(
+                            part,
+                            "root",
+                            pose,
+                            &none,
+                            r,
+                            white,
+                            Foil::None,
+                            true,
+                            None,
+                            sink,
+                        );
+                    }
+                    {
+                        let mut pattern_sink = BannerPattern(sink);
+                        if let Some(r) = *pattern_base {
+                            draw(
+                                part,
+                                "root",
+                                pose,
+                                &none,
+                                r,
+                                *base_dye,
+                                Foil::None,
+                                true,
+                                None,
+                                &mut pattern_sink,
+                            );
+                        }
+                        for &(r, c) in patterns {
+                            draw(
+                                part,
+                                "root",
+                                pose,
+                                &none,
+                                r,
+                                c,
+                                Foil::None,
+                                true,
+                                None,
+                                &mut pattern_sink,
+                            );
+                        }
+                    }
+                    if *has_foil && let Some(r) = *base_rect {
+                        // `ShieldSpecialRenderer.submit`: one `patternedShieldGlint` pass after patterns.
+                        draw(
+                            part,
+                            "root",
+                            pose,
+                            &none,
+                            r,
+                            white,
+                            Foil::GlintOnly,
+                            true,
+                            *glint_rect,
+                            sink,
+                        );
+                    }
+                }
+            }
+            Self::DecoratedPot {
+                base_parts,
+                side_draws,
+            } => {
+                // `DecoratedPotRenderer` draws every part with `entitySolid`.
+                let sink = &mut CullBack(sink);
+                for &(p, name, r) in base_parts.iter().flatten() {
+                    draw(
+                        p,
+                        name,
+                        pose,
+                        &none,
+                        r,
+                        white,
+                        Foil::None,
+                        false,
+                        None,
+                        sink,
+                    );
+                }
+                for &(p, name, r) in side_draws.iter().flatten() {
+                    draw(
+                        p,
+                        name,
+                        pose,
+                        &none,
+                        r,
+                        white,
+                        Foil::None,
+                        false,
+                        None,
+                        sink,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `SpecialModelRenderer.submit` across one or more poses, resolving part, texture, skin,
+/// pattern, and glint state once before drawing each pose.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit(
+    renderer: &ItemRenderer,
+    model: &SpecialModel,
+    argument: &Value,
+    has_foil: bool,
+    poses: &[Mat4],
+    sprites: &HashMap<String, Rect>,
+    host: &dyn SpecialHost,
+    sink: &mut dyn ItemSink,
+) {
+    if poses.is_empty() {
+        return;
+    }
+    let prepared = prepare(renderer, model, argument, has_foil, sprites, host);
+    for &pose in poses {
+        prepared.submit(pose, sink);
     }
 }
 
@@ -744,6 +1243,8 @@ mod tests {
                 sprite,
                 argb(-1),
                 Foil::None,
+                false,
+                None,
                 &mut quads,
             );
             assert_eq!(quads.len(), 1);
@@ -810,20 +1311,49 @@ mod tests {
                 ((*t).to_owned(), rect)
             })
             .collect();
-        let drawn = |argument: Value, has_foil: bool| {
-            let mut quads: Vec<ItemQuad> = Vec::new();
-            submit(
-                &renderer,
-                &SpecialModel {
-                    kind: SpecialKind::Shield,
-                },
-                &argument,
-                has_foil,
-                Mat4::IDENTITY,
-                &sprites,
-                &super::super::NoHost,
-                &mut quads,
-            );
+        use super::super::{ItemRenderState, LayerGeometry, LayerRender, LayerTints, NoHost};
+        use sunrise_assets::item_model::{DisplayContext, FoilType};
+        let display = DisplayContext::ThirdPersonRightHand;
+        let drawn = |argument: Value, has_foil: bool, tint: Option<u32>| {
+            let mut state = ItemRenderState {
+                display,
+                layers: vec![LayerRender {
+                    geometry: LayerGeometry::Special {
+                        model: SpecialModel {
+                            kind: SpecialKind::Shield,
+                        },
+                        argument,
+                    },
+                    tints: LayerTints::Owned(Vec::new()),
+                    foil: if has_foil {
+                        FoilType::Standard
+                    } else {
+                        FoilType::None
+                    },
+                    matrix: Mat4::IDENTITY,
+                    particle: "".into(),
+                    uses_block_light: false,
+                    extents: Default::default(),
+                    display,
+                    submit_options: mod_api::SpecialModelSubmitOptions::default(),
+                    render_type: None,
+                }],
+                oversized_in_gui: false,
+                animated: false,
+                cit_glint: None,
+                hdr_tier: 0,
+                hdr_light: 0,
+                held_tint: None,
+                outline_pass: false,
+            };
+            if let Some(rgb) = tint {
+                state.set_held_tint(rgb);
+            }
+            let mut quads = Vec::new();
+            state.submit(&renderer, &sprites, &NoHost, Mat4::IDENTITY, &mut quads);
+            quads
+        };
+        let texture_and_foil = |quads: &[ItemQuad]| {
             quads
                 .iter()
                 .map(|q| {
@@ -831,7 +1361,7 @@ mod tests {
                         .iter()
                         .find(|t| sprites[**t].u0 == q.uv[0][0].min(q.uv[1][0]))
                         .unwrap();
-                    (*texture, q.foil)
+                    (*texture, q.foil, q.banner_pattern)
                 })
                 .collect::<Vec<_>>()
         };
@@ -843,26 +1373,41 @@ mod tests {
                 "color": "blue"
             }]
         });
+        let untinted = drawn(banner.clone(), true, None);
         assert_eq!(
-            drawn(banner.clone(), true),
+            texture_and_foil(&untinted),
             [
-                ("entity/shield/shield_base", Foil::Standard),
-                ("entity/shield/base", Foil::Standard),
-                ("entity/shield/stripe_bottom", Foil::Standard),
+                ("entity/shield/shield_base", Foil::None, false),
+                ("entity/shield/base", Foil::None, true),
+                ("entity/shield/stripe_bottom", Foil::None, true),
+                ("entity/shield/shield_base", Foil::GlintOnly, false),
             ]
         );
         assert_eq!(
-            drawn(banner, false),
+            texture_and_foil(&drawn(banner.clone(), false, None)),
             [
-                ("entity/shield/shield_base", Foil::None),
-                ("entity/shield/base", Foil::None),
-                ("entity/shield/stripe_bottom", Foil::None),
+                ("entity/shield/shield_base", Foil::None, false),
+                ("entity/shield/base", Foil::None, true),
+                ("entity/shield/stripe_bottom", Foil::None, true),
             ]
         );
         assert_eq!(
-            drawn(Value::Null, true),
-            [("entity/shield/shield_base_nopattern", Foil::Standard)]
+            texture_and_foil(&drawn(Value::Null, true, None)),
+            [("entity/shield/shield_base_nopattern", Foil::Standard, false)]
         );
+        // Removing green acts on the base and both pattern passes without altering the glint pass.
+        let expected = untinted
+            .into_iter()
+            .map(|q| ItemQuad {
+                color: if q.foil == Foil::GlintOnly {
+                    q.color
+                } else {
+                    q.color & 0xFFFF_00FF
+                },
+                ..q
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(drawn(banner, true, Some(0xFF_00_FF)), expected);
     }
     /// `DecoratedPotRenderer` draws every part with `RenderTypes.entitySolid`,
     /// whose pipeline culls back faces: the pot's flat `top` and `bottom`
@@ -909,7 +1454,7 @@ mod tests {
             &model,
             &Value::Null,
             false,
-            Mat4::IDENTITY,
+            &[Mat4::IDENTITY],
             &sprites,
             &super::super::NoHost,
             &mut quads,
@@ -919,5 +1464,222 @@ mod tests {
             quads.iter().all(|q| q.cull_back),
             "entitySolid culls the pot's back faces"
         );
+    }
+
+    /// Submitting a composite (`Quads` + `PlayerHead`) held item or worn `PlayerHead` across
+    /// multiple mirror poses resolves the profile's skin once through `SpecialHost::player_skin`
+    /// while preserving per-pose layer submission order (`Q0, S0, Q1, S1, ...`) bit-for-bit.
+    #[test]
+    fn a_player_head_state_resolves_skin_once_across_multiple_poses() {
+        use super::super::{ItemRenderState, LayerGeometry, LayerRender, LayerTints};
+        use std::{cell::Cell, sync::Arc};
+        use sunrise_assets::{
+            bake::ModelQuad,
+            item_bake::BakedItemModel,
+            item_model::{DisplayContext, FoilType},
+            model::{Direction, Material},
+        };
+
+        struct CountingHost {
+            skin_calls: Cell<usize>,
+        }
+        impl SpecialHost for CountingHost {
+            fn banner_texture(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn shield_texture(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn player_skin(&self, _profile: &Value) -> Option<String> {
+                self.skin_calls.set(self.skin_calls.get() + 1);
+                Some("entity/player/custom_test_skin".to_owned())
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("sunrise-player-head-poses-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("entity-models.json"),
+            serde_json::json!({"minecraft:player_head#main": {
+                "pose": [0, 0, 0, 0, 0, 0, 1, 1, 1],
+                "polygons": [[[0, 0, 0, 0, 0], [1, 0, 0, 1, 0],
+                              [1, 1, 0, 1, 1], [0, 1, 0, 0, 1]]],
+                "children": {}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let library = crate::model_library::ParsedModels::default().into_item_library();
+        let data = crate::test_resources::item_data(
+            &root,
+            sunrise_world::native_load_context::DataLoadOrigin::ClientPreload,
+        )
+        .unwrap();
+        let renderer = ItemRenderer::load_with_library(
+            &sunrise_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+            library,
+            &data,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let quad_rect = Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        let custom_rect = Rect {
+            u0: 0.25,
+            v0: 0.5,
+            u1: 0.5,
+            v1: 0.75,
+            w: 64,
+            h: 64,
+        };
+        let mut sprites = HashMap::new();
+        sprites.insert("item/test_quad_layer".to_owned(), quad_rect);
+        sprites.insert("entity/player/custom_test_skin".to_owned(), custom_rect);
+
+        let profile = serde_json::json!({"name": "IllusionerTest"});
+        let poses = [
+            Mat4::from_translation(Vec3::new(2.5, 1.0, -1.5)),
+            Mat4::from_translation(Vec3::new(-2.0, 0.0, 2.0)),
+            Mat4::from_translation(Vec3::new(1.5, 1.0, 2.5)),
+            Mat4::from_translation(Vec3::new(-3.0, 0.0, -2.5)),
+        ];
+        let quad_material = Material {
+            sprite: "minecraft:item/test_quad_layer".into(),
+            force_translucent: false,
+        };
+        let baked_quad = Arc::new(BakedItemModel {
+            quads: vec![ModelQuad {
+                positions: [
+                    [-0.5, 0.5, 0.0],
+                    [-0.5, -0.5, 0.0],
+                    [0.5, -0.5, 0.0],
+                    [0.5, 0.5, 0.0],
+                ],
+                uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                facing: Direction::South,
+                cull: None,
+                material: quad_material.clone(),
+                tint_index: -1,
+                shade_direction_override: None,
+                light_emission: 0,
+                light: [0; 2],
+                color: None,
+                ambient_occlusion: None,
+                render_type: None,
+                shade: true,
+            }],
+            uses_block_light: false,
+            particle: quad_material,
+            transforms: Default::default(),
+        });
+        let layer_matrix = Mat4::from_translation(Vec3::new(0.125, -0.25, 0.5));
+        let model = SpecialModel {
+            kind: SpecialKind::PlayerHead,
+        };
+        // Composite state (`minecraft:composite`): an ordinary quad layer `Q` followed by a
+        // special `PlayerHead` layer `S`.
+        let state = ItemRenderState {
+            display: DisplayContext::ThirdPersonRightHand,
+            layers: vec![
+                LayerRender {
+                    geometry: LayerGeometry::Quads(baked_quad),
+                    tints: LayerTints::Owned(Vec::new()),
+                    foil: FoilType::None,
+                    matrix: Mat4::IDENTITY,
+                    particle: "item/test_quad_layer".into(),
+                    uses_block_light: false,
+                    extents: Default::default(),
+                    display: DisplayContext::ThirdPersonRightHand,
+                    submit_options: mod_api::SpecialModelSubmitOptions::default(),
+                    render_type: None,
+                },
+                LayerRender {
+                    geometry: LayerGeometry::Special {
+                        model: model.clone(),
+                        argument: profile.clone(),
+                    },
+                    tints: LayerTints::Owned(Vec::new()),
+                    foil: FoilType::None,
+                    matrix: layer_matrix,
+                    particle: "".into(),
+                    uses_block_light: false,
+                    extents: Default::default(),
+                    display: DisplayContext::ThirdPersonRightHand,
+                    submit_options: mod_api::SpecialModelSubmitOptions::default(),
+                    render_type: None,
+                },
+            ],
+            oversized_in_gui: false,
+            animated: false,
+            cit_glint: None,
+            hdr_tier: 0,
+            hdr_light: 0,
+            held_tint: None,
+            outline_pass: false,
+        };
+
+        // Composite held-item multi-pose path (`ItemRenderState::submit_poses`).
+        let held_host = CountingHost {
+            skin_calls: Cell::new(0),
+        };
+        let mut multi_held = Vec::new();
+        state.submit_poses(&renderer, &sprites, &held_host, &poses, &mut multi_held);
+        assert_eq!(
+            held_host.skin_calls.get(),
+            1,
+            "held composite player head must resolve player_skin once across all four poses"
+        );
+        let mut single_held = Vec::new();
+        for &pose in &poses {
+            state.submit(&renderer, &sprites, &held_host, pose, &mut single_held);
+        }
+        assert_eq!(
+            multi_held.iter().map(|q| q.oit).collect::<Vec<_>>(),
+            [false, true, false, true, false, true, false, true],
+            "composite item must preserve per-pose Q, S layer order"
+        );
+        assert_eq!(multi_held, single_held);
+
+        // Worn-skull multi-pose path (`ItemRenderer::submit_special_head_poses`).
+        let worn_host = CountingHost {
+            skin_calls: Cell::new(0),
+        };
+        let mut multi_worn = Vec::new();
+        renderer.submit_special_head_poses(
+            &model,
+            &profile,
+            &poses,
+            &sprites,
+            &worn_host,
+            &mut multi_worn,
+        );
+        assert_eq!(
+            worn_host.skin_calls.get(),
+            1,
+            "worn player head must resolve player_skin once across all four poses"
+        );
+        let mut single_worn = Vec::new();
+        for &pose in &poses {
+            renderer.submit_special(
+                &model,
+                &profile,
+                false,
+                pose,
+                &sprites,
+                &worn_host,
+                &mut single_worn,
+            );
+        }
+        assert_eq!(multi_worn.len(), 4);
+        assert_eq!(multi_worn, single_worn);
     }
 }

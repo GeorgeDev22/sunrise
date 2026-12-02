@@ -12,18 +12,24 @@ use crate::{
     screen_draw::{self as d, Draw, Measure, TextField},
     text::{Style, Text},
 };
-use std::{cell::Cell, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 /// `HeaderAndFooterLayout(8, 38)`: the room above and below the content.
 const HEADER_H: i32 = 8;
 const FOOTER_H: i32 = 38;
-/// The sidebar's and the info panel's width, and the controls' height.
+/// The sidebar's width and the controls' height.
 const SIDEBAR_W: i32 = 150;
 const SORT_W: i32 = 50;
 const CONTROL_H: i32 = 20;
-const PANEL_W: i32 = 250;
+/// The widest and narrowest the info panel's text gets: it shrinks on narrow screens.
+const PANEL_MAX: i32 = 250;
+const PANEL_MIN: i32 = 100;
+/// The room between the list and the panel's frame, and between both and the screen's edges.
+const GAP: i32 = 6;
 /// How far the panel's frame reaches beyond its contents.
 const FRAME_PAD: i32 = 2;
+/// The room between the panel's frame and its text, left and right.
+const INSET: i32 = 4;
 /// A list row is its icon and 2 px above and below.
 const ICON: i32 = 24;
 const ROW_H: i32 = ICON + 4;
@@ -32,8 +38,6 @@ const BANNER_H: i32 = 50;
 /// The panel's button row.
 const BUTTONS_H: i32 = 26;
 const MAIN_PAD: i32 = 4;
-/// The sidebar and the panel overlap by 3 px (`columnSpacing(-3)`).
-const TOTAL_W: i32 = SIDEBAR_W - 3 + PANEL_W;
 const SCROLLBAR_W: i32 = 6;
 const WHEEL_STEP: f64 = 18.0;
 const ROWS: usize = 1000;
@@ -131,8 +135,8 @@ impl Scroll {
         bar.clamp(32, (view - 8).max(32)).min(view.max(0))
     }
     /// `AbstractScrollArea.mouseDragged` while the scrollbar is held.
-    fn drag(&mut self, y: f64, top: i32, content: i32, view: i32) {
-        let Some(last) = self.held else { return };
+    fn drag(&mut self, y: f64, top: i32, content: i32, view: i32) -> bool {
+        let Some(last) = self.held else { return false };
         if y < f64::from(top) {
             self.set(0.0, content, view);
         } else if y > f64::from(top + view) {
@@ -147,6 +151,7 @@ impl Scroll {
             );
         }
         self.held = Some(y);
+        true
     }
     /// The scrollbar's sprites, when there is anything to scroll.
     fn draw(&self, out: &mut Vec<Draw>, x: i32, top: i32, content: i32, view: i32) {
@@ -166,12 +171,25 @@ struct Geo {
     search: [i32; 4],
     sort: [i32; 4],
     list: [i32; 4],
-    /// The scrolling part of the info panel.
+    /// The scrolling part of the info panel: its text, inside the frame.
     panel: [i32; 4],
+    /// The panel's frame: its background and separators, apart from the list.
+    frame: [i32; 4],
     /// Homepage, Issues and Config.
     buttons: [[i32; 4]; 3],
     /// Open Mods Folder and Back.
     footer: [[i32; 4]; 2],
+}
+
+impl Geo {
+    fn panel_track(&self, pinned: i32) -> [i32; 4] {
+        [
+            self.frame[0] + self.frame[2] - FRAME_PAD - SCROLLBAR_W,
+            self.panel[1] + pinned,
+            SCROLLBAR_W,
+            self.panel[3] - pinned,
+        ]
+    }
 }
 
 fn hit(r: [i32; 4], x: f64, y: f64) -> bool {
@@ -247,15 +265,15 @@ pub struct ModsScreen {
     pub icons: HashMap<String, Arc<[u8]>>,
     search: TextField,
     descending: bool,
-    /// Indices into `entries` that the search keeps, in the order shown.
+    /// Indices into `entries` that the search keeps, in the current sort order.
     shown: Vec<usize>,
     selected: Option<usize>,
     list: Scroll,
     list_focused: bool,
     panel: Scroll,
-    /// The panel's contents' height as last drawn, for scrolling.
-    panel_content: Cell<i32>,
-    panel_pinned: Cell<i32>,
+    /// The panel's contents' height and pinned header height from the latest layout/selection update.
+    panel_content: i32,
+    panel_pinned: i32,
 }
 
 impl ModsScreen {
@@ -317,10 +335,9 @@ impl ModsScreen {
                 description: installed.description.clone(),
                 icon: has_icon.then_some(key),
                 index: Some(index),
-                config: installed
-                    .native
-                    .as_ref()
-                    .is_some_and(|page| !page.settings.is_empty()),
+                config: installed.native.as_ref().is_some_and(|page| {
+                    (page.own_screen && mods.is_on(index)) || !page.settings.is_empty()
+                }),
                 status,
                 note,
             });
@@ -341,8 +358,8 @@ impl ModsScreen {
             list: Scroll::default(),
             list_focused: false,
             panel: Scroll::default(),
-            panel_content: Cell::new(0),
-            panel_pinned: Cell::new(0),
+            panel_content: 0,
+            panel_pinned: 0,
         };
         screen.place();
         screen.refresh();
@@ -351,12 +368,18 @@ impl ModsScreen {
 
     fn geo(&self) -> Geo {
         let content = (self.height - HEADER_H - FOOTER_H).max(0);
-        let left = ((self.width - TOTAL_W) / 2).max(0);
+        // The panel takes what the list leaves, up to its widest; the pair is centred.
+        let pad = FRAME_PAD + INSET;
+        let room = self.width - 2 * GAP - SIDEBAR_W - GAP - 2 * pad;
+        let panel_w = room.clamp(PANEL_MIN, PANEL_MAX);
+        let frame_w = panel_w + 2 * pad;
+        let left = ((self.width - (SIDEBAR_W + GAP + frame_w)) / 2).max(GAP);
         let top = HEADER_H - FRAME_PAD;
-        let panel_x = left + SIDEBAR_W - 3;
+        let frame_x = left + SIDEBAR_W + GAP;
+        let panel_x = frame_x + pad;
         let view = (content - BUTTONS_H).max(0);
-        let button_w = PANEL_W / 3 - 1;
-        let gap = (PANEL_W + 2 * FRAME_PAD - 3 * button_w) / 4;
+        let gap = 2;
+        let button_w = (frame_w - 4 * gap) / 3;
         let button_y = HEADER_H + view + (BUTTONS_H - CONTROL_H);
         let footer_w = ((self.width - 4) / 2).clamp(1, 150);
         let footer_x = (self.width - (2 * footer_w + 4)) / 2;
@@ -370,10 +393,11 @@ impl ModsScreen {
                 SIDEBAR_W,
                 (content - CONTROL_H - 5).max(0),
             ],
-            panel: [panel_x, HEADER_H, PANEL_W, view],
+            panel: [panel_x, HEADER_H, panel_w, view],
+            frame: [frame_x, top, frame_w, view + 2 * FRAME_PAD],
             buttons: [0, 1, 2].map(|i| {
                 [
-                    panel_x - FRAME_PAD + gap + i * (button_w + gap),
+                    frame_x + gap + i * (button_w + gap),
                     button_y,
                     button_w,
                     CONTROL_H,
@@ -392,17 +416,37 @@ impl ModsScreen {
             self.search.height,
         ) = (x, y, w, h);
     }
-    pub fn resize(&mut self, width: i32, height: i32) {
+    pub fn resize(&mut self, m: &Measure, width: i32, height: i32) {
         (self.width, self.height) = (width, height);
         self.place();
+        self.update_panel_metrics(m);
         self.clamp_scrolls();
     }
     fn list_content(&self) -> i32 {
         self.shown.len() as i32 * ROW_H + 4
     }
+    fn apply_panel_metrics(&mut self, content: i32, pinned: i32, view: i32) {
+        self.panel_content = content;
+        self.panel_pinned = pinned;
+        self.panel.set(self.panel.amount, content, view);
+    }
+    /// Recompute the selected mod's panel content/pinned heights and clamp the panel scroll.
+    pub fn update_panel_metrics(&mut self, m: &Measure) {
+        let view = self.geo().panel[3];
+        if let Some(e) = self.current() {
+            let (_, content, _, pinned) = self.panel_items(m, e);
+            self.apply_panel_metrics(content, pinned, view);
+        } else {
+            self.apply_panel_metrics(0, 0, view);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn panel_state(&self) -> (i32, i32, f64) {
+        (self.panel_content, self.panel_pinned, self.panel.amount)
+    }
     fn clamp_scrolls(&mut self) {
         let g = self.geo();
-        let (list, panel) = (self.list_content(), self.panel_content.get());
+        let (list, panel) = (self.list_content(), self.panel_content);
         self.list.set(self.list.amount, list, g.list[3]);
         self.panel.set(self.panel.amount, panel, g.panel[3]);
     }
@@ -437,7 +481,7 @@ impl ModsScreen {
         self.entries.get(self.selected?)
     }
     /// The up and down keys: the previous or next mod in the list.
-    pub fn step(&mut self, delta: i32) {
+    pub fn step(&mut self, m: &Measure, delta: i32) {
         let Some(last) = self.shown.len().checked_sub(1) else {
             return;
         };
@@ -450,6 +494,7 @@ impl ModsScreen {
             None => last,
         };
         self.select(self.shown[next]);
+        self.update_panel_metrics(m);
         let view = self.geo().list[3];
         let content = self.list_content();
         let (top, bottom) = (next as i32 * ROW_H, (next as i32 + 1) * ROW_H + 4);
@@ -464,16 +509,21 @@ impl ModsScreen {
     pub fn search_focused(&self) -> bool {
         self.search.focused
     }
+    pub fn blur_search(&mut self) {
+        self.search.focused = false;
+    }
     /// Typed text, when the search box has the focus.
     pub fn type_text(&mut self, m: &Measure, s: &str) {
         if self.search.focused && self.search.insert_text(m, s) {
             self.refresh();
+            self.update_panel_metrics(m);
         }
     }
     /// Backspace in the search box.
     pub fn erase(&mut self, m: &Measure, count: isize) {
         if self.search.focused && self.search.delete_chars(m, -count) {
             self.refresh();
+            self.update_panel_metrics(m);
         }
     }
     /// Ctrl+A/C/V/X in the search box; false when it does not have the focus.
@@ -488,6 +538,7 @@ impl ModsScreen {
         }
         if self.search.shortcut(m, shortcut, clipboard) {
             self.refresh();
+            self.update_panel_metrics(m);
         }
         true
     }
@@ -654,12 +705,12 @@ impl ModsScreen {
     }
     /// The panel's items for the selected mod, narrower by the scrollbar when they need one.
     fn panel_items(&self, m: &Measure, e: &Entry) -> (Vec<Placed>, i32, i32, i32) {
-        let view = self.geo().panel[3];
-        let (items, content, pinned) = self.items(m, e, PANEL_W);
+        let [_, _, panel_w, view] = self.geo().panel;
+        let (items, content, pinned) = self.items(m, e, panel_w);
         if content <= view {
-            return (items, content, PANEL_W, pinned);
+            return (items, content, panel_w, pinned);
         }
-        let width = PANEL_W - SCROLLBAR_W;
+        let width = panel_w - SCROLLBAR_W;
         let (items, content, pinned) = self.items(m, e, width);
         // Keep at least three body lines and a third of the view useful.
         // Otherwise the whole pane scrolls, including an unusually tall status.
@@ -673,31 +724,71 @@ impl ModsScreen {
     }
 
     /// A left click: what it asks of the game, and whether it sounds as a button.
+    pub fn cancel_drag(&mut self) {
+        self.list.held = None;
+        self.panel.held = None;
+    }
+
     pub fn click(&mut self, m: &Measure, x: f64, y: f64) -> (Action, bool) {
+        let (action, sound, _) = self.click_with_outcome(m, x, y);
+        (action, sound)
+    }
+
+    pub(crate) fn click_with_outcome(
+        &mut self,
+        m: &Measure,
+        x: f64,
+        y: f64,
+    ) -> (Action, bool, bool) {
         self.place();
         let g = self.geo();
+        let footer_labels = [tr("sunrise.mods.open_folder"), tr("gui.back")];
         for (i, r) in g.footer.into_iter().enumerate() {
-            if hit(r, x, y) {
+            if hit(r, x, y)
+                && crate::widgets::matches_selected_engine_widget(
+                    crate::widgets::WidgetBucket::Button,
+                    Some(&footer_labels[i]),
+                    None,
+                    0,
+                )
+            {
                 self.search.focused = false;
                 let action = if i == 0 {
                     Action::OpenFolder
                 } else {
                     Action::Back
                 };
-                return (action, true);
+                return (action, true, true);
             }
         }
-        if hit(g.search, x, y) {
+        if hit(g.search, x, y)
+            && crate::widgets::matches_selected_engine_widget(
+                crate::widgets::WidgetBucket::Field,
+                None,
+                None,
+                0,
+            )
+        {
             self.search.focused = true;
             self.list_focused = false;
             self.search.click(m, x, false, false);
-            return (Action::None, false);
+            return (Action::None, false, true);
         }
         self.search.focused = false;
-        if hit(g.sort, x, y) {
+        let sort_name = if self.descending { "z_to_a" } else { "a_to_z" };
+        let sort_label = tr(&format!("sunrise.mods.screen.sort.{sort_name}"));
+        if hit(g.sort, x, y)
+            && crate::widgets::matches_selected_engine_widget(
+                crate::widgets::WidgetBucket::Button,
+                Some(&sort_label),
+                None,
+                0,
+            )
+        {
             self.descending = !self.descending;
             self.refresh();
-            return (Action::None, true);
+            self.update_panel_metrics(m);
+            return (Action::None, true, true);
         }
         let [lx, ly, lw, lh] = g.list;
         if hit(g.list, x, y) {
@@ -706,7 +797,7 @@ impl ModsScreen {
             let scrollable = Scroll::max(content, lh) > 0;
             if scrollable && x >= f64::from(lx + lw - SCROLLBAR_W) {
                 self.list.held = Some(y);
-                return (Action::None, false);
+                return (Action::None, false, true);
             }
             let row_w = lw - 6 - if scrollable { SCROLLBAR_W } else { 0 };
             if (f64::from(lx + 3)..f64::from(lx + 3 + row_w)).contains(&x) {
@@ -715,12 +806,13 @@ impl ModsScreen {
                     && let Some(&entry) = self.shown.get((below / f64::from(ROW_H)) as usize)
                 {
                     self.select(entry);
+                    self.update_panel_metrics(m);
                 }
             }
-            return (Action::None, false);
+            return (Action::None, false, true);
         }
         let Some(e) = self.current() else {
-            return (Action::None, false);
+            return (Action::None, false, false);
         };
         for (i, r) in g.buttons.into_iter().enumerate() {
             if !hit(r, x, y) {
@@ -735,22 +827,22 @@ impl ModsScreen {
                     _ => Action::None,
                 },
             };
-            return (action.clone(), action != Action::None);
+            let active = action != Action::None;
+            return (action, active, active);
         }
-        if !hit(g.panel, x, y) {
-            return (Action::None, false);
+        let in_text = hit(g.panel, x, y);
+        if !in_text && !hit(g.panel_track(0), x, y) {
+            return (Action::None, false, false);
         }
-        let e = e.clone();
-        let (items, content, _, pinned) = self.panel_items(m, &e);
-        self.panel_content.set(content);
-        self.panel_pinned.set(pinned);
+        let (items, content, _, pinned) = self.panel_items(m, e);
         let view = g.panel[3];
-        if Scroll::max(content, view) > 0
-            && y >= f64::from(g.panel[1] + pinned)
-            && x >= f64::from(g.panel[0] + PANEL_W + FRAME_PAD - SCROLLBAR_W)
-        {
+        self.apply_panel_metrics(content, pinned, view);
+        if Scroll::max(content, view) > 0 && hit(g.panel_track(pinned), x, y) {
             self.panel.held = Some(y);
-            return (Action::None, false);
+            return (Action::None, false, true);
+        }
+        if !in_text {
+            return (Action::None, false, false);
         }
         for placed in &items {
             let fixed = placed.y < pinned;
@@ -763,7 +855,7 @@ impl ModsScreen {
                 Kind::Subtitle(pieces) => {
                     for piece in pieces {
                         if hit(row(piece.x, piece.w), x, y) {
-                            return (Action::Copy(piece.copy.clone()), false);
+                            return (Action::Copy(piece.copy.clone()), false, true);
                         }
                     }
                 }
@@ -772,50 +864,46 @@ impl ModsScreen {
                     link: Some(url),
                     ..
                 } if hit(row(0, *width), x, y) => {
-                    return (Action::Link(url.clone()), false);
+                    return (Action::Link(url.clone()), false, true);
                 }
                 _ => {}
             }
         }
-        (Action::None, false)
+        (Action::None, false, false)
     }
     /// The pointer moved with the button held: a held scrollbar follows it.
-    pub fn drag(&mut self, y: f64) {
+    pub fn drag(&mut self, y: f64) -> bool {
         let g = self.geo();
         let content = self.list_content();
-        self.list.drag(y, g.list[1], content, g.list[3]);
-        let pinned = self.panel_pinned.get();
+        if self.list.drag(y, g.list[1], content, g.list[3]) {
+            return true;
+        }
+        let pinned = self.panel_pinned;
         self.panel.drag(
             y,
             g.panel[1] + pinned,
-            self.panel_content.get() - pinned,
+            self.panel_content - pinned,
             g.panel[3] - pinned,
-        );
+        )
     }
-    pub fn release(&mut self) {
-        self.list.held = None;
-        self.panel.held = None;
+    pub fn release(&mut self) -> bool {
+        self.list.held.take().is_some() | self.panel.held.take().is_some()
     }
     /// The mouse wheel over the list or the panel.
-    pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
+    pub fn scroll(&mut self, x: f64, y: f64, amount: f64) -> bool {
         let g = self.geo();
         if hit(g.list, x, y) {
             let content = self.list_content();
             self.list
                 .set(self.list.amount - amount * WHEEL_STEP, content, g.list[3]);
-        } else if hit(
-            [
-                g.panel[0] - FRAME_PAD,
-                g.panel[1],
-                PANEL_W + 2 * FRAME_PAD,
-                g.panel[3],
-            ],
-            x,
-            y,
-        ) {
-            let content = self.panel_content.get();
+            true
+        } else if hit([g.frame[0], g.panel[1], g.frame[2], g.panel[3]], x, y) {
+            let content = self.panel_content;
             self.panel
                 .set(self.panel.amount - amount * WHEEL_STEP, content, g.panel[3]);
+            true
+        } else {
+            false
         }
     }
 
@@ -868,38 +956,36 @@ impl ModsScreen {
         if sort_hover {
             tooltip = Some(tr(&format!("{name}.hover")));
         }
-        // The info panel's frame, under the list so the list's scrollbar stays on top where
-        // the two overlap.
-        let [px, py, _, view] = g.panel;
-        // `BackgroundWithPipingWidget`: the list's background and separators, with the frame's
-        // 2 px inset on every side for the separators and the scrolling contents between them.
-        let frame_w = PANEL_W + 2 * FRAME_PAD;
+        // The info panel's frame, beside the list: `BackgroundWithPipingWidget`, the list's
+        // background between two separators, 2 px beyond the scrolling contents above and below.
+        let [px, py, panel_w, view] = g.panel;
+        let [fx, fy, frame_w, frame_h] = g.frame;
         d::blit(
             &mut out,
             &format!("textures/gui/{prefix}menu_list_background.png"),
-            px - FRAME_PAD,
-            py - FRAME_PAD,
+            fx,
+            fy,
             (0.0, 0.0),
             frame_w,
-            view + 2 * FRAME_PAD,
+            frame_h,
             [32, 32],
         );
-        separator_at(&mut out, "header", px - FRAME_PAD, py - FRAME_PAD, frame_w);
-        separator_at(&mut out, "footer", px - FRAME_PAD, py + view, frame_w);
+        separator_at(&mut out, "header", fx, fy, frame_w);
+        separator_at(&mut out, "footer", fx, py + view, frame_w);
 
         self.draw_list(&mut out, m, &g);
 
         // The info panel's contents.
-        let selected = self.current();
-        if let Some(e) = selected {
+        if let Some(e) = self.current() {
             let (items, content, width, pinned) = self.panel_items(m, e);
-            self.panel_content.set(content);
-            self.panel_pinned.set(pinned);
-            let scroll = self.panel.amount.min(f64::from(Scroll::max(content, view))) as i32;
+            let scroll = self
+                .panel
+                .amount
+                .clamp(0.0, f64::from(Scroll::max(content, view))) as i32;
             out.push(Draw::Scissor {
-                x0: px - FRAME_PAD,
+                x0: fx,
                 y0: py,
-                x1: px + PANEL_W + FRAME_PAD,
+                x1: fx + frame_w,
                 y1: py + pinned.min(view),
             });
             let mut body = false;
@@ -907,9 +993,9 @@ impl ModsScreen {
                 if !body && placed.y >= pinned {
                     out.push(Draw::NoScissor);
                     out.push(Draw::Scissor {
-                        x0: px - FRAME_PAD,
+                        x0: fx,
                         y0: py + pinned.min(view),
-                        x1: px + PANEL_W + FRAME_PAD,
+                        x1: fx + frame_w,
                         y1: py + view,
                     });
                     body = true;
@@ -917,7 +1003,7 @@ impl ModsScreen {
                 let y = py + placed.y - if body { scroll } else { 0 };
                 match &placed.kind {
                     Kind::Image { texture, size } => {
-                        let x = px + (PANEL_W - size) / 2;
+                        let x = px + (panel_w - size) / 2;
                         d::blit(
                             &mut out,
                             texture,
@@ -982,15 +1068,19 @@ impl ModsScreen {
                 }
             }
             out.push(Draw::NoScissor);
-            self.panel.draw(
-                &mut out,
-                px + PANEL_W + FRAME_PAD - SCROLLBAR_W,
-                py + pinned,
-                content - pinned,
-                view - pinned,
-            );
+            let panel_max = Scroll::max(content, view);
+            if panel_max > 0 {
+                crate::widgets::scroll_area(
+                    [fx as f32, py as f32, frame_w as f32, view as f32],
+                    self.panel.amount as f32,
+                    panel_max as f32,
+                );
+            }
+            let [track_x, track_y, _, track_h] = g.panel_track(pinned);
+            self.panel
+                .draw(&mut out, track_x, track_y, content - pinned, track_h);
         }
-        let e = selected;
+        let e = self.current();
         let enabled = [
             e.is_some_and(|e| e.homepage.is_some()),
             e.is_some_and(|e| e.issues.is_some()),
@@ -1017,16 +1107,9 @@ impl ModsScreen {
 
         // The footer.
         let labels = [tr("sunrise.mods.open_folder"), tr("gui.back")];
-        for (i, (r, label)) in g.footer.into_iter().zip(&labels).enumerate() {
+        for (r, label) in g.footer.into_iter().zip(&labels) {
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
             crate::widgets::widget_cursor(hover, true);
-            if i == 1 {
-                crate::widgets::declare_action(
-                    crate::widgets::Action::Back,
-                    [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
-                    true,
-                );
-            }
             d::button(
                 &mut out, m, label, r[0], r[1], r[2], r[3], true, hover, now_ms,
             );
@@ -1062,8 +1145,8 @@ impl ModsScreen {
         let scrollable = Scroll::max(content, h) > 0;
         let row_w = w - 6 - if scrollable { SCROLLBAR_W } else { 0 };
         let left = x + 3;
-        for (position, &i) in self.shown.iter().enumerate() {
-            let top = y + 2 - amount + position as i32 * ROW_H;
+        for (row, &i) in self.shown.iter().enumerate() {
+            let top = y + 2 + row as i32 * ROW_H - amount;
             if top + ROW_H < y || top > y + h {
                 continue;
             }
@@ -1087,20 +1170,19 @@ impl ModsScreen {
                 text_left += ICON + 4;
             }
             let room = row_w - (text_left - cx) - 4;
-            if room <= 0 {
-                continue;
-            }
-            d::string_widget(
-                out,
-                m,
-                &Text::literal(e.name.clone()),
-                text_left,
-                cy + 4,
-                room,
-            );
-            if !e.version.is_empty() {
-                let version = Text::colored(e.version.clone(), d::GRAY);
-                d::string_widget(out, m, &version, text_left, cy + 4 + 9, room);
+            if room > 0 {
+                d::string_widget(
+                    out,
+                    m,
+                    &Text::literal(e.name.clone()),
+                    text_left,
+                    cy + 4,
+                    room,
+                );
+                if !e.version.is_empty() {
+                    let version = Text::colored(e.version.clone(), d::GRAY);
+                    d::string_widget(out, m, &version, text_left, cy + 4 + 9, room);
+                }
             }
         }
         out.push(Draw::NoScissor);
@@ -1124,60 +1206,22 @@ impl ModsScreen {
             2,
             [32, 2],
         );
+        let list_max = Scroll::max(content, h);
+        if list_max > 0 {
+            crate::widgets::scroll_area(
+                [x as f32, y as f32, w as f32, h as f32],
+                self.list.amount as f32,
+                list_max as f32,
+            );
+        }
         self.list.draw(out, x + w - SCROLLBAR_W, y, content, h);
     }
-}
-
-/// The atlas sprite of the main menu's Mods button, as the icons beside it are named.
-pub const ICON_SPRITE: &str = "gui/sprites/icon/mods";
-/// A cube, drawn in three greys for its top and two sides: `#` light, `o` middle, `x` dark.
-const ICON_ART: [&str; 15] = [
-    ".......#.......",
-    ".....#####.....",
-    "...#########...",
-    ".#############.",
-    "...#########...",
-    ".....#####.....",
-    ".......#.......",
-    ".oooooo#xxxxxx.",
-    ".oooooo#xxxxxx.",
-    ".oooooo#xxxxxx.",
-    ".oooooo#xxxxxx.",
-    "..ooooo#xxxxx..",
-    "...oooo#xxxx...",
-    ".....oo#xx.....",
-    ".......#.......",
-];
-
-/// The Mods button's icon for the atlas: `(sprite, width, height, RGBA texels)`.
-pub fn icon_image() -> (String, u32, u32, Vec<u8>) {
-    let pixels = ICON_ART
-        .iter()
-        .flat_map(|row| row.chars())
-        .flat_map(|c| match c {
-            '#' => [255, 255, 255, 255],
-            'o' => [176, 176, 176, 255],
-            'x' => [112, 112, 112, 255],
-            _ => [0, 0, 0, 0],
-        })
-        .collect();
-    (ICON_SPRITE.to_owned(), 15, 15, pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mod_list::{Installed, ModInfo, NativePage};
-
-    #[test]
-    fn the_mods_icon_is_a_fifteen_pixel_square_with_a_clear_corner() {
-        assert!(ICON_ART.iter().all(|row| row.chars().count() == 15));
-        let (name, w, h, pixels) = icon_image();
-        assert_eq!((name.as_str(), w, h), (ICON_SPRITE, 15, 15));
-        assert_eq!(pixels.len(), 15 * 15 * 4);
-        assert_eq!(pixels[3], 0, "the corner is clear");
-        assert_eq!(pixels[(7 * 4) + 3], 255, "the cube's top point is drawn");
-    }
 
     fn atlas() -> HudAtlas {
         HudAtlas::build(&sunrise_assets::resource_source::ResourceSource::directory(
@@ -1269,6 +1313,8 @@ mod tests {
                 label: "Open".into(),
                 tooltip: None,
                 value: crate::mod_list::NativeSettingValue::Toggle(true),
+                category: None,
+                visible_when: None,
             }],
             ..NativePage::default()
         };
@@ -1410,20 +1456,22 @@ mod tests {
 
     #[test]
     fn the_arrow_keys_walk_the_list_and_scroll_it() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
         let list: Vec<_> = (0..20)
             .map(|i| installed(&format!("m{i:02}"), &format!("Mod {i:02}"), None))
             .collect();
         let mut screen = ModsScreen::new(427, 240, false, &mods(&list));
-        screen.step(1);
+        screen.step(&m, 1);
         assert_eq!(screen.current().map(|e| e.name.as_str()), Some("Minecraft"));
         for _ in 0..21 {
-            screen.step(1);
+            screen.step(&m, 1);
         }
         assert_eq!(screen.current().map(|e| e.name.as_str()), Some("Mod 19"));
         assert!(screen.list.amount > 0.0);
-        screen.step(1);
+        screen.step(&m, 1);
         assert_eq!(screen.current().map(|e| e.name.as_str()), Some("Mod 19"));
-        screen.step(-30);
+        screen.step(&m, -30);
         assert_eq!(screen.current().map(|e| e.name.as_str()), Some("Minecraft"));
         assert_eq!(screen.list.amount, 0.0);
     }
@@ -1542,6 +1590,7 @@ mod tests {
                         .position(|entry| entry.id == "warns")
                         .unwrap(),
                 );
+                screen.update_panel_metrics(&m);
                 let [px, py, _, view] = screen.geo().panel;
                 let at = |draws: &[Draw], expected: &str| {
                     draws.iter().find_map(|draw| match draw {
@@ -1552,7 +1601,7 @@ mod tests {
                     })
                 };
                 let before = screen.draw(&m, (0, 0), 0, 0);
-                assert!(screen.panel_content.get() > view);
+                assert!(screen.panel_content > view);
                 screen.scroll(f64::from(px + 20), f64::from(py + view - 1), -100.0);
                 assert!(screen.panel.amount > 0.0);
                 let after = screen.draw(&m, (0, 0), 0, 0);
@@ -1573,6 +1622,91 @@ mod tests {
         });
     }
 
+    fn sprite_rect(draws: &[Draw], name: &str) -> [i32; 4] {
+        draws
+            .iter()
+            .find_map(|draw| match draw {
+                Draw::Sprite {
+                    sprite, x, y, w, h, ..
+                } if sprite == name => Some([*x, *y, *w, *h]),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing sprite {name}"))
+    }
+
+    #[test]
+    fn every_painted_panel_scrollbar_pixel_can_start_a_drag() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let (mut row, info) = installed("long", "Long", None);
+        row.description = "A long description. ".repeat(80);
+        let mut screen = ModsScreen::with_rows(427, 240, false, &mods(&[(row, info)]), &[]);
+        screen.select(1);
+        let draws = screen.draw(&m, (0, 0), 0, 0);
+        let [x, y, width, _] = sprite_rect(&draws, "widget/scroller_background");
+        let thumb_y = sprite_rect(&draws, "widget/scroller")[1];
+        assert_eq!(width, 6);
+        for px in x..x + width {
+            let mut screen = screen.clone();
+            screen.click(&m, f64::from(px), f64::from(y + 1));
+            screen.drag(f64::from(y + 12));
+            let after = screen.draw(&m, (0, 0), 0, 0);
+            assert!(
+                sprite_rect(&after, "widget/scroller")[1] > thumb_y,
+                "x = {px}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wider_panel_clamps_the_thumb_and_license_click_to_the_rewrapped_text() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let (mut row, mut info) = installed("long", "Long", None);
+        row.description.clear();
+        info.authors.clear();
+        info.license = "MIT".into();
+        info.license_url = Some("https://example.org/LICENSE".into());
+        info.warnings = vec![("test.long".into(), vec!["A warning sentence. ".repeat(80)])];
+        let language = crate::lang::Language::of(
+            "en_us",
+            [
+                ("test.long".to_owned(), "%s".to_owned()),
+                (
+                    "sunrise.mods.screen.license".to_owned(),
+                    "License: %s".to_owned(),
+                ),
+            ],
+        );
+        crate::lang::scoped(language, || {
+            let mut screen = ModsScreen::with_rows(320, 240, false, &mods(&[(row, info)]), &[]);
+            screen.select(1);
+            screen.update_panel_metrics(&m);
+            screen.draw(&m, (0, 0), 0, 0);
+            // Scroll the narrow pane to the end, then rewrap the text without repainting yet.
+            screen.scroll(180.0, 100.0, -10_000.0);
+            screen.resize(&m, 640, 240);
+            let draws = screen.clone().draw(&m, (0, 0), 0, 0);
+            let [_, track_y, _, track_h] = sprite_rect(&draws, "widget/scroller_background");
+            let [_, thumb_y, _, thumb_h] = sprite_rect(&draws, "widget/scroller");
+            assert_eq!(thumb_y + thumb_h, track_y + track_h);
+            let (x, y) = draws
+                .iter()
+                .find_map(|draw| match draw {
+                    Draw::Text { text, x, y, .. } if text.plain() == "License: MIT" => {
+                        Some((*x, *y))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(y >= track_y && y + 9 <= track_y + track_h);
+            assert_eq!(
+                screen.click(&m, f64::from(x + 1), f64::from(y + 1)).0,
+                Action::Link("https://example.org/LICENSE".into())
+            );
+        });
+    }
+
     #[test]
     fn a_tall_failure_status_leaves_the_whole_small_pane_scrollable() {
         let atlas = atlas();
@@ -1585,19 +1719,20 @@ mod tests {
         )];
         let mut screen = ModsScreen::new(427, 100, false, &mods(&[(row, info)]));
         screen.select(0);
+        screen.update_panel_metrics(&m);
         screen.draw(&m, (0, 0), 0, 0);
-        assert_eq!(screen.panel_pinned.get(), 0);
-        assert!(screen.panel_content.get() > screen.geo().panel[3]);
+        assert_eq!(screen.panel_pinned, 0);
+        assert!(screen.panel_content > screen.geo().panel[3]);
     }
 
-    /// `BackgroundWithPipingWidget`: the info panel is framed like the list, 2 px beyond its
-    /// 250 px contents on every side, with the list's background between two separators.
+    /// `BackgroundWithPipingWidget`: the info panel is framed like the list, with the list's
+    /// background between two separators. Literal rectangles at 427 px wide: the list from
+    /// x = 6, 6 px of room, then a 259 px frame whose text starts 6 px inside it.
     #[test]
     fn the_info_panel_has_the_lists_background_and_separators() {
         let atlas = atlas();
         let m = Measure(&atlas.font);
         let screen = ModsScreen::new(427, 240, false, &ModList::default());
-        let [px, py, _, view] = screen.geo().panel;
         let draws = screen.draw(&m, (0, 0), 0, 0);
         let blit = |texture: &str, x: i32, y: i32, w: i32, h: i32| {
             draws.iter().any(|call| {
@@ -1605,46 +1740,83 @@ mod tests {
                     if t == texture && (*bx, *by, *bw, *bh) == (x, y, w, h))
             })
         };
+        // 240 - 8 - 38 = 194 of content, less the 26 px button row: a 168 px view.
+        assert_eq!(screen.geo().panel, [168, 8, 247, 168]);
         assert!(blit(
             "textures/gui/menu_list_background.png",
-            px - 2,
-            py - 2,
-            254,
-            view + 4
+            162,
+            6,
+            259,
+            172
         ));
-        assert!(blit(
-            "textures/gui/header_separator.png",
-            px - 2,
-            py - 2,
-            254,
-            2
-        ));
-        assert!(blit(
-            "textures/gui/footer_separator.png",
-            px - 2,
-            py + view,
-            254,
-            2
-        ));
+        assert!(blit("textures/gui/header_separator.png", 162, 6, 259, 2));
+        assert!(blit("textures/gui/footer_separator.png", 162, 176, 259, 2));
     }
 
-    /// The panel's frame reaches 5 px into the list's scrollbar at 427 px wide, so it is drawn
-    /// first and the list, scrollbar included, goes over it.
+    /// The list and the panel sit side by side with room between them on every width the
+    /// screen meets, the panel narrowing instead of running into the list or off the screen.
     #[test]
-    fn the_panel_frame_is_drawn_under_the_list() {
+    fn the_panel_never_overlaps_the_list() {
+        for width in [320, 397, 427, 640, 854, 1280] {
+            let g = ModsScreen::new(width, 240, false, &ModList::default()).geo();
+            let list_right = g.list[0] + g.list[2];
+            let [fx, _, fw, _] = g.frame;
+            assert!(g.list[0] >= 6, "{width}: list at {}", g.list[0]);
+            assert!(
+                fx >= list_right + 6,
+                "{width}: frame at {fx}, list ends at {list_right}"
+            );
+            assert!(
+                g.panel[0] >= fx + 6,
+                "{width}: text at {}, frame at {fx}",
+                g.panel[0]
+            );
+            assert!(
+                g.panel[0] + g.panel[2] <= fx + fw - 6,
+                "{width}: text runs to the frame"
+            );
+            assert!(fx + fw <= width, "{width}: frame ends at {}", fx + fw);
+            for b in g.buttons {
+                assert!(
+                    b[0] >= fx && b[0] + b[2] <= fx + fw,
+                    "{width}: button {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_mod_is_an_ordinary_flat_row_with_its_config_page() {
         let atlas = atlas();
         let m = Measure(&atlas.font);
-        let screen = ModsScreen::new(427, 240, false, &ModList::default());
-        let [px, _, _, _] = screen.geo().panel;
-        let [lx, ..] = screen.geo().list;
-        let draws = screen.draw(&m, (0, 0), 0, 0);
-        let background_at = |x: i32| {
-            draws.iter().position(|call| {
-                matches!(call, Draw::Blit { texture, x: bx, .. }
-                    if texture == "textures/gui/menu_list_background.png" && *bx == x)
-            })
+        let (user_row, user_info) = installed("zoom", "Zoom", None);
+        let page = NativePage {
+            settings: vec![crate::mod_list::NativeSetting {
+                key: "enabled".into(),
+                label: "Enabled".into(),
+                tooltip: None,
+                value: crate::mod_list::NativeSettingValue::Toggle(true),
+                category: None,
+                visible_when: None,
+            }],
+            own_screen: true,
+            ..NativePage::default()
         };
-        let (frame, list) = (background_at(px - 2).unwrap(), background_at(lx).unwrap());
-        assert!(frame < list, "frame at {frame}, list at {list}");
+        let (built_row, mut built_info) = installed("sunrise_probe", "Alpha Probe", Some(page));
+        built_info.builtin = true;
+        let list = mods(&[(user_row, user_info), (built_row, built_info)]);
+        assert_eq!(list.title_count(), 1);
+        let mut screen = ModsScreen::with_rows(427, 240, false, &list, &[]);
+        // Flat NeoForge-style sort: built-in entries sort alphabetically with ordinary rows.
+        assert_eq!(names(&screen), ["Alpha Probe", "Minecraft", "Zoom"]);
+        let g = screen.geo();
+        let first_y = g.list[1] + 2 + ROW_H / 2;
+        screen.click(&m, f64::from(g.list[0] + 20), f64::from(first_y));
+        assert_eq!(
+            screen.current().map(|e| e.id.as_str()),
+            Some("sunrise_probe")
+        );
+        let (cx, cy) = centre(g.buttons[2]);
+        assert_eq!(screen.click(&m, cx, cy), (Action::Config(1), true));
     }
 }

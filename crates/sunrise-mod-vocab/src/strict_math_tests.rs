@@ -37,7 +37,7 @@ pub(super) fn strict_math_literal_bits_on_every_target() {
         assert_eq!(hypot(f64::from_bits(x), f64::from_bits(y)).to_bits(), bits);
     }
     // Obtained once from the existing jmath implementations; cross-checked
-    // with Java 25 StrictMath. These literal expectations also run on wasm.
+    // with Java 25 StrictMath.
     for (f, bits) in [
         (
             atan as fn(f64) -> f64,
@@ -54,7 +54,6 @@ pub(super) fn strict_math_literal_bits_on_every_target() {
     assert_eq!(atan2(1.0, -1.0).to_bits(), 0x4002d97c7f3321d2);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn java_math_matches_native_engine_paths() {
     use crate::java_math as api;
@@ -87,4 +86,18 @@ fn java_math_matches_native_engine_paths() {
     }
     assert_eq!(api::round(-2.5), engine::round(-2.5));
     assert_eq!(api::round_f32(-2.5), engine::round_f32(-2.5));
+}
+
+#[test]
+fn mth_trig_has_vanillas_table_values() {
+    use crate::mth;
+    // Mth.DEG_TO_RAD and Mth.RAD_TO_DEG are float arithmetic on (float) Math.PI, which is not the
+    // float cast of the double quotient for 180 / PI: the constants vanilla's source states.
+    assert_eq!(mth::DEG_TO_RAD, 0.017_453_292_f32);
+    assert_eq!(mth::RAD_TO_DEG, 57.295_776_f32);
+    // Mth.sin(a) is SIN[(int) (a * 10430.378f) & 65535]: whole quarter turns land on exact entries.
+    assert_eq!(mth::sin(0.0), 0.0);
+    assert_eq!(mth::sin(std::f64::consts::FRAC_PI_2), 1.0);
+    assert_eq!(mth::cos(0.0), 1.0);
+    assert_eq!(mth::sin(-std::f64::consts::FRAC_PI_2), -1.0);
 }

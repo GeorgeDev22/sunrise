@@ -7,35 +7,35 @@ pub trait DrawClientHost {
     /// Side: client.
     /// Fluid `fluid`'s name as the lang names it (`fluid_type.<mod>.<name>`, vanilla's by its block),
     /// else its path in words.
-    #[access(ClientSetup)]
     fn fluid_name(&self, fluid: &str) -> String;
     /// Side: client.
     /// Entity model layer `layer` baked into its `ModelPart` tree, each part
     /// at its pose, as `EntityModelSet.bakeLayer` bakes it: one a native mod
-    /// registered (`register_layer_definitions`), or vanilla's, by the name
-    /// `entity-models.json` gives it (`minecraft:zombie#main`,
-    /// `minecraft:player#main`). The tree is the caller's own copy: bake it
-    /// once, as a renderer does, and set its parts' poses each frame. None
-    /// for a layer neither has. A vanilla layer no mob has (a player's, a
-    /// chest's) is read from the resources each call, so slow. API
-    /// @API:model_layers@.
-    #[access(ClientSetup)]
+    /// registered (`register_layer_definitions`), or a prepared vanilla definition by its
+    /// `entity-models.json` name (`minecraft:zombie#main`,
+    /// `minecraft:player#main`). Layers are indexed once per client resource
+    /// load and reload rather than read from disk on each call. The tree is
+    /// the caller's own copy: bake it once, as a renderer does, and reuse it
+    /// while setting its parts' poses each frame. None for a layer neither
+    /// has. API @API:model_layers@.
     fn bake_layer(&self, layer: &str) -> Option<ModelPart>;
 }
-/// What the HUD, screen and tooltip hooks draw with, in GUI pixels: one per hook call.
+/// Drawing surface lent to a HUD, screen or tooltip hook. Coordinates are in logical GUI pixels.
+/// Use [`Self::with_scissor`] to clip the full context, including widgets and scenes, or
+/// [`Self::draw_gui`] to draw a checked group of primitives with a scoped pose and scissor.
 pub trait DrawContext {
     /// The GUI's size in GUI pixels, width then height.
     fn size(&self) -> [f32; 2] {
         unimplemented!("DrawContext::size")
     }
     /// Item `item`'s icon drawn with model `model` (`minecraft:paper` as
-    /// `mymod:wheel_icon`, an `item_model` of a content mod's), as `native_item`
+    /// `mymod:wheel_icon`, an `item_model` of a content mod's), as [`Self::item`]
     /// draws one; false for an unknown item.
     fn item_model(&mut self, item: ItemKey, model: &str, at: [f32; 2], size: f32) -> bool {
         unimplemented!("DrawContext::item_model")
     }
     /// A quad of corners `points` (in order round it) in GUI pixels, `argb`:
-    /// a wedge, a slanted bar, what `native_fill`'s rectangles can't draw.
+    /// a wedge, a slanted bar, or another shape that [`Self::fill`] can't draw.
     fn quad(&mut self, points: [[f32; 2]; 4], argb: u32) {
         unimplemented!("DrawContext::quad")
     }
@@ -43,18 +43,19 @@ pub trait DrawContext {
     fn fill(&mut self, rect: [f32; 4], argb: u32) {
         unimplemented!("DrawContext::fill")
     }
-    /// `GuiGraphics.fillGradient`: rectangle `rect` (`[x, y, w, h]` in GUI pixels, as
-    /// [`fill`](Self::fill) takes it) blending from ARGB `top` at `y` to `bottom` at `y + h`.
-    /// It follows the current pose and clip ([`push_clip`](Self::push_clip)) as `fill` does.
-    /// Zero area, inversion on exactly one axis, or a non-finite coordinate draws nothing.
-    /// With both `w` and `h` negative, bounds are sorted and colours flipped, keeping
-    /// `top` at `y`, now the lower edge.
+    /// `GuiGraphics.fillGradient`: fill `[x, y, w, h]` in GUI pixels, blending from straight-alpha
+    /// ARGB `top` at `y` to `bottom` at `y + h`. [`Self::with_scissor`] clips the ramp without
+    /// changing its colours. Zero area, inversion on exactly one axis, or non-finite geometry
+    /// draws nothing. With both axes inverted, the bounds are sorted and the colours flipped,
+    /// keeping `top` at `y`, now the lower edge. For a posed or checked draw, use
+    /// [`GuiCanvas::fill_gradient`] inside [`Self::draw_gui`].
     fn fill_gradient(&mut self, rect: [f32; 4], top: u32, bottom: u32) {
         unimplemented!("DrawContext::fill_gradient")
     }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
-    /// `name` (vanilla's `gui/...`, a content mod's GUI texture `mymod:gui/...`, or
-    /// a client mod's dynamic texture, `ClientRenderClientHost::create_dynamic_texture`),
+    /// `name` (a GUI atlas sprite by its id, `container/slot` or a mod's `mymod:panel`, another
+    /// texture the atlas holds such as vanilla's `gui/...` files; a client mod's dynamic texture
+    /// is not one: draw it with `GuiCanvas::texture`),
     /// drawn stretched into `dst` (`[x, y, w, h]` in GUI pixels), every texel multiplied by
     /// `tint` (`0xAARRGGBB`, a fluid's colour) when there is one. False when there is
     /// no such sprite.
@@ -66,14 +67,37 @@ pub trait DrawContext {
     fn item(&mut self, item: ItemKey, at: [f32; 2], size: f32) -> bool {
         unimplemented!("DrawContext::item")
     }
-    /// A line of text at `(x, y)` in GUI pixels, in `argb` as vanilla's `GuiGraphics` takes it
-    /// (`0xFFFFFFFF` is opaque white). Fully transparent text draws nothing, as vanilla's.
+    /// Plain text at `[x, y]` in GUI pixels, with straight-alpha `argb` (`0xFFFFFFFF` is opaque
+    /// white). Fully transparent text draws nothing. For a styled [`Text`], use
+    /// [`GuiCanvas::text`] inside [`Self::draw_gui`].
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
         unimplemented!("DrawContext::text")
     }
-    /// `text` scaled by `scale` about `at`, its top-left corner: what a GUI pose of translate,
-    /// scale and translate back around `text` draws (`PoseStack.scale` in vanilla's HUD), without
-    /// a `gui_paint` buffer. `0.5` is the half-size line under a widget's label.
+    /// Draw formatted [`Text`] at `(x, y)` in GUI pixels, in `argb` (`0xAARRGGBB`) with optional
+    /// drop shadow. `font` applies where the text has no explicit font. An unknown font ID uses
+    /// missing glyphs, not `minecraft:default`. Returns the drawn width in GUI pixels, or
+    /// [`TextFormError`] if the text's component metadata cannot be represented. Local text
+    /// is not subject to serialization limits.
+    fn text_with_font(
+        &mut self,
+        font: &Identifier,
+        text: &Text,
+        at: [f32; 2],
+        argb: u32,
+        shadow: bool,
+    ) -> Result<f32, TextFormError> {
+        unimplemented!("DrawContext::text_with_font")
+    }
+    /// Borrow the tooltip font `font` for measurement or splitting through an object-safe
+    /// callback; callers use [`DrawContext::with_tooltip_font`].
+    // hidden: object-safe backing method for `impl dyn DrawContext::with_tooltip_font`.
+    #[doc(hidden)]
+    fn with_tooltip_font_raw(&self, font: &Identifier, f: &mut dyn FnMut(&dyn TooltipFont)) {
+        unimplemented!("DrawContext::with_tooltip_font_raw")
+    }
+    /// A plain line as in [`Self::text`], scaled about `at`, its top-left corner. For styled
+    /// text use [`GuiCanvas::text`] in a [`GuiCanvas::scope`] with translate to `at`, scale,
+    /// then translate back, as with vanilla's GUI pose.
     fn text_scaled(&mut self, text: &str, at: [f32; 2], scale: f32, argb: u32, shadow: bool) {
         unimplemented!("DrawContext::text_scaled")
     }
@@ -85,78 +109,29 @@ pub trait DrawContext {
     fn item_stack(&mut self, stack: &ItemStack, at: [f32; 2], size: f32) -> bool {
         unimplemented!("DrawContext::item_stack")
     }
-    /// Paint GUI extraction calls through this window's atlas, including player faces, under
-    /// their poses: every op, an `Item` as vanilla's `item` then `itemDecorations` (the stack of
-    /// the local player's hotbar slot, scaled about its pivot, then its decorations unscaled) and
-    /// a `Blit` of every [`Blend`](crate::client::hud_layout::Blend). An op it cannot draw (text
-    /// deeper than 512 component nodes, an unknown slot, texture or sprite) refuses the whole
-    /// buffer with a [`GuiPaintError`] naming the op, and nothing of it is drawn.
-    fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
-        unimplemented!("DrawContext::gui_paint")
+    /// Lend a [`GuiCanvas`] with an identity pose for one drawing group, within the context's
+    /// current scissor. Draws commit in order on `Ok(())`; returning a refusal with `?` or
+    /// unwinding discards the whole group, including successful nested scopes. Return
+    /// [`GuiDrawError::Abort`] to discard it explicitly. The callback's own state changes
+    /// and independent host calls are not rolled back.
+    fn draw_gui(
+        &mut self,
+        draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
+    ) -> Result<(), GuiDrawError> {
+        Err(GuiDrawError::Unavailable)
     }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     fn gui_nine_slice(&mut self, sprite: &str, rect: [f32; 4], color: u32) {
         unimplemented!("DrawContext::gui_nine_slice")
     }
-    /// A vanilla tooltip at the cursor, in GUI pixels.
-    /// Refuses text deeper than 512 component nodes before applying any changes.
+    /// A vanilla tooltip at the cursor, in GUI pixels. This local draw has no serialization
+    /// depth cap, but unrepresentable component metadata refuses the tooltip before drawing.
     fn gui_tooltip(&mut self, lines: &[Text], at: [f32; 2]) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::gui_tooltip")
     }
-    /// The width of `text` in GUI pixels, as `native_text` draws it on `draw` (`Font.width`).
+    /// The width of `text` in GUI pixels as [`Self::text`] draws it (`Font.width`).
     fn text_width(&self, text: &str) -> f32 {
         unimplemented!("DrawContext::text_width")
-    }
-    /// Lays `text` out as the lines a label shows, wrapped to `max_width` GUI pixels at `scale` and
-    /// placed by `align`: measurement and layout only, nothing is drawn, and no widget, theme or
-    /// state is involved. Draw each line where it says, and the label is the mod's own.
-    ///
-    /// The layout is measured unscaled and answered scaled: the text wraps at `max_width / scale`
-    /// GUI pixels, and every dimension and position it answers — each line's `at` and `width`, the
-    /// block's `width` and `height` — is in scaled GUI pixels. `scale` of one is the text as it
-    /// draws at its own size; `scale` of two is the label at twice the size, in a box of the same
-    /// `max_width`. Draw a line within [`GuiDraw::Push`](crate::GuiDraw::Push) of
-    /// [`PoseOp::Scale`](crate::client::hud_layout::PoseOp::Scale) at its `at` divided by `scale`
-    /// (the answer's positions are already scaled, and the pose scales them again), and its
-    /// glyphs cover the scaled box it measured.
-    ///
-    /// Wrapping is vanilla's (`Font.split`, as [`crate::ClientTextClientHost::text_split`] wraps):
-    /// a line breaks at a space that fits, a single word wider than the box is broken at a
-    /// character rather than dropped, and an explicit `\n` starts a new line, so a trailing `\n`
-    /// leaves an empty last line. A width below one pixel — `max_width` itself, or `max_width /
-    /// scale` — still wraps, at one pixel, as `Font.split` does: too narrow a box gives one
-    /// character a line rather than none, and a line is still wider than `max_width` when one
-    /// character alone is.
-    ///
-    /// Every style and colour inside the component is kept in each line's `Text`, and each line's
-    /// `width` is what `Font.width` answers for it, styles included. The lines carry no `§` codes:
-    /// the split keeps them, and each line's codes are then applied to the characters that follow
-    /// them and dropped, so a line drawn alone draws exactly what it measured. A `§r` goes back to
-    /// the style its run carried, so right after a break it restores the style the tail run
-    /// carried out of the break (a bold run stays bold), not no style.
-    ///
-    /// One line is `Font.lineHeight` times `scale` high, and the last line's `at[1]` plus one line
-    /// height is exactly [`TextLines::height`]: a scroll container sizes its content from it. A
-    /// centred line sits at `wrapWidth / 2 - floor(lineWidth / 2)`, scaled afterwards, both widths
-    /// unscaled, as vanilla's `TextAlignment.CENTER.calculateLeft` floors the half line width.
-    /// Empty text has no line at all, and then `width` and `height` are zero.
-    ///
-    /// Draw each line through [`gui_paint`](Self::gui_paint)'s
-    /// [`GuiDraw::Text`](crate::GuiDraw::Text): [`text`](Self::text) draws plain characters, so a
-    /// styled label is `GuiDraw::Text`'s.
-    ///
-    /// Refuses, answering no line at all (a [`TextLinesRefusal`], never a partial layout):
-    /// a `max_width` that is not finite or that dividing by `scale` overflows, a `scale` that is
-    /// not finite or is zero or less, text that wraps into more than 512 lines, lines holding more
-    /// than 8192 characters together, and text deeper than 512 component nodes.
-    fn text_lines(
-        &self,
-        text: &Text,
-        max_width: f32,
-        align: TextAlign,
-        scale: f32,
-    ) -> Result<TextLines, TextLinesRefusal> {
-        unimplemented!("DrawContext::text_lines")
     }
     /// Fluid `fluid` (`minecraft:water`, `mymod:oil`) drawn as a square with its top left at `at`, `size`
     /// GUI pixels wide (16 in a slot): the sprite its look names (`data/<mod>/sunrise/fluid/<name>.json`)
@@ -174,8 +149,8 @@ pub trait DrawContext {
     /// world too, its `spin` parts turning with the game time. What lies
     /// outside the box is cut off, and the scene has a depth of its own, so
     /// it never covers the screen's other drawing or is covered by it but in
-    /// the order drawn. Draw it from a screen's drawing hook
-    /// (`screen_draw`). A client's call; on a server it is refused.
+    /// the order drawn. Draw it from a client screen callback such as
+    /// one installed with [`crate::MenuScreen::with_draw`].
     ///
     /// The scene may live too: entities standing in it (`scene.entities`, the
     /// descriptions [`entity`](Self::entity) takes, prepared and drawn by the same
@@ -184,7 +159,9 @@ pub trait DrawContext {
     /// a clock the scene owns, kept per calling mod and clock id. A scene of blocks
     /// alone keeps no state. Refused by name ([`SceneError`]): over a cap (16
     /// entities, 512 live particles, 4 animating scenes a frame), an entity
-    /// `entity` would refuse, or input that isn't drawable.
+    /// `entity` would refuse, or input that isn't drawable. A nonpositive or nonfinite scale
+    /// is `BadView` before anything else happens: it keeps no scene, advances no clock and
+    /// spends none of the frame's animation budget.
     /// API @API:scenes_in_screens@.
     fn draw_scene(
         &mut self,
@@ -194,24 +171,20 @@ pub trait DrawContext {
     ) -> Result<(), SceneError> {
         Err(SceneError::Unavailable)
     }
-    /// `GuiGraphics.enableScissor`: what this hook call draws from now on, until the matching
-    /// [`pop_clip`](Self::pop_clip), is cut to `rect` (`[x, y, w, h]` in GUI pixels, as
-    /// [`fill`](Self::fill) takes it), the visible part of a sprite, glyph or item kept.
-    /// Clips nest: an inner one is cut to the one around it, so it never shows more than that
-    /// does. A negative width or height clips everything. What a scrolling list, a scrolling
-    /// label or a viewport into a larger page draws through; a scene from
-    /// [`draw_scene`](Self::draw_scene) keeps its own box. A clip still open when the hook call
-    /// returns is closed then, so it also cuts what later listeners of the same call draw:
-    /// close what you open. Refuses a rectangle that is not finite and a 65th open clip,
-    /// leaving the clips as they were. A client's call; nothing is clipped on a server.
-    fn push_clip(&mut self, rect: [f32; 4]) -> Result<(), GuiClipRefusal> {
-        unimplemented!("DrawContext::push_clip")
-    }
-    /// `GuiGraphics.disableScissor`: closes the clip [`push_clip`](Self::push_clip) opened
-    /// last, so what is drawn next is cut only by the clips around it. Refuses with
-    /// [`GuiClipRefusal::NoneOpen`] when this hook call has none open.
-    fn pop_clip(&mut self) -> Result<(), GuiClipRefusal> {
-        unimplemented!("DrawContext::pop_clip")
+    /// Run `draw` with the full drawing context clipped to `rect` (`[x, y, w, h]` in GUI pixels,
+    /// as [`fill`](Self::fill) takes it), like `GuiGraphics.enableScissor` / `disableScissor`.
+    /// Draw through the context passed to the callback. Clips nest by intersection; a nonpositive
+    /// extent clips everything. The enclosing clip is restored when the callback returns or
+    /// unwinds. [`GuiClipRefusal`] means the callback was not called.
+    ///
+    /// The callback returns `()` and the scope does not roll back draws. For a fallible group
+    /// of primitives with a local pose and scissor, use [`GuiCanvas::scope`] inside [`Self::draw_gui`].
+    fn with_scissor(
+        &mut self,
+        rect: [f32; 4],
+        draw: &mut dyn FnMut(&mut dyn DrawContext),
+    ) -> Result<(), GuiClipRefusal> {
+        Err(GuiClipRefusal::Unavailable)
     }
     /// Draws living entity `entity` standing in `view.rect`, `view.size` GUI
     /// pixels a block, turned as `view.look` says: vanilla's
@@ -221,10 +194,36 @@ pub trait DrawContext {
     /// its type's renderer as in the world (a mod's `register_entity_renderers`
     /// renderer and `register_entity_layers` layers included, else the vanilla
     /// model), full bright, lit by `Lighting.ENTITY_IN_UI`'s two lights, with a
-    /// depth of its own and cut off at the box. A client's call from a drawing
-    /// hook (`screen_draw`, `gui_render_post`); on a server it is refused.
+    /// depth of its own and cut off at the box. A client's call, available
+    /// with [`crate::MenuScreen::with_draw`], `render_gui_post`, or `screen_render_post`.
     fn entity(&mut self, entity: &GuiEntity, view: GuiEntityView) -> Result<(), GuiEntityError> {
         Err(GuiEntityError::Unavailable)
+    }
+    /// Draws an item or a resolved standalone model in 3D at `view.at`, `view.size` GUI pixels a
+    /// block, under the 3x4 `view.transform` the caller gives (any rotation, roll included), as
+    /// Create's symmetry wand screen draws its wand and its mirror. Orthographic, in the frame
+    /// `x` right, `y` up, `z` towards the viewer.
+    ///
+    /// - The item stack is borrowed for this call. The item is drawn as a slot draws it (its
+    ///   model's `gui` display transform, then `view.transform`, lit with the GUI light that
+    ///   model asks for: flat items side lit, block-like items front lit); its count, damage bar
+    ///   and cooldown are not drawn.
+    /// - A model is drawn full bright and shaded by face, as the blocks of a scene are.
+    /// - Both subjects have a depth of their own, so a draw never intersects what the screen
+    ///   drew before or after it, and later drawing covers it in call order. An item's faces meet
+    ///   each other by depth, as a model's do, and its enchantment glint follows them; the
+    ///   OptiFine CIT glint layers of a stack are not drawn on this path yet (sunrise#3555). There
+    ///   is no z input. Both are cut by the clips opened with [`DrawContext::with_scissor`], as
+    ///   `fill` is.
+    ///
+    /// A client's call, available with [`crate::MenuScreen::with_draw`], `render_gui_post`,
+    /// or `screen_render_post`. A `minecraft:air` stack returns `Ok(())` without using the view or
+    /// converting components.
+    /// A non-air item with an unreadable component override returns [`Gui3dError::InvalidStack`].
+    /// Per call it draws the subject's baked quads, the cached
+    /// model a slot's item uses, with nothing on the tick path.
+    fn model_3d(&mut self, subject: Gui3dSubject<'_>, view: Gui3dView) -> Result<(), Gui3dError> {
+        Err(Gui3dError::Unavailable)
     }
     /// `Screen.renderMenuBackground`: draws the tiled menu background (32x32) across `rect`
     /// (`[x, y, w, h]` in GUI pixels). If `in_world` is true, uses the dark translucent
@@ -232,6 +231,93 @@ pub trait DrawContext {
     /// texture (`gui/menu_background`). API @API:screen_transparent_background@.
     fn draw_menu_background(&mut self, rect: [f32; 4], in_world: bool) {
         unimplemented!("DrawContext::draw_menu_background")
+    }
+    /// [`draw_menu_background`](Self::draw_menu_background), then - when `piping` - vanilla's list
+    /// header and footer separators, as `BackgroundWithPipingWidget` draws them: a two-pixel
+    /// header immediately above `rect` and a two-pixel footer immediately below it, both as wide
+    /// as `rect`, in the same in-world or menu style. `piping` false draws exactly what
+    /// `draw_menu_background` does. A negative or non-finite rectangle draws nothing when piping.
+    fn draw_menu_background_with_piping(&mut self, rect: [f32; 4], in_world: bool, piping: bool) {
+        self.draw_menu_background(rect, in_world);
+        if piping && rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            self.fill([rect[0], rect[1] - 2.0, rect[2], 2.0], 0xFF000000);
+            self.fill([rect[0], rect[1] + rect[3], rect[2], 2.0], 0xFF000000);
+        }
+    }
+    /// `GuiGraphics.drawScrollingString`: `text` centred in `rect` (`[x, y, w, h]` in GUI
+    /// pixels, as [`fill`](Self::fill) takes it) when it fits, in `argb`; when it is wider than
+    /// the rectangle, its left edge is pinned to `rect` and the line slides back and forth on the
+    /// GUI clock inside a clip to `rect`, as vanilla's `ActiveTextCollector.defaultScrollingHelper`
+    /// does. A zero or negative width or height draws nothing. [`TextFormError`] when the text's
+    /// component metadata cannot be represented.
+    fn scrolling_text(
+        &mut self,
+        text: &Text,
+        rect: [f32; 4],
+        argb: u32,
+    ) -> Result<(), TextFormError> {
+        let _ = (text, rect, argb);
+        unimplemented!("DrawContext::scrolling_text")
+    }
+    /// `IFontExtension.ellipsize`: `text` when it fits `width` GUI pixels, else its longest start
+    /// that fits with `"..."` after it. When even the ellipsis is at least as wide as `width`,
+    /// the text is trimmed without one, so the result stays inside `width` where a character
+    /// allows. The styles of the kept spans are kept, and the ellipsis is unstyled. A non-finite
+    /// or negative width returns empty text. [`TextFormError`] when the text's component metadata
+    /// cannot be represented.
+    fn ellipsize(&self, text: &Text, width: f32) -> Result<Text, TextFormError> {
+        let _ = (text, width);
+        unimplemented!("DrawContext::ellipsize")
+    }
+    /// `GuiGraphicsExtractor.textWithWordWrap`'s layout: `text` split into lines no wider than
+    /// `width` GUI pixels, breaking at spaces where possible and inside a word only when it is
+    /// wider than the line. The width is floored to whole GUI pixels first, so a fractional width
+    /// gives the same layout as its floor. A single glyph wider than the whole width is kept on
+    /// its own line rather than split (vanilla `StringSplitter`'s exception), so that line can be
+    /// wider than `width`. Each line keeps the component styles it was built from, and an empty
+    /// or non-finite width, or text with no characters, returns an empty list. A line break
+    /// consumes the space it broke at. [`TextFormError`] when the text's component metadata cannot
+    /// be represented.
+    fn wrap_text(&self, text: &Text, width: f32) -> Result<Vec<Text>, TextFormError> {
+        let _ = (text, width);
+        unimplemented!("DrawContext::wrap_text")
+    }
+    /// `Font.width(Component)`: the width of styled `text` in GUI pixels, as the default font
+    /// measures it (component styles and children included). 0 for text with no drawn glyphs.
+    fn text_width_styled(&self, text: &Text) -> f32 {
+        let _ = text;
+        0.0
+    }
+    /// `GuiGraphicsExtractorExtension.blitInscribed`: sprite `name` at its largest size that keeps
+    /// its aspect ratio inside `rect` (`[x, y, w, h]` in GUI pixels), centred in it. False when
+    /// the sprite is unknown or the rectangle has no area.
+    fn sprite_inscribed(&mut self, name: &str, rect: [f32; 4]) -> bool {
+        let _ = (name, rect);
+        unimplemented!("DrawContext::sprite_inscribed")
+    }
+    /// `GuiGraphics.blitSprite` of the whole sprite `name` into `dst` (`[x, y, w, h]` in GUI
+    /// pixels), honouring the sprite's `gui.scaling`: nine-sliced, tiled, or stretched when it
+    /// has none. Every texel is multiplied by `tint` (`0xAARRGGBB`) when there is one. False when
+    /// the sprite is unknown or the rectangle has no area. Use [`Self::sprite_region`] for a raw
+    /// stretched sub-region instead of the metadata-aware whole sprite.
+    fn sprite_whole(&mut self, name: &str, dst: [f32; 4], tint: Option<u32>) -> bool {
+        let _ = (name, dst, tint);
+        unimplemented!("DrawContext::sprite_whole")
+    }
+    /// A raw stretched sub-region of sprite `name`: `src` (`[x, y, w, h]` in sprite pixels) drawn
+    /// into `dst` (`[x, y, w, h]` in GUI pixels), every texel multiplied by `tint`
+    /// (`0xAARRGGBB`) when there is one. Unlike [`Self::sprite_whole`] this ignores the sprite's
+    /// `gui.scaling`, so it is the right primitive for a texture region a widget resizes itself.
+    /// False when the sprite is unknown or either rectangle has no area.
+    fn sprite_region(
+        &mut self,
+        name: &str,
+        src: [f32; 4],
+        dst: [f32; 4],
+        tint: Option<u32>,
+    ) -> bool {
+        let _ = (name, src, dst, tint);
+        unimplemented!("DrawContext::sprite_region")
     }
     /// Repeats sprite `sprite` across `rect` (`[x, y, w, h]` in GUI pixels) with each tile
     /// sized `size` GUI pixels square, tinted by `argb`. False when the sprite is not in the HUD atlas.
@@ -243,30 +329,6 @@ pub trait DrawContext {
     /// Uses the same nonresident stack encoding as `item_stack`, not write validation.
     fn gui_draw_item_with(&mut self, stack: &ItemStack, at: [f32; 2], text: Option<&str>) {
         unimplemented!("DrawContext::gui_draw_item_with")
-    }
-    /// A button as the game's screens draw one (`AbstractButton`): `label` centred on the
-    /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
-    /// grey when not `active`), scrolling when it doesn't fit, and recorded for the narrator and
-    /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels. What
-    /// [`crate::client::widgets::Widgets`] draws its buttons with.
-    /// Refuses text deeper than 512 component nodes before applying any changes.
-    fn widget_button(
-        &mut self,
-        rect: [f32; 4],
-        label: &Text,
-        active: bool,
-        highlighted: bool,
-    ) -> Result<(), TextFormError> {
-        unimplemented!("DrawContext::widget_button")
-    }
-    /// A text field as the game's screens draw one (`EditBox`): its text from the first
-    /// character `field.scroll` shows, scrolled on to keep the cursor in view, the selection
-    /// highlighted, the caret, the suggestion, the `widget/text_field` sprite when bordered, and
-    /// a record for the narrator and a controller's focus. Answers the scroll it drew with and
-    /// the x of each shown character boundary, for the next press. What
-    /// [`crate::client::widgets::Widgets`] draws its fields with.
-    fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
-        unimplemented!("DrawContext::widget_text_field")
     }
 }
 /// What a block entity, mob or player submit hook draws with, in blocks under a pose stack (`PoseStack`): one per hook call.
@@ -295,12 +357,24 @@ pub trait BlockEntityDrawContext {
     }
     /// Keeps what this call drew, with neither `block_entity_submit` nor
     /// `block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
+    /// light, resource packs or the font's glyph cache change. A kept draw not drawn
+    /// for 100 ticks is dropped, and the next frame that draws the block submits it
+    /// again. A draw that fills the frame's entity quad batch is not kept (it may have
+    /// been cut short; a later frame with room extracts it again), even when it fits
+    /// exactly. Parts marked with `spin` keep turning on the
     /// animation clock (`animation_time`); other geometry stays as submitted. Do not bake frame-dependent
     /// values into kept vertices: item glint and time-dependent item models stop
     /// where they were, and neighboring blocks do not invalidate the cache.
     fn keep(&mut self) {
         unimplemented!("BlockEntityDrawContext::draw_keep")
+    }
+    /// Read-only frame state for the world view this draw belongs to.
+    ///
+    /// [`Self::partial`], [`Self::game_time`] and [`Self::animation_time`] are shorthands
+    /// returning the same values as this view. In [`DrawContext::draw_scene`], the view carries
+    /// the scene's camera and clock with `camera_entity_eye: None`.
+    fn view(&self) -> &WorldRenderView<'_> {
+        unimplemented!("BlockEntityDrawContext::view")
     }
     /// The frame's partial tick, 0 to 1 (`BlockEntityRenderState`).
     fn partial(&self) -> f32 {
@@ -310,17 +384,17 @@ pub trait BlockEntityDrawContext {
     fn game_time(&self) -> i64 {
         unimplemented!("BlockEntityDrawContext::draw_game_time")
     }
-    /// The frame on this client's animation clock, in ticks with the partial tick: what
-    /// turns `spin` parts. It counts the ticks this client's level has run (vanilla's
-    /// `TextureManager.tick` count): pausing and `/tick freeze` hold it, and the server's
-    /// time updates never set it back, unlike `game_time`. Each client counts from its
-    /// own start, so it means nothing on the server or to another client.
+    /// The frame on this client's animation clock, in ticks: what turns `spin` parts.
+    /// It counts the ticks this client's level has run plus a phase that holds on pause
+    /// or `/tick freeze` and resumes without a jump. `/tick step` advances it by whole
+    /// ticks. The server's time updates never set it back, unlike `game_time`. Each
+    /// client counts from its own start, so it means nothing on the server or to another client.
     fn animation_time(&self) -> f64 {
         unimplemented!("BlockEntityDrawContext::draw_animation_time")
     }
-    /// The light the helpers draw with: the block's own
-    /// (`LevelRenderer.getLightCoords`), 16 times sky light in bits 0..8 and
-    /// 16 times block light in bits 8..16.
+    /// The fixed light setting, even while [`Self::level_light`] is enabled. It starts
+    /// as the block's or entity's light: 16 times sky light in bits 0..8 and 16 times
+    /// block light in bits 8..16.
     fn light(&self) -> u32 {
         unimplemented!("BlockEntityDrawContext::draw_light")
     }
@@ -328,14 +402,109 @@ pub trait BlockEntityDrawContext {
     fn set_light(&mut self, light: u32) {
         unimplemented!("BlockEntityDrawContext::draw_set_light")
     }
+    /// Lights what is drawn next by the level's sky and block light. Each element uses
+    /// one level-light sample, at its centre under the pose and any applied `spin`:
+    /// the unit-cell centre for `block`, `model` and `terrain_model`, the box midpoint
+    /// for `cube`, or the mean of the corners for `quad`. Baked emission and other
+    /// per-channel light floors still apply. Items, text and other draws keep the fixed
+    /// light setting. `set_light` returns to fixed light, which is the default.
+    ///
+    /// Works in world block-entity and entity renderers. Level-less scenes, previews
+    /// and mob model frames use the fixed light, as does an element whose sample centre
+    /// lies outside the representable cell coordinates. With `keep`, geometry under
+    /// `spin` is sampled again each frame without a new submit; stationary geometry keeps
+    /// the light it was drawn with until the draw is invalidated.
+    fn level_light(&mut self) {
+        unimplemented!("BlockEntityDrawContext::draw_level_light")
+    }
+    /// While `on`, what is drawn next by `item`, `block`, `cube`, `quad`, `model` and
+    /// `model_part` skips directional face shading (brightness 1.0) and draws at full-bright
+    /// light (block and sky 15), whatever the light setting or [`Self::level_light`]. The
+    /// lightmap is still sampled there, so what changes its top cell (night, `darkness`,
+    /// coloured lights) still reaches it. Stands for NeoForge's unlit render types
+    /// (`NeoForgeRenderTypes.getItemCutoutUnlit`, `getItemTranslucentUnlit`, their glint
+    /// variants, `getEntityUnlitTranslucent`): a hologram, a glowing display, a projected item.
+    /// An item's enchantment glint still draws over it; `terrain_model` keeps its own
+    /// shading option and text its own `glowing`. Off by default; lasts until `unlit(false)`
+    /// or the end of the draw. A client's call.
+    fn unlit(&mut self, on: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_unlit")
+    }
+    /// The breaking stage, `0..=9`, being drawn at this block entity's position, or `None`
+    /// when nobody is mining it or the draw is not a world block entity's (an entity, a mob
+    /// model or a preview). It is `Some` at the cracked block and at each extra position its
+    /// `break_progress_positions` answer gave, for the local player's crack and for other
+    /// players' (`BlockEntityRenderState.breakProgress`; the highest stage at a position when
+    /// several players mine it). Read when the block entity is submitted: geometry kept with
+    /// `keep` is not submitted again as the stage changes, so mark it with
+    /// [`Self::crumbling`] and let the game apply the stage each frame.
+    fn crumbling_stage(&self) -> Option<u8> {
+        unimplemented!("BlockEntityDrawContext::draw_crumbling_stage")
+    }
+    /// While `on`, what is drawn next by `quad`, `cube`, `block`, `model` and `terrain_model`
+    /// receives the breaking crack at this position (`ModelFeatureRenderer.CrumblingOverlay`, as
+    /// `ChestRenderer` covers the parts it chooses): that geometry is drawn again under the
+    /// stage's `destroy_stage_0..9` sprite in the frame's `DESTROY` pass, after the block
+    /// entities, wherever [`Self::crumbling_stage`] is `Some` at draw time. Items, text,
+    /// `model_part` and `fluid_box` are never covered. Off by default; lasts until
+    /// `crumbling(false)` or the end of the draw. With `keep`, the marked geometry shows
+    /// the current stage, starting, advancing and clearing as the crack does, with no new
+    /// `block_entity_submit`, and under `spin` the crack turns with it. Models drawn
+    /// under it are drawn as vertices, not instanced copies, while their block is
+    /// cracked. Display only, a client's call.
+    fn crumbling(&mut self, on: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_crumbling")
+    }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
     /// from its front), textured with the `uv` rectangle (u0, v0, u1, v1 in
     /// texels of 16 per side) of `sprite` (`mymod:entity/screen`,
     /// `mymod:block/casing`, `block/stone`) times the 0xRRGGBB `tint`
-    /// (0xFFFFFF for none). False for an unknown sprite.
+    /// (0xFFFFFF for none). True when the quad's four vertices are appended to the current
+    /// draw; false, with nothing appended, for an unknown sprite, a transformed position or UV
+    /// that is not finite, or a quad the frame's batch has no room for, as
+    /// [`Self::textured_quad`] answers. Its UVs are texels of 16; those of
+    /// [`Self::textured_quad`] are unit.
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_quad")
+    }
+    /// Draws a quad of `corners` in blocks under `draw`'s pose, in `quad`'s corner order, showing
+    /// the client mod's dynamic texture (`create_dynamic_texture`) that `render_type` was made
+    /// for (`RenderAssets::entity_solid`, `entity_cutout` or `entity_translucent`, as vanilla's
+    /// `RenderTypes.entitySolid(texture)`, `entityCutout` and `entityTranslucent` are), times the
+    /// 0xRRGGBB `tint` (0xFFFFFF for none). `uv` is each corner's texture coordinate, one per
+    /// corner in the order of `corners`, in unit coordinates: 0 to 1 is the texture once, and
+    /// the texture repeats beyond it. A monitor shows its whole texture with
+    /// `[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]`. `quad`'s UVs are texels of 16.
+    ///
+    /// The texture is looked up each frame the quad draws, not when it is submitted:
+    /// `update_dynamic_texture` shows on the next frame with no new geometry, and kept geometry
+    /// (`keep`) stays valid. A texture released after the quad was submitted draws the missing
+    /// texture, as vanilla's `TextureManager.getTexture` answers after `release`. Light follows
+    /// `quad`: `set_light`, `level_light`, and `unlit(true)` for full bright and no directional
+    /// shading. `cutout` and `translucent` discard texels under alpha 0.1
+    /// (`ALPHA_CUTOUT`); `translucent` blends, writes depth and, outside a shader pack, sorts far
+    /// to near. `solid` keeps the entity shader's alpha discard too, where vanilla's
+    /// `ENTITY_SOLID` has none: give it an opaque texture. Under a shader pack the quad draws through the pack's entity program (the
+    /// block entity program in a block entity's draw), with its texture bound as the entity
+    /// texture.
+    ///
+    /// It takes only a dynamic texture id: a render type made for any other id, such as a
+    /// texture in the resource packs, draws nothing and returns false.
+    ///
+    /// Returns true when the quad's four vertices are appended to the current draw. Returns
+    /// false, appending nothing, when `render_type` is not one of the three texture-taking
+    /// built-ins or is stale, when no dynamic texture named by it is live, when a corner or UV
+    /// is not finite, when the frame's batch has no room for the quad, or in a first-person hand
+    /// or arm draw (`render_hand`, `render_arm`). It never panics.
+    fn textured_quad(
+        &mut self,
+        render_type: RenderTypeRef,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_textured_quad")
     }
     /// Draws a box from `from` to `to` (texels of 16 per block, as a block
     /// model's element) under `draw`'s pose, with the faces given, by
@@ -352,13 +521,14 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_cube")
     }
-    /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
-    /// the state with `properties` (`[("axis", "x")]`, the rest default)
-    /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
-    /// (`native_draw_model`). False for an unknown block or property.
-    fn block(&mut self, block: BlockKey, properties: &[(&str, &str)]) -> bool {
+    /// Draws `state`'s baked block model under the current draw pose with its
+    /// default tints, matching vanilla's `SubmitNodeCollector.submitBlockModel`.
+    /// Resolve states once through `host.block_states()` (or pass an event's
+    /// resolved `BlockState`) rather than parsing properties each frame. A
+    /// moving part that is not a block is a standalone model ([`Self::model`]).
+    /// The state's selected model parts, atlas coordinates and tints are bound to the active
+    /// resources. Returns `false` for an unknown state; a valid empty model draws nothing.
+    fn block(&mut self, state: BlockState) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_block")
     }
     /// Draws `stack` under `draw`'s pose as an item is drawn in the world
@@ -383,6 +553,33 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_item")
     }
+    /// [`Self::item`] with every vertex it draws, tinted layers included, multiplied by the
+    /// straight-alpha `0xAARRGGBB` `argb`, as a buffer source that multiplies each vertex colour
+    /// draws it: an item fading in or out, a ghost item, a tinted display. The display transform,
+    /// owner, seed and light are [`Self::item`]'s. `0xFFFFFFFF` draws exactly what [`Self::item`]
+    /// draws.
+    ///
+    /// Below an alpha of 255, the item's quads draw as `RenderTypes.entityTranslucent` blends:
+    /// alpha blended with depth writes, in the entity pass before banner patterns and the
+    /// glint overlay, so a patterned shield keeps its base, patterns and glint in order. They are
+    /// drawn in submission order, not sorted, and stay in that pass with improved transparency on
+    /// too. Each pixel's coverage is the asked alpha times the texture's: an enchanted item's
+    /// glint draws after it at the same depth, adding light as vanilla's glint render types do,
+    /// at its own strength and without raising that coverage.
+    ///
+    /// A zero alpha (`argb >> 24 == 0`) draws nothing and returns false: the stack is not
+    /// resolved, so its model hooks do not run for that call. Otherwise false as [`Self::item`]
+    /// answers.
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        display: ItemDisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_item_tinted")
+    }
     /// What is drawn next turns by itself: `degrees_per_tick` degrees each tick of the
     /// animation clock (`animation_time`; a shaft at `rpm` turns `rpm * 0.3`), about `axis`
     /// through `pivot`, both in blocks from the block's corner whatever the pose,
@@ -391,8 +588,9 @@ pub trait BlockEntityDrawContext {
     /// their phases apart (a cog meshing with its neighbour). Draw the part at rest; the
     /// game turns it each frame, and with `keep` without asking again until the block
     /// entity changes. With a new speed, pass `old_angle - animation_time() * new_speed`
-    /// as the phase to keep the part where it was. Quads drawn while it is active are lit
-    /// where they turn to. Until `still` or the next `spin`. A mob's frame draws it at rest.
+    /// as the phase to keep the part where it was. For `quad` and `cube`, directional
+    /// shading follows the turn. Light stays fixed unless `level_light` is on. Until
+    /// `still` or the next `spin`. Entity renderer and mob model frames draw it at rest.
     fn spin(&mut self, axis: [f32; 3], pivot: [f32; 3], degrees_per_tick: f32, phase: f32) {
         unimplemented!("BlockEntityDrawContext::draw_spin")
     }
@@ -410,18 +608,22 @@ pub trait BlockEntityDrawContext {
     }
     /// Draws the resolved standalone model under `draw`'s pose, as [`Self::model`] places it,
     /// with the terrain's own materials: the block sprites (animated, mipmapped as the options
-    /// set), back faces culled, colour and depth written as opaque terrain, lit by
+    /// set, sampled as vanilla's moving blocks are: linear minification, nearest
+    /// magnification), back faces culled, colour and depth written as opaque terrain, lit by
     /// `draw.light` raised by each quad's own emission. `options` picks the material
     /// (each quad's `solid`, `cutout` or `cutout_mipped`, or one for all: cutout discards
-    /// under alpha 0.1 without mipmaps, cutout-mipped under 0.5 with them), the directional
+    /// under alpha 0.1, cutout-mipped under 0.5), the directional
     /// shading (independent of light), one sprite drawn as another with moved UVs, a UV
     /// shrink, and a `0xRRGGBB` tint on quads with a tint index. What a machine's belts,
-    /// shafts and casings draw with. A refusal draws nothing.
+    /// shafts and casings draw with. A stale generation or absent slot returns [`ModelError`]
+    /// without appending geometry; otherwise quads are submitted individually (missing sprites
+    /// fall back to `minecraft:missingno`, an unmatched `uv_shift` is a no-op, and invalid
+    /// primitives are skipped individually).
     fn terrain_model(
         &mut self,
         model: ModelRef,
         options: TerrainModelOptions<'_>,
-    ) -> Result<(), TerrainModelError> {
+    ) -> Result<(), ModelError> {
         unimplemented!("BlockEntityDrawContext::draw_terrain_model")
     }
     /// Draws `text` under `draw`'s pose as vanilla's `Font.drawInBatch` draws a component in
@@ -437,8 +639,8 @@ pub trait BlockEntityDrawContext {
     /// drawn, in font pixels (`Font.width`): centre a line by starting it at minus half its
     /// width. Obfuscated glyphs change only when the block is drawn again: kept text stands
     /// still. Clamp text read from NBT, and widen `block_entity_render_bounding_box`
-    /// for a long line. API @API:draw_text@.
-    /// Refuses text deeper than 512 component nodes before applying any changes.
+    /// for a long line. Unrepresentable component metadata returns `TextFormError` before
+    /// drawing; the local component has no serialization depth cap. API @API:draw_text@.
     fn text(
         &mut self,
         text: &Text,
@@ -451,8 +653,7 @@ pub trait BlockEntityDrawContext {
     }
     /// The width of `text` in font pixels, as `text` draws it, styles included
     /// (`Font.width`), to lay a line out before drawing it.
-    /// Refuses text deeper than 512 component nodes.
-    fn text_width(&self, text: &Text) -> Result<f32, TextFormError> {
+    fn text_width(&self, text: &Text) -> f32 {
         unimplemented!("BlockEntityDrawContext::draw_text_width")
     }
     /// Draws model part `part` and the parts under it under `draw`'s pose, as
@@ -470,27 +671,69 @@ pub trait BlockEntityDrawContext {
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_part")
     }
+    /// Draws a retained [`InstanceGroupRef`] under `draw`'s current pose: each live copy in the
+    /// group is transformed by the group transform and then by `draw`'s pose stack. Works in
+    /// entity renderers, entity layers, block entities, and screen scenes. Stale, destroyed, or
+    /// disabled-owner groups return [`GroupError::Stale`] without appending geometry.
+    fn instance_group(&mut self, group: InstanceGroupRef) -> Result<(), GroupError> {
+        unimplemented!("BlockEntityDrawContext::instance_group")
+    }
+    /// Draws a [`PreparedItemRef`] resolved by
+    /// [`ClientRenderClientHost::prepare_item`](crate::prelude::ClientRenderClientHost::prepare_item)
+    /// under `draw`'s current pose, matching [`Self::item`] without resolving the stack's model
+    /// again. A stale or destroyed handle draws nothing and returns [`ModelError::StaleModel`].
+    fn prepared_item(&mut self, item: PreparedItemRef) -> Result<(), ModelError> {
+        unimplemented!("BlockEntityDrawContext::prepared_item")
+    }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
-    /// under `draw`'s pose), as a tank's contents: `minecraft:water` or `minecraft:lava` with no
-    /// components. Each face tiles the fluid's animated still sprite (`block/water_still`), one
-    /// tile per block, cut at whole-block lines and keeping each part's place in its tile, with
-    /// no inset of the box. The tint is the stack's, not the biome's water colour, unless
-    /// `options.argb` replaces it. Sky light stays as `draw.light`; block light rises to the
-    /// fluid's own (15 for lava). No face is shaded by direction. Faces are sorted far to
+    /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava` or any
+    /// fluid with a look (`data/<mod>/sunrise/fluid/<name>.json`; a registered fluid without a
+    /// look or sprite falls back to `minecraft:missingno`). A stack's components change
+    /// nothing: pass `options.argb` to colour a potion-like stack. Each face tiles the fluid's
+    /// animated still sprite (`block/water_still`, a look's `sprite`; a look with no sprite draws
+    /// its tint flat), one tile per block, cut at whole-block lines and keeping each part's
+    /// place in its tile, with no inset of the box. The tint is the fluid's (water `0xFF3F76E4`,
+    /// lava white, a look's `tint`, grey `0xFF9A9A9A` when it has none, as `fluid` draws it), not the biome's water
+    /// colour, unless `options.argb` replaces it. Sky light stays as `draw.light`; block light
+    /// rises to the fluid's `light_level` (15 for lava). No face is shaded by direction. Faces are sorted far to
     /// near, alpha blended, culled from behind and write depth, drawn with the block entities
-    /// before the level's translucent terrain. A stack of 0 draws nothing and is `Ok` without
-    /// checking `bounds`; a refusal draws nothing.
-    fn fluid_box(
-        &mut self,
-        stack: &FluidStack,
-        bounds: [f32; 6],
-        options: FluidBoxOptions,
-    ) -> Result<(), FluidBoxError> {
+    /// before the level's translucent terrain. An empty or unresolved stack, or reversed or
+    /// non-finite bounds, draws nothing; valid quads are submitted individually up to the
+    /// device's vertex and index buffer capacity for the combined entity batch.
+    fn fluid_box(&mut self, stack: &FluidStack, bounds: [f32; 6], options: FluidBoxOptions) {
         unimplemented!("BlockEntityDrawContext::draw_fluid_box")
     }
+    /// Draws `entity`, a block entity a mod carries (a moving structure's chest, sign, banner or
+    /// another mod's machine), under `draw`'s current pose and light, as vanilla's
+    /// `BlockEntityRenderDispatcher` extracts and submits one. The pose starts at the block's
+    /// lower north-west corner as in a block entity's own submit; the light is `draw.light`, which
+    /// the caller samples itself; the overlay is vanilla's `NO_OVERLAY`.
+    ///
+    /// A block entity of the game goes through the engine's vanilla renderer for its block state
+    /// (`entity.state`), read from `entity.fields.nbt`, with no case for any type. A mod's goes
+    /// to its registered [`BlockEntityPart`](crate::BlockEntityPart) submit with the entity as a
+    /// [`BlockEntityDataView`]. A type with no renderer draws nothing and returns `Ok(())`, as the
+    /// dispatcher does when it finds none.
+    ///
+    /// Nothing ticks. The renderer has no level, so what it reads from one is its default:
+    /// a double chest draws as a single closed chest, an enchanting table as its closed book
+    /// lying on it, a conduit inactive, an end portal and gateway on every face with no beam,
+    /// a banner's flag at rest, a beacon with no beam (its sections are computed in a tick it
+    /// never gets), and a spawner or a bed, which have no block entity renderer here, nothing.
+    /// Animations driven by tickers (chest lids, the bell's shake, the enchanting book, conduit
+    /// rotation) stay at rest: build a new [`SceneBlockEntity`] when the data changes. The dispatcher's `shouldRender` culling is skipped, since the caller's
+    /// entity was already culled; the block entity's own position is never used.
+    ///
+    /// Returns [`BlockEntityDrawRefusal::Nested`], drawing nothing, when called from inside a
+    /// mod's submit that `block_entity` itself dispatched. One level is allowed: input a mod
+    /// controls must never recurse without end, and a carried block entity is drawn from an
+    /// entity renderer, not from inside another block entity's draw.
+    fn block_entity(&mut self, entity: &SceneBlockEntity) -> Result<(), BlockEntityDrawRefusal> {
+        unimplemented!("BlockEntityDrawContext::block_entity")
+    }
 }
-/// What `block_screen_effect_draw` draws with, one per hook call: quads in camera space, in
-/// blocks, with `+x` right, `+y` up and the camera at the origin looking down `-z`. It is the
+/// What a [`BlockScreenEffectRenderer`](crate::BlockScreenEffectRenderer) draws with: quads in
+/// camera space, in blocks, with `+x` right, `+y` up and the camera at the origin looking down `-z`. It is the
 /// space of `ScreenEffectRenderer`'s own quads, whose whole-view quad has corners at `(±1, ±1, -0.5)`,
 /// under the first-person hand's projection. Quads draw in the order given, after the level and
 /// the hand and before the GUI, alpha-blended with no depth test; give corners in order round the quad.
@@ -508,30 +751,39 @@ pub trait CameraDrawContext {
         unimplemented!("CameraDrawContext::sprite")
     }
 }
-/// Per-view untextured geometry, cleared even without listeners; `usage` reports fixed setup-time limits shared across listeners and depth modes.
+/// Per-view world geometry, cleared even without listeners; backing storage grows dynamically.
 pub trait WorldDrawContext {
-    /// Draw a retained group once per view, with per-view culling and the batch route rules.
-    /// Repeated submissions in one view are ignored. Only visible copies consume its budget.
-    /// The shared limit is 16,384 visible copies and 16,384 groups per view. Refusal is atomic.
+    /// Submit a retained group's live copies for this view, with per-view culling and the batch
+    /// route rules. Each call submits explicitly; repeated submissions of the same group in one
+    /// view each draw again. Updates made to the group's records, active length, or group
+    /// transform during `Hooks::prepare_render_buffers` take effect on this same frame before
+    /// instance uploads. Storage grows dynamically across views.
     /// Shader packs and overlays use the same CPU path as transient model batches.
-    /// Retired or foreign groups return [`GroupError::Stale`], even if drawn earlier this view.
+    /// Retired groups return [`GroupError::Stale`], even if drawn earlier this view.
     fn draw_instance_group(&mut self, group: InstanceGroupRef) -> Result<(), GroupError> {
         unimplemented!("WorldDrawContext::draw_instance_group")
     }
-    /// Submit unlit ARGB world lines atomically. Invalid coordinates or widths,
-    /// or a batch exceeding the view's fixed capacity, leave the batch unchanged.
+    /// Submit unlit ARGB world lines atomically. Invalid coordinates or widths leave the
+    /// submitted geometry unchanged.
     fn lines(&mut self, lines: &[WorldLine]) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::world_draw_lines")
     }
     /// Submit unlit, alpha-blended world quads atomically, using the white atlas texel.
+    /// Refuses non-finite coordinates ([`DrawError::NonFinite`]); quad storage grows
+    /// dynamically into the GPU buffers with no fixed per-view cap.
     fn quads(&mut self, quads: &[WorldQuad]) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::world_draw_quads")
     }
-    /// Submit world quads drawn by the mod pipeline `pipeline`, atomically: its shader gets each
-    /// quad's texture coordinate and colour, and its blend and depth modes apply. The quads
-    /// count against the same per-view capacity as [`quads`](Self::quads), and within a stage
-    /// they draw after its plain quads and lines, in the order submitted. On `Err`, nothing
-    /// from this call is drawn.
+    /// Submit world quads drawn by the mod pipeline `pipeline`: shorthand over
+    /// [`Self::draw_vertices`] for pipelines using the default vertex format
+    /// (`VertexFormat::position_tex_color`) and [`PrimitiveTopology::Quads`]. Checks
+    /// `RenderPipelineRef` validity and staleness ([`PipelineDrawError::Pipeline`]), refuses
+    /// non-`Quads` pipelines
+    /// ([`PipelineDrawError::TopologyMismatch`]) and custom vertex-format pipelines
+    /// ([`PipelineDrawError::VertexFormatMismatch`]), skips any quad with non-finite coordinates
+    /// or UVs individually without rejecting valid quads in the same slice, and lets quad storage
+    /// grow dynamically into the GPU buffers. Within a stage, pipeline draws run after plain
+    /// quads and lines, in the order submitted.
     fn pipeline_quads(
         &mut self,
         pipeline: RenderPipelineRef,
@@ -539,20 +791,66 @@ pub trait WorldDrawContext {
     ) -> Result<(), PipelineDrawError> {
         unimplemented!("WorldDrawContext::pipeline_quads")
     }
+    /// Draw a retained GPU [`MeshRef`] with `pipeline`, recording a POD draw command with zero
+    /// per-frame CPU vertex copying. Validates pipeline liveness, mesh ownership/liveness,
+    /// per-binding strides against the pipeline's [`VertexFormat`] bindings, and vertex/index/
+    /// instance bounds before queueing (never panics, never triggers a GPU validation error).
+    fn draw_mesh(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        mesh: MeshRef,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<(), PipelineDrawError> {
+        let _ = (pipeline, mesh, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+    /// Draw transient per-frame vertex (and optional index) byte slices with `pipeline`,
+    /// uploaded into growing per-view GPU byte pages (bounded only by `max_buffer_size`).
+    /// Validates pipeline liveness, binding count and stride alignment, and vertex/index/instance
+    /// bounds before queueing.
+    fn draw_vertices(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        vertices: &[&[u8]],
+        indices: Option<(IndexFormat, &[u8])>,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<(), PipelineDrawError> {
+        let _ = (pipeline, vertices, indices, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+    /// Draw `draw.max_count` commands a compute shader wrote into a storage buffer
+    /// (vanilla's `RenderPass.drawIndexedIndirect(commands, drawCount)` and `drawIndirect`), with
+    /// no CPU readback, or with a count buffer as many as the GPU wrote, at most `max_count`. The
+    /// same draw on every backend and through a translated shader pack. See [`IndirectDraw`] for
+    /// the command layout. Everything is checked before anything is recorded (never panics,
+    /// never triggers a GPU validation error): pipeline liveness
+    /// ([`PipelineDrawError::Pipeline`]), mesh ownership, liveness and strides
+    /// ([`PipelineDrawError::Mesh`]), the command and count buffers' handles
+    /// ([`PipelineDrawError::Buffer`]) and their use as indirect arguments
+    /// ([`PipelineDrawError::InvalidIndirect`]), a count buffer the adapter cannot read
+    /// ([`PipelineDrawError::UnsupportedIndirectCount`]), and the bindings. A `max_count` of
+    /// zero is a legal no-op.
+    fn draw_indirect(&mut self, draw: &IndirectDraw<'_>) -> Result<(), PipelineDrawError> {
+        let _ = draw;
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
     /// A label at world position `at`, drawn as vanilla draws a name tag
     /// (`SubmitNodeCollection.submitNameTag`): 0.5 blocks above `at`, facing the camera,
-    /// 0.025 blocks per font pixel (so it shrinks with distance; scale by distance yourself
-    /// for a constant screen size), centred, in `text`'s styles. Without
+    /// [`NameTagOptions::scale`] blocks per font pixel, a name tag's 0.025 unless
+    /// [`NameTagOptions::with_scale`] sets another (so it shrinks with distance; scale by
+    /// distance yourself for a constant screen size), centred, in `text`'s styles. Without
     /// [`NameTagOptions::see_through`] it is drawn once, as a sneaking name: depth tested and
     /// translucent, the faded text on the backdrop, in [`NameTagOptions::light`] as given. With
     /// it, twice, as an unsneaking name: opaque in the world (sky and block light each at least
-    /// 2), and faded on the backdrop over everything, walls included, unlit. Labels draw with
-    /// the world's name tags, far to near, whatever the stage. Each glyph and backdrop quad, both copies counted, takes one of
-    /// the view's 4,096 quads shared with [`quads`](Self::quads) ([`usage`](Self::usage)).
-    /// Refuses a non-finite `at` ([`DrawError::NonFinite`]), text deeper than 512 component
-    /// nodes ([`DrawError::TextTooDeep`]) or otherwise refused ([`DrawError::TextRefused`]),
-    /// and a label past the quads left ([`DrawError::CapacityExceeded`]); on `Err` nothing
-    /// is drawn.
+    /// 2, or exactly [`NameTagOptions::light`] with [`NameTagOptions::exact_light`]), and
+    /// faded on the backdrop over everything, walls included, unlit. Labels draw with the
+    /// world's name tags, far to near, whatever the stage.
+    /// Refuses a non-finite `at`, or text positions that overflow f32 at a huge scale
+    /// ([`DrawError::NonFinite`]), and a scale that is not finite, or is zero or negative
+    /// ([`DrawError::InvalidScale`]); on `Err` nothing is drawn.
+    /// Only visible text and styles are used, not click, hover or opaque metadata.
     fn name_tag(
         &mut self,
         at: [f64; 3],
@@ -561,27 +859,81 @@ pub trait WorldDrawContext {
     ) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::name_tag")
     }
-    /// Queued counts and fixed capacities, shared by both depth modes and all listeners.
-    /// Capacity is allocated during setup, never grown during submission.
-    fn usage(&self) -> WorldDrawUsage {
-        unimplemented!("WorldDrawContext::world_draw_usage")
+    /// Draws `text` as [`BlockEntityDrawContext::text`] does, through the same glyph path, under
+    /// a pose of the mod's own: `pose` (row-major 3×4, as [`ModelInstance::transform`]) placed
+    /// at world position `origin`, the camera subtracted in `f64`. The line lies in the pose's
+    /// x-y plane, one unit a font pixel, y down, its left end at [`WorldTextOptions::at`],
+    /// read from +z: a sign's `scale(1/64, -1/64, 1/64)` for letters 8 pixels high, a name
+    /// tag's camera rotation ([`WorldRenderView::camera_rotation`]) and
+    /// `scale(0.025, -0.025, 0.025)` for a camera-facing line, then any roll, tilt or fixed
+    /// facing of the mod's own (`PoseStack.mulPose`, as `RenderLevelStageEvent` mods turn
+    /// their pose before `Font.drawInBatch`). Styles are drawn as name tags and text displays
+    /// draw them: each span's colour, bold, italic, underline, strikethrough, obfuscated, its
+    /// font, inline objects and `§` codes, right-to-left text in visual order. `options` are
+    /// `Font.drawInBatch`'s colour, shadow, backdrop, light and display mode, plus
+    /// [`WorldTextOptions::glowing`] and [`WorldTextOptions::outline`] as glowing sign text
+    /// (`Font.drawInBatch8xOutline`). Depth-tested text draws with the world's name tags, far to
+    /// near by `origin`, and see-through text over everything after them, whatever the stage.
+    /// Only the side the line reads from shows: seen from its -z side it draws nothing, as
+    /// vanilla's back-face culled text pipelines (and a pack's `core/text`) draw nothing.
+    /// Returns the width drawn, in font pixels (`Font.width`, rounded up).
+    /// Refuses a non-finite `origin`, `pose` or `options.at`, or a finite one that overflows a
+    /// corner to infinity or NaN ([`DrawError::NonFinite`]); on `Err` nothing is drawn. Only visible text and styles are used, not click, hover or
+    /// opaque metadata.
+    fn text(
+        &mut self,
+        origin: [f64; 3],
+        pose: [f32; 12],
+        text: &Text,
+        options: WorldTextOptions,
+    ) -> Result<f32, DrawError> {
+        unimplemented!("WorldDrawContext::text")
     }
-    /// Draw every copy in `instances` of the resolved `model`.
+    /// The width of `text` in font pixels as [`Self::text`] draws it, styles included
+    /// (`Font.width`), to lay a line out (centre it at minus half its width) before drawing it.
+    fn text_width(&self, text: &Text) -> f32 {
+        unimplemented!("WorldDrawContext::text_width")
+    }
+    /// Draws a mesh laid out by
+    /// [`ClientTextClientHost::prepare_text`](crate::prelude::ClientTextClientHost::prepare_text)
+    /// under `pose` at `origin`, as [`Self::text`] draws its text with its options, each vertex's
+    /// colour multiplied by `0xAARRGGBB` `argb` (a fade): with `0xFFFFFFFF`, exactly the
+    /// vertices [`Self::text`] draws. Returns the width drawn, in font pixels. Refuses what
+    /// [`Self::text`] refuses ([`DrawError::NonFinite`]) and a stale mesh
+    /// ([`DrawError::StaleTextMesh`]); on `Err` nothing is drawn.
+    fn draw_text_mesh(
+        &mut self,
+        mesh: TextMeshRef,
+        origin: [f64; 3],
+        pose: [f32; 12],
+        argb: u32,
+    ) -> Result<f32, DrawError>;
+    /// Draw every valid visible copy in `instances` of the resolved `model`.
     ///
     /// One batch per model. The engine uploads only the instance records on the opaque
     /// and cutout route, and bakes the same prepared geometry on the CPU when a shader
-    /// pack, a copy with an [`Overlay`], or another route cannot take instances. A
+    /// pack, a copy with an [`Overlay`], a [`ModelInstance::color`] other than white, a
+    /// [`ModelInstance::hidden_faces`] or another route cannot take instances. A
     /// `shaders/` pack shades those copies as block entities, with the program that shades
-    /// [`BlockEntityDrawContext::model`]. A model with a translucent face is refused with
-    /// [`InstanceError::Translucent`] and is never drawn as solid.
+    /// [`BlockEntityDrawContext::model`], except the translucent copies below and copies of a
+    /// block state model, which take the terrain model materials. A copy with a colour alpha below `0xFF`, or of a model
+    /// with a translucent face, is drawn in the sorted translucent material vanilla uses for a
+    /// translucent block outside the terrain (`translucent_moving_block`: alpha blended, depth
+    /// tested, depth written, back faces culled), their quads sorted far to near each frame as
+    /// vanilla's `sortOnUpload` does. The special renderer's part of a block state model
+    /// (`RenderAssets::block_state_model`) follows its copy's faces in the entity materials,
+    /// multiplied by [`ModelInstance::color`], and blends as `entity_translucent` when that
+    /// colour's alpha is below `0xFF`; the end portal's and gateway's starfield ignores the
+    /// colour, as vanilla's `end_portal` render type does. Quads of that part whose pose throws
+    /// them past the finite range are skipped individually.
     /// Tint is `0xAARRGGBB` and light is [`LightCoords`]: both stay in
     /// vanilla's space, and the engine converts them to the frame. A tint's alpha
     /// multiplies only faces that have a tint index, the same as vanilla's model
-    /// renderer. The view budget is 16,384 copies. Pass at most that many: a longer
-    /// list is refused with [`InstanceError::CapacityExceeded`] before any copy is
-    /// examined. On wasm the guest pays for the list it passes, because the runtime
-    /// lifts the slice before that check. Within the bound, copies outside the frustum
-    /// are omitted and do not count. On `Err`, nothing from this call is drawn.
+    /// renderer; [`ModelInstance::color`] multiplies every face. Each copy is culled against
+    /// the view frustum first; individual visible copies with non-finite coordinates or
+    /// transforms, or light channels outside `0..=15`, are skipped without rolling back
+    /// valid copies in the same slice. Storage grows dynamically (falling back to CPU baking
+    /// beyond GPU buffer room). Stale or unknown models return [`InstanceError::Model`].
     fn draw_model_instances(
         &mut self,
         model: ModelRef,
@@ -589,5 +941,263 @@ pub trait WorldDrawContext {
     ) -> Result<(), InstanceError> {
         let _ = (model, instances);
         unimplemented!("WorldDrawContext::draw_model_instances")
+    }
+    /// Run `draw` with `modifier` pushed onto the active pipeline modifier stack (NeoForge's
+    /// `RenderSystem.renderWithPipelineModifier`). Applies to `lines`, `quads`, `pipeline_quads`,
+    /// and `draw_model_instances` drawn inside `draw` (not `name_tag` labels). Only the
+    /// modifier's `depth` applies to the built-in `lines`, `quads` and `draw_model_instances`;
+    /// the whole `PipelineModifier` applies to a registered pipeline drawn with `pipeline_quads`.
+    ///
+    /// Scopes nest: the most recently pushed modifier applies first, then older ones, so for a
+    /// field set by two modifiers the outermost wins (`PipelineModifierStack.apply`). The
+    /// modifier is popped automatically when `draw` returns or unwinds.
+    fn with_pipeline_modifier(
+        &mut self,
+        modifier: PipelineModifierRef,
+        draw: &mut dyn FnMut(&mut dyn WorldDrawContext),
+    ) {
+        let _ = (modifier, draw);
+    }
+    /// Supply this frame's value for a mod-declared shader-pack uniform ([`PackUniformDecl`]).
+    /// Returns `true` when `name` matches a registered mod uniform with the matching
+    /// [`PackUniformType`], and `false` otherwise (never panics). When the declaration specifies
+    /// a `previous_name`, the engine automatically tracks the prior frame's value under it.
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) -> bool {
+        let _ = (name, value);
+        false
+    }
+    /// Whether the active Iris/OptiFine shader pack currently routes `pipeline` through one of
+    /// its translated programs ([`PackOverrideState::Bound`]), fell back to the mod's own shader
+    /// ([`PackOverrideState::UnboundPack`]), or no shader pack is active
+    /// ([`PackOverrideState::NoPack`]).
+    fn pack_override_state(
+        &self,
+        pipeline: RenderPipelineRef,
+    ) -> Result<PackOverrideState, RenderPipelineError> {
+        let _ = pipeline;
+        Ok(PackOverrideState::NoPack)
+    }
+}
+/// CPU-side submission of batches for the current world view. The renderer uploads them after
+/// this hook, before it opens any pass that may draw them.
+pub trait PrepareRenderBuffersContext {
+    /// Prepare an atomic batch of unlit ARGB world lines for `stage`.
+    fn lines(
+        &mut self,
+        stage: RenderLevelStage,
+        lines: &[WorldLine],
+    ) -> Result<PreparedWorldDraw, DrawError>;
+
+    /// Prepare an atomic batch of unlit, alpha-blended world quads for `stage`.
+    fn quads(
+        &mut self,
+        stage: RenderLevelStage,
+        quads: &[WorldQuad],
+    ) -> Result<PreparedWorldDraw, DrawError>;
+
+    /// Prepare a batch of mod-pipeline quads for `stage` (standard pass stages or
+    /// [`RenderLevelStage::OitTranslucent`]). Refuses pipelines whose effective
+    /// [`PrimitiveTopology`] is not [`PrimitiveTopology::Quads`]
+    /// ([`PipelineDrawError::TopologyMismatch`]). At `OitTranslucent`, a pipeline without
+    /// [`RenderPipeline::order_independent`] or with [`PipelineBlend::Opaque`] is refused with
+    /// [`PipelineDrawError::Pipeline`] (`RenderPipelineError::Invalid`), logged once per mod and
+    /// pipeline. Individual quads with non-finite coordinates or UVs are skipped.
+    fn pipeline_quads(
+        &mut self,
+        stage: RenderLevelStage,
+        pipeline: RenderPipelineRef,
+        quads: &[PipelineQuad],
+    ) -> Result<PreparedWorldDraw, PipelineDrawError> {
+        let _ = (stage, pipeline, quads);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Prepare a retained GPU [`MeshRef`] draw for `stage` (standard pass stages or
+    /// [`RenderLevelStage::OitTranslucent`]).
+    fn draw_mesh(
+        &mut self,
+        stage: RenderLevelStage,
+        pipeline: RenderPipelineRef,
+        mesh: MeshRef,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<PreparedWorldDraw, PipelineDrawError> {
+        let _ = (stage, pipeline, mesh, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Prepare a transient per-frame vertex/index draw for `stage` (standard pass stages or
+    /// [`RenderLevelStage::OitTranslucent`]).
+    fn draw_vertices(
+        &mut self,
+        stage: RenderLevelStage,
+        pipeline: RenderPipelineRef,
+        vertices: &[&[u8]],
+        indices: Option<(IndexFormat, &[u8])>,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<PreparedWorldDraw, PipelineDrawError> {
+        let _ = (stage, pipeline, vertices, indices, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Prepare a GPU-driven [`IndirectDraw`] for `stage` (standard pass stages or
+    /// [`RenderLevelStage::OitTranslucent`]), checked as
+    /// [`WorldDrawContext::draw_indirect`] checks it.
+    fn draw_indirect(
+        &mut self,
+        stage: RenderLevelStage,
+        draw: &IndirectDraw<'_>,
+    ) -> Result<PreparedWorldDraw, PipelineDrawError> {
+        let _ = (stage, draw);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+}
+
+/// Draw batches prepared for the active standard render stage, in call order.
+pub trait WorldPassDrawContext {
+    /// Draw a batch returned by `PrepareRenderBuffersContext`. A batch for another view or
+    /// stage is refused, leaving the current pass unchanged.
+    fn draw(&mut self, batch: PreparedWorldDraw) -> Result<(), PreparedWorldDrawError>;
+}
+
+/// Draw batches prepared for the active order-independent transparency (OIT) sub-pass.
+pub trait WorldOitPassDrawContext {
+    /// Which OIT sub-pass is currently active (`DepthBounds`, `Transmittance`, or `Accumulate`).
+    fn oit_stage(&self) -> OitStage;
+
+    /// Draw a lines or quads batch prepared for this view and sub-pass, in call order.
+    fn draw(&mut self, batch: PreparedWorldDraw) -> Result<(), PreparedWorldDrawError>;
+}
+/// Stage capability passed to [`Hooks::render_level_stage`](crate::Hooks::render_level_stage).
+/// Distinguishes no-pass stages (`AfterSky`, `AfterLevel`), standard world render passes, and
+/// OIT translucent sub-passes.
+pub trait RenderLevelStageContext {
+    /// The active pass capability for this stage, or [`StagePass::None`] for no-pass stages.
+    fn pass(&mut self) -> StagePass<'_> {
+        StagePass::None
+    }
+    /// Whether this stage provides an active render pass.
+    fn has_render_pass(&self) -> bool {
+        false
+    }
+    /// Borrow the standard world-pass draw context if this is a standard pass stage.
+    fn world_pass(&mut self) -> Option<&mut dyn WorldPassDrawContext> {
+        match self.pass() {
+            StagePass::World(pass) => Some(pass),
+            StagePass::None | StagePass::Oit(_, _) => None,
+        }
+    }
+    /// Borrow the active OIT sub-pass stage and draw context if this is an OIT stage.
+    fn oit_pass(&mut self) -> Option<(OitStage, &mut dyn WorldOitPassDrawContext)> {
+        match self.pass() {
+            StagePass::Oit(stage, pass) => Some((stage, pass)),
+            StagePass::None | StagePass::World(_) => None,
+        }
+    }
+}
+
+/// Draw recorder handed to a pass callback inside [`FrameGraphContext::add_pass`].
+///
+/// Draws are recorded as data during [`crate::Hooks::frame_graph_setup`] and executed when the
+/// pass runs in the compiled frame graph. Self-sampling the pass's own target returns
+/// [`PipelineDrawError::TargetReadWriteHazard`].
+pub trait OffscreenDrawContext {
+    /// Record a retained GPU [`MeshRef`] draw into this offscreen pass. Checked as
+    /// [`WorldDrawContext::draw_mesh`] checks it: [`PipelineDrawError::InvalidRange`] for a
+    /// range outside the mesh, and for a `Quads`, `Lines` or `TriangleFan` draw whose generated
+    /// indices would not fit the device's largest buffer. A refused draw records nothing.
+    fn draw_mesh(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        mesh: MeshRef,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<(), PipelineDrawError> {
+        let _ = (pipeline, mesh, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Record a transient per-frame vertex/index draw into this offscreen pass. Checked as
+    /// [`WorldDrawContext::draw_vertices`] checks it: [`PipelineDrawError::InvalidRange`] for an
+    /// index that, after `base_vertex`, addresses a record below 0 or past the shortest
+    /// vertex-step slice, for an instance range past an instance-step slice, and for generated
+    /// indices too large for the device's largest buffer. A refused draw records nothing.
+    fn draw_vertices(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        vertices: &[&[u8]],
+        indices: Option<(IndexFormat, &[u8])>,
+        draw: MeshDraw,
+        bindings: &DrawBindings<'_>,
+    ) -> Result<(), PipelineDrawError> {
+        let _ = (pipeline, vertices, indices, draw, bindings);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Record a GPU-driven [`IndirectDraw`] into this offscreen pass, checked as
+    /// [`WorldDrawContext::draw_indirect`] checks it. A compute node earlier in the graph can
+    /// write the commands this pass reads.
+    fn draw_indirect(&mut self, draw: &IndirectDraw<'_>) -> Result<(), PipelineDrawError> {
+        let _ = draw;
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+
+    /// Shorthand for drawing [`PipelineQuad`]s into this offscreen pass with a quad pipeline of the
+    /// default vertex format (`VertexFormat::position_tex_color`).
+    fn pipeline_quads(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        quads: &[PipelineQuad],
+    ) -> Result<(), PipelineDrawError> {
+        let _ = (pipeline, quads);
+        Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid))
+    }
+}
+
+/// Per-frame graph setup surface passed to
+/// [`crate::Hooks::frame_graph_setup`] (NeoForge 26.3's `FrameGraphSetupEvent`, vanilla
+/// `FrameGraphBuilder`).
+pub trait FrameGraphContext {
+    /// Allocate a transient per-frame offscreen render target (`FrameGraphBuilder.createInternal`).
+    ///
+    /// Pooled across frames and released after the last pass in the compiled graph that reads it.
+    /// Passes that write only to transient targets with no downstream reader reaching an external
+    /// target (`FrameTarget::Mod` or a built-in `LevelTargetBundle` target) are culled unless
+    /// `disable_culling` is set.
+    fn create_transient(
+        &mut self,
+        desc: &RenderTargetDescriptor,
+    ) -> Result<TransientTargetId, RenderTargetError> {
+        let _ = desc;
+        Err(RenderTargetError::Unavailable)
+    }
+
+    /// Add a data-driven offscreen render pass to this frame's graph
+    /// (`FrameGraphBuilder.addPass`).
+    ///
+    /// `record` records draw commands synchronously during setup. Kept passes are executed in
+    /// deterministic topological order (registration order breaks ties); cycles are refused with
+    /// [`FrameGraphError::Cycle`] without panicking or breaking other passes in the frame.
+    fn add_pass(
+        &mut self,
+        desc: FramePassDescriptor,
+        record: &mut dyn FnMut(&mut dyn OffscreenDrawContext),
+    ) -> Result<FramePassId, FrameGraphError> {
+        let _ = (desc, record);
+        Err(FrameGraphError::Unavailable)
+    }
+
+    /// Add a compute node to this frame's graph: `record` issues dispatches synchronously during
+    /// setup, and the graph runs them outside any render pass at the node's place in the
+    /// topological order. Never culled. A dispatch the device cannot run is refused by
+    /// [`ComputeDispatchContext`] with an `Err`, never a panic.
+    fn add_compute_pass(
+        &mut self,
+        desc: ComputePassDescriptor,
+        record: &mut dyn FnMut(&mut dyn ComputeDispatchContext),
+    ) -> Result<FramePassId, FrameGraphError> {
+        let _ = (desc, record);
+        Err(FrameGraphError::Unavailable)
     }
 }

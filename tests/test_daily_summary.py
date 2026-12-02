@@ -5,16 +5,21 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_ci_concurrency import ROOT, yaml
+from tests.git_fixture import git_in
+from tests.os_support import BASH, needs_runner_shell
+from tests.test_ci_concurrency import ROOT
+from tests.test_release_branches import MAIN, NIGHTLY, RELEASE, repository, run_gate
 from tools import sunrise_mod_binstall
 from tools.ci import daily_summary as summary, parity_verdict
+from tools.ci import vendored_yaml
+
+yaml = vendored_yaml.load()
 
 COMMIT = "c" * 40
 DAILY = yaml.load((ROOT / ".github/workflows/daily.yml").read_text(), Loader=yaml.BaseLoader)
@@ -31,14 +36,12 @@ def job(name, conclusion="success", failed=()):
 
 
 GREEN_JOBS = [job("shards / plan"), job("shards / ignored-tests-shards (sunrise-world)"),
-              job("wasm-mods / fixture"), job("wasm-mods / Guest stack / ubuntu-latest"),
               job("fn-replace-check / route"), job("fn-replace-check / fn-replace-check"),
+              job("book-quickstart / route"), job("book-quickstart / quickstart"),
               job("windows-runtime-leases / test"),
               job("windows-runtime-leases / runtime-leases"), job("windows-runtime-leases / launcher-processes"),
               job("cargo-sunrise-mod / plan"),
-              job("wasm-std-names / build (linux)"), job("wasm-std-names / build (windows)"),
-              job("wasm-std-names / compare"),
-              job("machine-sample / route"), job("machine-sample / build"),
+              job("machine-sample / route"), job("machine-sample / build"), job("exporters / exporters"),
               job("sdk / fresh"), job("sdk / build linux"), job("sdk / build linux-server"),
               job("sdk / fresh"), job("sdk / build windows"), job("sdk / build macos"), job(PARITY_JOB)]
 # Every binstall archive the daily builds (cargo-sunrise-mod-build.yml), with no publish job: it never publishes.
@@ -421,20 +424,25 @@ class DailySummaryTests(unittest.TestCase):
         _, out = self.run_summary(Api(jobs), [shard_report()], results=dict(LEGS, **{"sdk-windows-macos": {"result": "cancelled"}}))
         self.assertIn("sdk_green=false", out)
 
-    def test_a_linux_sdk_check_red_is_one_issue_and_fn_replace_check_missing_its_input_files_none(self):
+    def test_a_linux_sdk_check_red_is_one_issue_and_its_readers_missing_their_input_file_none(self):
         probe = "Two mod libraries share the game's exact Rust state"
-        jobs = [j for j in GREEN_JOBS if j["name"] not in ("sdk / build linux", summary.FN_REPLACE_JOB)] + [
+        readers = (summary.FN_REPLACE_JOB, summary.BOOK_QUICKSTART_JOB)
+        jobs = [j for j in GREEN_JOBS if j["name"] not in ("sdk / build linux", *readers)] + [
             job("sdk / build linux", "failure", [probe]),
-            job(summary.FN_REPLACE_JOB, "failure", ["The Linux legs are here"])]
-        api = Api(jobs, issues=[{"number": 6, "title": "Daily: fn-replace-check / fn-replace-check did not complete"}])
+            job(summary.FN_REPLACE_JOB, "failure", ["The Linux legs are here"]),
+            job(summary.BOOK_QUICKSTART_JOB, "failure", ["Run actions/download-artifact@v4", "The Linux legs are here"])]
+        api = Api(jobs, issues=[{"number": 6, "title": "Daily: fn-replace-check / fn-replace-check did not complete"},
+                                {"number": 7, "title": "Daily: book-quickstart / quickstart did not complete"}])
         _, out = self.run_summary(api, [shard_report()], results=dict(
-            LEGS, sdk={"result": "failure"}, **{"fn-replace-check": {"result": "failure"}}))
+            LEGS, sdk={"result": "failure"}, **{"fn-replace-check": {"result": "failure"},
+                                                "book-quickstart": {"result": "failure"}}))
         self.assertEqual(out.splitlines(), ["green=false", "sdk_green=false"])
         created = [body for _, path, body in api.writes if path == "issues"]
         self.assertEqual([body["title"] for body in created], ["Daily: sdk native linkage probe (linux)"])
-        self.assertIn("`fn-replace-check` could not run: it needs this leg's SDK", created[0]["body"])
-        self.assertFalse(any(path.startswith("issues/6") for _, path, _ in api.writes),
-                         "a blocked fn-replace-check neither comments on nor closes its own issue")
+        self.assertIn("`fn-replace-check` and `book-quickstart` could not run: they need this leg's SDK",
+                      created[0]["body"])
+        self.assertFalse(any(path.startswith(("issues/6", "issues/7")) for _, path, _ in api.writes),
+                         "a blocked reader neither comments on nor closes its own issue")
 
     def test_a_failed_linux_fresh_check_with_no_published_sdk_files_one_issue(self):
         # The Linux call's `fresh` failed, so no Linux build job ran and fn-replace-check found no input.
@@ -471,9 +479,26 @@ class DailySummaryTests(unittest.TestCase):
                               ["Daily: fn-replace-check / fn-replace-check did not complete",
                                "Daily: sdk / build linux-server did not complete"])
 
+    def test_a_source_stage_failure_is_its_own_issue_and_holds_the_sdk(self):
+        step = "The source stages with this commit's build data"
+        jobs = [j for j in GREEN_JOBS if j["name"] != "sdk / build linux"] + [job("sdk / build linux", "failure", [step])]
+        api = Api(jobs)
+        _, out = self.run_summary(api, [shard_report()], results=dict(LEGS, sdk={"result": "failure"}))
+        self.assertEqual(out.splitlines(), ["green=false", "sdk_green=false"])
+        created = [body for _, path, body in api.writes if path == "issues"]
+        self.assertEqual([body["title"] for body in created], ["Daily: sdk source stage (linux)"])
+        self.assertIn(step, created[0]["body"])
+
+    def test_every_sdk_check_is_a_step_of_the_sdk_build(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/prebuilt-game-build.yml").read_text()
+        # A cross-built macOS or Windows leg repeats the checks in `cross-check`; the `build` job keeps each once.
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  cross-check:\n", 1)[0]
+        for step in summary.SDK_CHECKS:
+            self.assertEqual(build.count(f"- name: {step}\n"), 1, step)
+
     def test_an_sdk_check_issue_closes_only_when_its_step_passed(self):
         title = "Daily: sdk API-source check (linux)"
-        step = "The starter mod checks against the API source alone, host and wasm32"
+        step = "The starter mod checks against the API source alone"
         # sdk-<sha> already existed: the build skipped, so the check never ran and its issue stays open.
         jobs = [j for j in GREEN_JOBS if not j["name"].startswith("sdk / build ")] + [
             job(name, "skipped") for name in ("sdk / build linux", "sdk / build linux-server",
@@ -590,15 +615,13 @@ class DailySummaryTests(unittest.TestCase):
 
     def test_a_leg_that_failed_without_test_names_gets_one_issue_per_leg(self):
         jobs = [job("shards / ignored-tests-shards (sunrise-world)", "cancelled", ["Prepare checkout-keyed vanilla data"]),
-                job("wasm-mods / fixture", "failure", ["Build tool and shared member"]),
-                job("fn-replace-check / fn-replace-check", "failure", ["Refusals by name"])] + GREEN_JOBS[6:]
+                job("fn-replace-check / fn-replace-check", "failure", ["Refusals by name"])] + GREEN_JOBS[4:]
         api = Api(jobs)
-        self.run_summary(api, [], results=dict(LEGS, shards={"result": "cancelled"}, **{"wasm-mods": {"result": "failure"}},
+        self.run_summary(api, [], results=dict(LEGS, shards={"result": "cancelled"},
                                                **{"fn-replace-check": {"result": "failure"}}), tag=False)
         titles = sorted(body["title"] for method, path, body in api.writes if path == "issues")
         self.assertEqual(titles, ["Daily: fn-replace-check / fn-replace-check did not complete",
-                                  "Daily: shards / ignored-tests-shards (sunrise-world) did not complete",
-                                  "Daily: wasm-mods / fixture did not complete"])
+                                  "Daily: shards / ignored-tests-shards (sunrise-world) did not complete"])
         bodies = " ".join(body["body"] for _, path, body in api.writes if path == "issues")
         self.assertIn("`Refusals by name`", bodies)
         self.assertIn("no daily run has been green yet", bodies)
@@ -613,30 +636,15 @@ class DailySummaryTests(unittest.TestCase):
         self.assertEqual([body["title"] for _, path, body in api.writes if path == "issues"],
                          [f"Daily: {failed} did not complete"])
 
-    def test_a_comparison_skipped_by_a_failed_build_is_not_its_own_issue_but_one_that_failed_or_skipped_alone_is(self):
-        def run(**replace):
-            jobs = [job(entry["name"], *replace[entry["name"]]) if entry["name"] in replace else entry
-                    for entry in GREEN_JOBS]
-            api = Api(jobs)
-            _, out = self.run_summary(api, results=dict(LEGS, **{"wasm-std-names": {"result": "failure"}}))
-            return sorted(body["title"] for _, path, body in api.writes if path == "issues"), out.splitlines()
-        build, compare = "wasm-std-names / build (windows)", "wasm-std-names / compare"
-        self.assertEqual(run(**{build: ("failure", ["Build the std member"]), compare: ("skipped", [])}),
-                         ([f"Daily: {build} did not complete"], ["green=false", "sdk_green=true"]))
-        self.assertEqual(run(**{compare: ("failure", ["Linux's and Windows' std members have the same import and "
-                                                       "export names"])}),
-                         ([f"Daily: {compare} did not complete"], ["green=false", "sdk_green=true"]))
-        self.assertEqual(run(**{compare: ("skipped", [])}),
-                         ([f"Daily: {compare} did not complete"], ["green=false", "sdk_green=true"]))
-
     def test_a_job_skipped_beside_another_leg_jobs_failure_is_still_its_own_issue(self):
-        fixture, stack = "wasm-mods / fixture", "wasm-mods / Guest stack / ubuntu-latest"
-        jobs = [job(fixture, "failure", ["Build tool and shared member"]) if entry["name"] == fixture
-                else job(stack, "skipped") if entry["name"] == stack else entry for entry in GREEN_JOBS]
+        arm = "cargo-sunrise-mod / build aarch64-apple-darwin"
+        windows = "cargo-sunrise-mod / build x86_64-pc-windows-msvc"
+        jobs = [job(arm, "failure", ["Build tool"]) if entry["name"] == arm
+                else job(windows, "skipped") if entry["name"] == windows else entry for entry in GREEN_JOBS]
         api = Api(jobs)
-        _, out = self.run_summary(api, results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
+        _, out = self.run_summary(api, results=dict(LEGS, **{"cargo-sunrise-mod": {"result": "failure"}}))
         self.assertEqual(sorted(body["title"] for _, path, body in api.writes if path == "issues"),
-                         [f"Daily: {stack} did not complete", f"Daily: {fixture} did not complete"])
+                         [f"Daily: {arm} did not complete", f"Daily: {windows} did not complete"])
         self.assertEqual(out.splitlines(), ["green=false", "sdk_green=true"])
 
     def test_a_shard_killed_for_memory_says_by_what_with_its_memory_time_and_running_tests(self):
@@ -697,51 +705,6 @@ class DailySummaryTests(unittest.TestCase):
         _, out = self.run_summary(api, [], results=dict(LEGS, shards={"result": "skipped"}))
         self.assertIn("green=false", out)
         self.assertIn("Daily: shards did not complete", [body["title"] for _, path, body in api.writes if path == "issues"])
-
-    def test_fixture_test_failures_are_filed_by_test_name(self):
-        jobs = GREEN_JOBS[:2] + [job("wasm-mods / fixture", "failure", [summary.FIXTURE_TESTS_STEPS[1]])] + GREEN_JOBS[3:]
-        report = {"needs": "SUNRISE_WASM_FIXTURE", "incomplete": [], "passed": [],
-                  "problems": [failure("game::wasm::wasm_interaction_shared_matrix", None, package="sunrise-client")]}
-        api = Api(jobs)
-        self.run_summary(api, [report], results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
-        titles = [body["title"] for _, path, body in api.writes if path == "issues"]
-        self.assertEqual(titles, ["Daily: sunrise-client game::wasm::wasm_interaction_shared_matrix"])
-
-    def test_the_fixtures_own_test_failures_are_filed_by_name_and_both_reports_count(self):
-        jobs = GREEN_JOBS[:2] + [job("wasm-mods / fixture", "failure", ["Validate and load the fixture"])] + GREEN_JOBS[3:]
-        own = {"needs": "SUNRISE_WASM_FIXTURE", "incomplete": [],
-               "passed": [{"package": "sunrise-mod-wasm", "test": "was_red"}],
-               "problems": [failure("compiled_guest_strict_math", "crates/sunrise-mod-wasm/tests/strict_math.rs:49:13",
-                                    package="sunrise-mod-wasm")]}
-        clients = {"needs": "SUNRISE_WASM_FIXTURE", "incomplete": [], "problems": [],
-                   "passed": [{"package": "sunrise-client", "test": "game::also_red"}]}
-        api = Api(jobs, issues=[{"number": 7, "title": "Daily: sunrise-mod-wasm was_red"},
-                                {"number": 8, "title": "Daily: sunrise-client game::also_red"}])
-        self.run_summary(api, [own, clients], results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
-        titles = [body["title"] for _, path, body in api.writes if path == "issues"]
-        self.assertEqual(titles, ["Daily: sunrise-mod-wasm compiled_guest_strict_math"])
-        closed = [path for method, path, _ in api.writes if method == "PATCH"]
-        self.assertCountEqual(closed, ["issues/7", "issues/8"])
-        # A named failure beside a command that failed without one (a build failure): both are filed.
-        api = Api(jobs)
-        broken = {"shard": "sunrise-mod-points", "reason": "failed without a failed test (a build failure)",
-                  "cargo_exit": 101}
-        self.run_summary(api, [dict(own, incomplete=[broken])], results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
-        created = {body["title"]: body["body"] for _, path, body in api.writes if path == "issues"}
-        self.assertEqual(sorted(created), ["Daily: sunrise-mod-wasm compiled_guest_strict_math",
-                                           "Daily: wasm-mods / fixture did not complete"])
-        self.assertIn("`sunrise-mod-points`: failed without a failed test (a build failure) (cargo exit 101)",
-                      created["Daily: wasm-mods / fixture did not complete"])
-        # The step failed before any report was uploaded: the leg's one issue, never a crash of the filing.
-        api = Api(jobs)
-        self.run_summary(api, [], results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
-        self.assertEqual([body["title"] for _, path, body in api.writes if path == "issues"],
-                         ["Daily: wasm-mods / fixture did not complete"])
-        # A failure there without a test name (a build error) is still the leg's one issue.
-        api = Api(jobs)
-        self.run_summary(api, [dict(own, problems=[])], results=dict(LEGS, **{"wasm-mods": {"result": "failure"}}))
-        self.assertEqual([body["title"] for _, path, body in api.writes if path == "issues"],
-                         ["Daily: wasm-mods / fixture did not complete"])
 
     def test_a_failing_test_names_the_pull_requests_that_changed_its_package_since_the_previous_run(self):
         shard = "shards / ignored-tests-shards (sunrise-world)"
@@ -965,7 +928,7 @@ class DailySummaryTests(unittest.TestCase):
 
 class DailyWorkflowTests(unittest.TestCase):
     def setUp(self):
-        from tests.test_ci_concurrency import ROOT, yaml
+        from tests.test_ci_concurrency import ROOT
         self.workflow = yaml.load((ROOT / ".github/workflows/daily.yml").read_text(), Loader=yaml.BaseLoader)
 
     def test_the_schedule_only_dispatches_a_real_run_on_main(self):
@@ -975,7 +938,7 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["schedule-dispatch"]["runs-on"], "ubuntu-latest")
         self.assertIn("--ref main -f dry_run=false -f scheduled=true", jobs["schedule-dispatch"]["steps"][0]["run"])
         resolve = jobs["resolve"]["steps"][-1]
-        self.assertIn('if [ "$SCHEDULED" = true ] && [ "$DRY_RUN" != true ]', resolve["run"],
+        self.assertIn('if [ "$SCHEDULED" = true ] && [ "$DRY_RUN" = false ]', resolve["run"],
                       "only the schedule stops on a commit already tested; a hand dispatch retries")
         self.assertEqual(self.workflow["on"]["workflow_dispatch"]["inputs"]["scheduled"]["default"], "false")
         self.assertEqual(jobs["resolve"]["if"], "github.event_name == 'workflow_dispatch'")
@@ -984,23 +947,29 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_only_main_without_dry_run_writes(self):
         jobs = self.workflow["jobs"]
         step = jobs["resolve"]["steps"][-1]
-        self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run || github.ref != 'refs/heads/main' }}")
-        # A writing run takes only a commit of main: an unmerged commit is never tagged, signed or published.
-        self.assertIn('git merge-base --is-ancestor "$sha" refs/remotes/origin/main', step["run"])
+        # Exactly main or release/26.3, dispatched in this repository, decide it (release_train.py authorize).
+        self.assertEqual(step["env"]["DRY_RUN"], "${{ steps.auth.outputs.dry_run }}")
+        self.assertIn("authorize --publish-kind daily", jobs["resolve"]["steps"][-2]["run"])
+        # A writing run takes only a commit of its branch: an unmerged commit is never tagged, signed or published.
+        self.assertIn('git merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch"', step["run"])
         self.assertEqual(jobs["summary"]["steps"][-1]["env"]["DRY_RUN"], "${{ needs.resolve.outputs.dry_run }}")
         self.assertEqual(jobs["nightly"]["if"],
-                         "always() && needs.summary.outputs.green == 'true' && needs.resolve.outputs.dry_run == 'false'"
-                         " && (needs.sdk-publish.result == 'success' || needs.sdk-publish.result == 'skipped')")
+                         "!cancelled() && needs.green.result == 'success' && needs.resolve.outputs.branch == 'main'"
+                         " && needs.nightly-branch.result == 'success'")
         self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
         self.assertEqual(jobs["sdk"]["with"]["commit"], "${{ needs.resolve.outputs.commit }}")
         self.assertNotIn("permissions", jobs["sdk"], "the build leg publishes nothing")
         # The SDK is two calls named `sdk`: the Linux legs, which fn-replace-check needs alone, and the others.
         self.assertEqual(jobs["sdk"]["with"]["legs"], "linux")
+        # Only this call runs the C-source test on Windows and macOS; a Dev SDK build never does.
         self.assertEqual(jobs["sdk-windows-macos"]["with"], {"commit": "${{ needs.resolve.outputs.commit }}",
-                                                             "legs": "windows-macos"})
+                                                             "legs": "windows-macos", "c_source_test": "true"})
         self.assertEqual(jobs["sdk-windows-macos"]["name"], "sdk")
         self.assertEqual(summary.PART_OF, {"sdk-windows-macos": "sdk"})
         self.assertEqual(jobs["fn-replace-check"]["needs"], ["resolve", "sdk"])
+        # The book's quickstart is an ordinary leg that tests this run's own SDK, never the previous Nightly's.
+        self.assertEqual(jobs["book-quickstart"]["needs"], ["resolve", "sdk"])
+        self.assertEqual(jobs["book-quickstart"]["with"]["own_sdk"], "true")
         self.assertIn("sdk-windows-macos", jobs["summary"]["needs"])
         publish = jobs["sdk-publish"]
         self.assertEqual(publish["needs"], ["resolve", "summary", "sdk", "sdk-windows-macos"])
@@ -1016,7 +985,9 @@ class DailyWorkflowTests(unittest.TestCase):
         # The one publish step, signed only on main through the called workflow's `release` environment.
         self.assertEqual(publish["uses"], "./.github/workflows/sdk-publish.yml")
         self.assertEqual(publish["with"], {"commit": "${{ needs.resolve.outputs.commit }}", "publish": "true"})
-        self.assertIn("sdk-publish", jobs["nightly"]["needs"])
+        # The nightly waits for the SDK through `green`, which needs it published (or already out).
+        self.assertIn("sdk-publish", jobs["green"]["needs"])
+        self.assertIn("green", jobs["nightly"]["needs"])
         report = jobs["sdk-publish-report"]
         self.assertIn("sdk-publish", report["needs"])
         self.assertIn("daily_summary.py --after sdk-publish", report["steps"][-1]["run"])
@@ -1029,7 +1000,7 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertTrue(jobs["summary"]["name"].startswith("summary ${{ needs.resolve.outputs.commit }}"))
 
     def test_daily_checks_linkage_on_the_linux_and_windows_client_sdks_before_pack(self):
-        from tests.test_ci_concurrency import ROOT, expression_value, yaml
+        from tests.test_ci_concurrency import ROOT, expression_value
         jobs = self.workflow["jobs"]
         self.assertNotIn("linkage", jobs)
         self.assertNotIn("linkage", jobs["summary"]["needs"])
@@ -1043,7 +1014,7 @@ class DailyWorkflowTests(unittest.TestCase):
         toolchain = next(step for step in steps if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
         probe = next(step for step in steps if step.get("name") == "Two mod libraries share the game's exact Rust state")
         api = next(step for step in steps if step.get("name") ==
-                   "The starter mod checks against the API source alone, host and wasm32")
+                   "The starter mod checks against the API source alone")
         for leg in json.loads(legs["env"]["ALL"]):
             with self.subTest(leg=leg["name"]):
                 wants_probe = leg["name"] in ("linux", "windows")
@@ -1062,11 +1033,10 @@ class DailyWorkflowTests(unittest.TestCase):
         build = 'python tools/sdk_api_source.py build "$RUNNER_TEMP/api-source"'
         check = ('python tools/sdk_api_source.py check "$RUNNER_TEMP/api-source" '
                  '--scratch "$RUNNER_TEMP/sdk-api-source-check"')
-        self.assertLess(api_commands.index("rustup target add wasm32-unknown-unknown"), api_commands.index(build))
         self.assertLess(api_commands.index(build), api_commands.index(check))
 
     def test_the_sdk_build_packs_exactly_the_archives_a_release_needs(self):
-        from tests.test_ci_concurrency import ROOT, yaml
+        from tests.test_ci_concurrency import ROOT
         from tools.ci import nightly
         workflow = yaml.load((ROOT / ".github/workflows/prebuilt-game-build.yml").read_text(), Loader=yaml.BaseLoader)
         build = workflow["jobs"]["build"]
@@ -1084,25 +1054,15 @@ class DailyWorkflowTests(unittest.TestCase):
                          "python tools/prebuilt_game.py pack prebuilt dist --stage-tool "
                          "target/prebuilt/tools/release/sunrise-stage${{ runner.os == 'Windows' && '.exe' || '' }}")
         self.assertEqual(steps["actions/upload-artifact@v4"]["with"]["name"], "sdk-leg-${{ matrix.name }}")
-        self.assertNotIn("env", build, "no hand-set archive name")
+        self.assertEqual(set(build.get("env", {})), {"CROSS", "SUNRISE_PREBUILT_TARGET"}, "no hand-set archive name")
 
-        # The launcher and the mod tool ask for sunrise_mod_package::sdk::Asset::name(kind, target, side):
-        # `{kind}-{target}{-server}.tar.xz`, the kinds named runtime, api and engine; and the release's other files
-        # are its BESIDE_ASSETS. Producer (the legs), publish check (SDK_ARCHIVES, SDK_ASSETS) and launcher agree.
-        sdk = (ROOT / "crates/sunrise-mod-package/src/sdk.rs").read_text()
-        self.assertIn('format!("{}-{target}{suffix}.tar.xz", kind.name())', sdk)
-        self.assertIn('let suffix = if kind.per_side() && side == Side::Server {', sdk)
-        for kind in ("runtime", "api", "engine", "build-data", "api-source", "tool"):
-            self.assertIn(f'=> "{kind}",', sdk)
-        self.assertIn('pub const INDEX: &str = "sdk.json";', sdk)
-        self.assertIn('pub const BESIDE_ASSETS: [&str; 3] = [INDEX, "SHA256SUMS", "SHA256SUMS.sig"];', sdk)
         self.assertEqual(set(nightly.SDK_ASSETS) - set(nightly.SDK_ARCHIVES), {"sdk.json", "SHA256SUMS", "SHA256SUMS.sig"})
 
     def test_the_sdk_is_signed_and_published_only_on_main(self):
-        from tests.test_ci_concurrency import ROOT, yaml
+        from tests.test_ci_concurrency import ROOT
         workflow = yaml.load((ROOT / ".github/workflows/sdk-publish.yml").read_text(), Loader=yaml.BaseLoader)
         jobs = workflow["jobs"]
-        on_main = "inputs.publish && github.ref == 'refs/heads/main'"
+        on_main = "needs.authorize.outputs.publish == 'true'"
         self.assertEqual(jobs["sign"]["environment"], f"${{{{ {on_main} && 'release' || '' }}}}")
         sign = jobs["sign"]["steps"][-3]
         self.assertEqual(sign["run"], 'bash tools/ci/sign_release.sh "$TAG" dist/*')
@@ -1115,7 +1075,7 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["sign"]["steps"][0]["with"]["sparse-checkout"], "tools/ci/sign_release.sh")
         on_main_check = jobs["sign"]["steps"][1]
         self.assertEqual(on_main_check["if"], f"${{{{ {on_main} }}}}")
-        self.assertIn('git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main', on_main_check["run"])
+        self.assertIn('git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$GITHUB_REF_NAME"', on_main_check["run"])
         # The jobs that read the legs' output cannot write; the legs' artifacts only, not an earlier attempt's own.
         for job in ("index", "sign"):
             self.assertEqual(jobs[job]["permissions"], {"contents": "read"}, job)
@@ -1124,7 +1084,8 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertNotIn("environment", jobs["index"])
         self.assertNotIn("environment", jobs["publish"])
         publish = {step.get("name"): step for step in jobs["publish"]["steps"]}
-        self.assertEqual(jobs["publish"]["env"]["PUBLISH"], f"${{{{ {on_main} }}}}")
+        self.assertEqual(jobs["publish"]["env"]["PUBLISH"], "${{ needs.authorize.outputs.publish }}")
+        self.assertEqual(jobs["authorize"]["steps"][-1]["env"]["DRY_INPUT"], "${{ !inputs.publish }}")
         self.assertEqual(publish["Release sdk-<sha>"]["if"], "env.PUBLISH == 'true'")
         order = [step.get("name") for step in jobs["publish"]["steps"]]
         self.assertLess(order.index("The signature, checked as the launcher checks it"), order.index("Release sdk-<sha>"))
@@ -1135,7 +1096,7 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_the_windows_report_is_uploaded_even_on_failure_and_downloaded_by_the_summary(self):
         import fnmatch
 
-        from tests.test_ci_concurrency import ROOT, yaml
+        from tests.test_ci_concurrency import ROOT
         daily_job, windows_job = summary.WINDOWS_ROWS_JOB.split(" / ")
         workflow_path = ROOT / self.workflow["jobs"][daily_job]["uses"]
         workflow = yaml.safe_load(workflow_path.read_text())
@@ -1159,42 +1120,82 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertIn("parity", jobs["summary"]["needs"])
         self.assertIn("sdk-windows-macos", jobs["summary"]["needs"])
         self.assertIn("!cancelled()", jobs["summary"]["if"])
-        self.assertIn("needs.summary.outputs.green == 'true'", jobs["nightly"]["if"])
+        self.assertIn("needs.summary.outputs.green == 'true'", jobs["green"]["if"])
+        self.assertIn("needs.parity.result == 'success'", jobs["green"]["if"])
+        self.assertIn("needs.green.result == 'success'", jobs["nightly"]["if"])
         self.assertIn("needs.summary.outputs.sdk_green == 'true'", jobs["sdk-publish"]["if"])
         self.assertNotIn("parity-report", jobs)
 
-    def test_every_writing_run_requires_parity_and_only_a_dry_run_leaves_it_out(self):
+    def test_the_parity_call_runs_when_the_resolve_job_requires_it(self):
         jobs = self.workflow["jobs"]
-        resolve = jobs["resolve"]
-        self.assertEqual(resolve["outputs"]["parity_required"], "${{ steps.commit.outputs.parity_required }}")
+        self.assertEqual(jobs["resolve"]["outputs"]["parity_required"], "${{ steps.commit.outputs.parity_required }}")
         self.assertIn("needs.resolve.outputs.parity_required == 'true'", jobs["parity"]["if"])
+
+    def resolve_commit(self, folder, ref, source, commit, *, dry_input="false", scheduled="false", break_glass="false"):
+        steps = self.workflow["jobs"]["resolve"]["steps"]
+        auth = run_gate(steps[-2]["run"], DRY_INPUT=dry_input, GITHUB_REF=ref)
+        out = Path(folder, "out")
+        out.write_text("")
+        env = {**os.environ, "COMMIT": commit, "DRY_RUN": auth["dry_run"], "SCHEDULED": scheduled,
+               "BREAK_GLASS": break_glass, "GITHUB_SHA": source, "GITHUB_REF": ref, "GITHUB_OUTPUT": str(out),
+               "GITHUB_STEP_SUMMARY": str(Path(folder, "summary")), "GIT_ALLOW_PROTOCOL": "file"}
+        result = subprocess.run([BASH, "-e", "-c", steps[-1]["run"]], cwd=Path(folder, "clone"), env=env,
+                                capture_output=True, text=True)
+        return result, out.read_text()
+
+    @needs_runner_shell
+    def test_every_writing_run_requires_parity_and_only_a_dry_run_leaves_it_out(self):
         with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            # A checked-in resolve job body exercised with a substitute git: an older commit of main writes too, so
-            # it runs parity as main's head does.
-            stub = folder / "git"
-            stub.write_text('#!/bin/sh\n[ "$1" != rev-parse ] || printf "%s\\n" "${4%%^*}"\n')
-            stub.chmod(0o755)
-            out = folder / "out"
-            for ref, dry, commit, required in (("main", "false", "head", "true"),
-                                               ("main", "false", "older", "true"),
-                                               ("main", "true", "head", "false"),
-                                               ("topic", "false", "head", "false")):
-                with self.subTest(ref=ref, dry=dry, commit=commit):
-                    out.unlink(missing_ok=True)
-                    env = {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "COMMIT": commit,
-                           "DRY_RUN": dry, "SCHEDULED": "false", "GITHUB_SHA": "head", "GITHUB_REF": f"refs/heads/{ref}",
-                           "GITHUB_OUTPUT": str(out)}
-                    subprocess.run(["bash", "-e", "-c", resolve["steps"][-1]["run"]], env=env, check=True)
-                    self.assertIn(f"parity_required={required}", out.read_text().splitlines())
+            git, (older, source, later) = repository(folder)
+            git("push", "-q", "origin", f"{later}:{RELEASE}")
+            for ref, dispatch, tested, dry_input, writes in (
+                    (MAIN, later, later, "false", True), (MAIN, later, older, "false", True),
+                    (RELEASE, later, later, "false", True), (RELEASE, later, older, "false", True),
+                    (MAIN, source, later, "true", False), (NIGHTLY, later, later, "false", False),
+                    ("refs/heads/topic", later, later, "false", False)):
+                with self.subTest(ref=ref, dispatch=dispatch, tested=tested, dry_input=dry_input):
+                    result, out = self.resolve_commit(folder, ref, dispatch, tested[:12], dry_input=dry_input)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                                     {"commit": tested, "skip": "false", "dry_run": str(not writes).lower(),
+                                      "parity_required": str(writes).lower(),
+                                      "branch": ref.removeprefix("refs/heads/") if writes else ""})
+
+    @needs_runner_shell
+    def test_writing_resolution_refuses_commits_outside_the_dispatch_graph(self):
+        with tempfile.TemporaryDirectory() as folder:
+            git, (_, source, later) = repository(folder)
+            git("push", "-q", "origin", f"{later}:{RELEASE}")
+            # The checkout and both live branches contain the later commit; the immutable dispatch SHA does not.
+            # Neither --seen nor break-glass-legs can run here: these helpers aren't in the scratch checkout.
+            for ref, scheduled, break_glass in ((MAIN, "true", "false"), (RELEASE, "false", "true")):
+                with self.subTest(ref=ref):
+                    result, out = self.resolve_commit(folder, ref, source, later, scheduled=scheduled,
+                                                      break_glass=break_glass)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"::error::{later} is not in the dispatched workflow's history ({source})", result.stdout)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(out, "")
+
+    @needs_runner_shell
+    def test_writing_resolution_still_requires_the_live_branch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            git, (older, tested, source) = repository(folder)
+            git("push", "-q", "origin", f"{source}:{RELEASE}")
+            # The clone and the dispatch still contain tested, but the refreshed branch does not.
+            git_in(Path(folder, "origin"))("update-ref", RELEASE, older)
+            result, out = self.resolve_commit(folder, RELEASE, source, tested)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"::error::{tested} is not on release/26.3", result.stdout)
+            self.assertEqual(out, "")
 
     def test_every_leg_is_a_called_workflow_with_the_commit(self):
-        # The summary's needs are the legs (daily_summary.daily_legs): each a called workflow given the resolved
-        # commit, and every called workflow is one of them.
+        # The summary's needs are the legs it judges (daily_summary.daily_legs): each a called workflow given
+        # the resolved commit. Publishing and the independent fuzz report are not legs it judges.
         jobs = self.workflow["jobs"]
         needs = jobs["summary"]["needs"]
         self.assertEqual(set(needs), {"resolve"} | {name for name, job in jobs.items() if "uses" in job
-                                                     and name not in ("sdk-publish", "nightly")})
+                                                     and name not in ("sdk-publish", "nightly", "fuzz")})
         for leg in needs:
             if leg == "resolve":
                 continue

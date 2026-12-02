@@ -11,6 +11,7 @@ use crate::{
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
     worldgen::tags::TagDefinitions,
 };
+use mod_api::{BlockSoundCause, BlockSoundType, SoundEventKey};
 use serde_json::Value;
 use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 use sunrise_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
@@ -63,6 +64,7 @@ pub struct StateFacts {
     pub emission: u8,
     pub dampening: u8,
     pub hardness: f32,
+    pub placement_sound: BlockSound,
     /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
     pub(crate) resolved_push: super::piston_reactions::CachedReaction,
@@ -100,13 +102,38 @@ pub struct SetType {
     pub button_off: Arc<str>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Sounds {
+/// A block sound type's selected event and base levels for one action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockSound {
+    pub event: SoundEventKey,
     pub volume: f32,
     pub pitch: f32,
-    pub place: Arc<str>,
-    pub break_: Arc<str>,
-    pub fall: Arc<str>,
+}
+
+impl BlockSound {
+    pub fn from_type(sound: &BlockSoundType, cause: BlockSoundCause) -> Self {
+        Self {
+            event: sound.event(cause).clone(),
+            volume: sound.volume,
+            pitch: sound.pitch,
+        }
+    }
+
+    /// `BlockItem.place`: use the placing item's event override, but retain the
+    /// contextual sound type's levels for the placement volume and pitch.
+    pub fn for_placement(mut self, item: &str) -> Self {
+        use std::sync::LazyLock;
+        // `SolidBucketItem.getPlaceSound`: powder snow is vanilla's solid bucket.
+        static EMPTY_POWDER_SNOW: LazyLock<SoundEventKey> = LazyLock::new(|| {
+            SoundEventKey::parse("minecraft:item.bucket.empty_powder_snow").unwrap()
+        });
+        if item == "minecraft:powder_snow_bucket" {
+            self.event = EMPTY_POWDER_SNOW.clone();
+        }
+        self.volume = (self.volume + 1.0) / 2.0;
+        self.pitch *= 0.8;
+        self
+    }
 }
 
 /// Precomputed queries over one cached collision shape.
@@ -233,7 +260,6 @@ pub struct BlockData {
     pub weather: u8,
     pub ignite_odds: i32,
     pub burn_odds: i32,
-    pub sounds: Arc<Sounds>,
     pub item: Arc<str>,
     pub dynamic_shape: bool,
     /// A content block opts into base VegetationBlock survival instead of its
@@ -764,7 +790,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
 
     // Tags.
     let bundle = read_json(&root.join("block-tags.json"))?;
-    let mut definitions = TagDefinitions::default();
+    let mut definitions =
+        TagDefinitions::with_conventions("block").map_err(|e| invalid(e.to_string()))?;
     for (name, text) in bundle
         .as_object()
         .ok_or_else(|| fail("invalid block tag bundle"))?
@@ -778,9 +805,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             )
             .map_err(|e| invalid(e.to_string()))?;
     }
-    let built = definitions
-        .build(|name, _| table.block_by_name(name).map(|_| name.to_owned()))
-        .map_err(|e| invalid(e.to_string()))?;
+    let built = definitions.bind(|name, _| table.block_by_name(name).map(|_| name.to_owned()));
     let mut all_tags = HashMap::new();
     for (name, members) in &built.tags {
         let mut set = BlockSet::with_capacity(table.block_count());
@@ -823,44 +848,20 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .map(analyse_shape)
         .collect::<io::Result<Vec<_>>>()?;
 
-    // Fluid tags.
-    let mut fluid_definitions = TagDefinitions::default();
-    let fluid_dir = root.join("data/minecraft/tags/fluid");
-    for entry in fs::read_dir(&fluid_dir)? {
-        let path = entry?.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        fluid_definitions
-            .apply_json(
-                &format!("minecraft:{stem}"),
-                "vanilla",
-                &fs::read_to_string(&path)?,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-    }
-    let fluid_built = fluid_definitions
-        .build(|name, _| FluidKind::from_name(name).and_then(FluidKind::vanilla_index))
-        .map_err(|e| invalid(e.to_string()))?;
-    let fluid_mask = |name: &str| -> u8 {
-        fluid_built
-            .tags
-            .get(name)
-            .into_iter()
-            .flatten()
-            .fold(0, |mask, kind| mask | 1 << kind)
-    };
-    let fluid_tags = FluidTags {
-        water: fluid_mask("minecraft:water"),
-        lava: fluid_mask("minecraft:lava"),
-        supports_frogspawn: fluid_mask("minecraft:supports_frogspawn"),
-        supports_lily_pad: fluid_mask("minecraft:supports_lily_pad"),
-        supports_sugar_cane_adjacently: fluid_mask("minecraft:supports_sugar_cane_adjacently"),
-        bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
-    };
+    let fluid_tags = load_fluid_tags(root)?;
 
     // Per-state facts.
     let mut facts = Vec::with_capacity(table.state_count());
+    let mut sound_keys: HashMap<String, SoundEventKey> = HashMap::new();
+    let mut resolve_sound = |name: &str| {
+        if let Some(key) = sound_keys.get(name) {
+            return Ok(key.clone());
+        }
+        let key = SoundEventKey::parse(name)
+            .ok_or_else(|| invalid(format!("invalid block sound event identifier: {name:?}")))?;
+        sound_keys.insert(name.to_owned(), key.clone());
+        Ok(key)
+    };
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
         let row = exported
             .as_array()
@@ -917,6 +918,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             emission: game.unsigned("emission") as u8,
             dampening: game.unsigned("dampening") as u8,
             hardness: game.number("hardness") as f32,
+            placement_sound: game.placement_sound(&mut resolve_sound)?,
             push,
             instrument: instrument_index(row.get(8).and_then(Value::as_str).unwrap_or("HARP")),
             shape: shape_ids[id],
@@ -1035,15 +1037,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             Some("DOWN") => Direction::Down,
             _ => Direction::Up,
         };
-        let default = table.default_state(block);
-        let sound = &gameplay_states[default.0 as usize];
-        let sounds = Arc::new(Sounds {
-            volume: sound.sound_number("volume") as f32,
-            pitch: sound.sound_number("pitch") as f32,
-            place: interned(&mut strings, sound.sound_id("place")),
-            break_: interned(&mut strings, sound.sound_id("break")),
-            fall: interned(&mut strings, sound.sound_id("fall")),
-        });
         blocks.push(BlockData {
             class,
             chain,
@@ -1088,7 +1081,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             },
             ignite_odds: odds("igniteOdds", name),
             burn_odds: odds("burnOdds", name),
-            sounds,
             item: interned(
                 &mut strings,
                 json["item"].as_str().unwrap_or("minecraft:air"),
@@ -1250,6 +1242,29 @@ fn instrument_index(name: &str) -> u8 {
         .map_or(0, |i| i as u8)
 }
 
+/// Resolve gameplay fluid tags with the shared namespace, path and convention rules.
+fn load_fluid_tags(root: &Path) -> io::Result<FluidTags> {
+    let bound = crate::tag_layers::load(root, "fluid", &crate::loot::PackOverlay::NONE, |name| {
+        FluidKind::from_name(name).is_some()
+    })?;
+    let mask = |name: &str| -> u8 {
+        bound
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| FluidKind::from_name(id).and_then(FluidKind::vanilla_index))
+            .fold(0, |mask, kind| mask | 1 << kind)
+    };
+    Ok(FluidTags {
+        water: mask("minecraft:water"),
+        lava: mask("minecraft:lava"),
+        supports_frogspawn: mask("minecraft:supports_frogspawn"),
+        supports_lily_pad: mask("minecraft:supports_lily_pad"),
+        supports_sugar_cane_adjacently: mask("minecraft:supports_sugar_cane_adjacently"),
+        bubble_column_can_occupy: mask("minecraft:bubble_column_can_occupy"),
+    })
+}
+
 /// Minimal in-memory behaviour tables for an unsupported plant carried by a piston.
 #[cfg(test)]
 pub(super) fn inert_support_fixture() -> Behaviours {
@@ -1316,19 +1331,13 @@ pub(super) fn inert_support_fixture() -> Behaviours {
                 weather: 0,
                 ignite_odds: 0,
                 burn_odds: 0,
-                sounds: Arc::new(Sounds {
-                    volume: 0.0,
-                    pitch: 0.0,
-                    place: "".into(),
-                    break_: "".into(),
-                    fall: "".into(),
-                }),
                 item: "".into(),
                 dynamic_shape: false,
                 declared_vegetation: false,
             }
         })
         .collect();
+    let silent = SoundEventKey::parse("").unwrap();
     let facts = (0..table.state_count())
         .map(|index| StateFacts {
             flags: if table.block(BlockStateId(index as u32)) == named.air {
@@ -1343,6 +1352,11 @@ pub(super) fn inert_support_fixture() -> Behaviours {
             emission: 0,
             dampening: 0,
             hardness: 0.0,
+            placement_sound: BlockSound {
+                event: silent.clone(),
+                volume: 0.0,
+                pitch: 0.0,
+            },
             push: PushReaction::PushPull,
             resolved_push: super::piston_reactions::CachedReaction::new(PushReaction::PushPull),
             instrument: 0,
@@ -1373,6 +1387,170 @@ pub(super) fn inert_support_fixture() -> Behaviours {
     }
 }
 
+/// Minimal in-memory behaviour tables for `Behaviours::can_place` unit tests
+/// (air, redstone ore, stone, replaceable short grass, slab, candle).
+#[cfg(test)]
+pub(super) fn can_place_fixture() -> (BlockRegistry, Behaviours) {
+    use serde_json::{Map, json};
+
+    let mut states = Vec::new();
+    let mut defaults = Map::new();
+    for &name in Named::TEST_NAMES.iter().chain(&[
+        "minecraft:redstone_ore",
+        "minecraft:stone",
+        "minecraft:short_grass",
+        "minecraft:oak_slab",
+        "minecraft:white_candle",
+    ]) {
+        if defaults.contains_key(name) {
+            continue;
+        }
+        defaults.insert(name.into(), json!(states.len()));
+        if matches!(name, "minecraft:water" | "minecraft:lava") {
+            for level in 0..16 {
+                states.push(json!([name, false, false, "", {
+                    "id": name, "properties": {"level": level.to_string()}
+                }]));
+            }
+        } else if name == "minecraft:oak_slab" {
+            for kind in ["bottom", "top", "double"] {
+                states.push(json!([name, false, false, "", {
+                    "id": name, "properties": {"type": kind}
+                }]));
+            }
+        } else if name == "minecraft:white_candle" {
+            for candles in 1..=4 {
+                states.push(json!([name, false, false, "", {
+                    "id": name, "properties": {"candles": candles.to_string()}
+                }]));
+            }
+        } else {
+            states.push(json!([name, false, false, "", name]));
+        }
+    }
+    let registry = BlockRegistry::from_facts_json(
+        json!({"defaults": defaults, "states": states})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut table = StateTable::new(&registry).unwrap();
+    let props = Props::resolve(&mut table);
+    let named = Named::resolve(&table).unwrap();
+    let slab = table.block_by_name("minecraft:oak_slab").unwrap();
+    let candle = table.block_by_name("minecraft:white_candle").unwrap();
+    let grass = table.block_by_name("minecraft:short_grass").unwrap();
+    let blocks = (0..table.block_count())
+        .map(|index| {
+            let block = BlockId(index as u16);
+            let name = table.info(block).name.clone();
+            let class = if block == slab {
+                Class::Slab
+            } else if block == candle {
+                Class::Candle
+            } else {
+                Class::Block
+            };
+            let item: Arc<str> = if matches!(
+                &*name,
+                "minecraft:redstone_ore"
+                    | "minecraft:stone"
+                    | "minecraft:short_grass"
+                    | "minecraft:oak_slab"
+                    | "minecraft:white_candle"
+            ) {
+                Arc::from(&*name)
+            } else {
+                "".into()
+            };
+            BlockData {
+                class,
+                chain: vec![class],
+                classes: ClassSet::default(),
+                interfaces: 0,
+                set_type: None,
+                gate_open: [None, None, None],
+                gate_close: [None, None, None],
+                open_sound: None,
+                close_sound: None,
+                ticks_to_stay_pressed: 0,
+                max_weight: 0,
+                link: None,
+                link2: None,
+                support_tag: None,
+                support_tag2: None,
+                feature: None,
+                grow_probability: 0.0,
+                growth_direction: Direction::Up,
+                schedule_fluid_ticks: false,
+                declared_waterlogged: false,
+                weather: 0,
+                ignite_odds: 0,
+                burn_odds: 0,
+                item,
+                dynamic_shape: false,
+                declared_vegetation: false,
+            }
+        })
+        .collect();
+    let silent = SoundEventKey::parse("").unwrap();
+    let facts = (0..table.state_count())
+        .map(|index| {
+            let block = table.block(BlockStateId(index as u32));
+            let flags = if block == named.air {
+                state_flags::AIR | state_flags::REPLACEABLE
+            } else if block == grass {
+                state_flags::REPLACEABLE
+            } else {
+                0
+            };
+            StateFacts {
+                flags,
+                sturdy: 0,
+                weak: 0,
+                strong: 0,
+                fluid: FluidState::EMPTY,
+                emission: 0,
+                dampening: 0,
+                hardness: 0.0,
+                placement_sound: BlockSound {
+                    event: silent.clone(),
+                    volume: 0.0,
+                    pitch: 0.0,
+                },
+                push: PushReaction::PushPull,
+                resolved_push: super::piston_reactions::CachedReaction::new(PushReaction::PushPull),
+                instrument: 0,
+                shape: -1,
+                collision_offset: None,
+            }
+        })
+        .collect();
+    let liquid_blocks = FluidBlockBindings::new(&registry).unwrap();
+    let behaviours = Behaviours {
+        table,
+        props,
+        named,
+        tags: Tags::default(),
+        all_tags: HashMap::new(),
+        facts,
+        shapes: Vec::new(),
+        shape_info: Vec::new(),
+        fluid_tags: FluidTags::default(),
+        fluid_definitions: HashMap::new(),
+        blocks,
+        items: HashMap::new(),
+        potted_by_content: HashMap::new(),
+        liquid_blocks,
+        dynamic: HashMap::new(),
+        occlusion_cache: Default::default(),
+        growth: Default::default(),
+        block_maps: Default::default(),
+        fluid_interactions: Default::default(),
+    };
+    (registry, behaviours)
+}
+
 impl GameplayStateSource for Value {
     fn flag(&self, name: &str) -> bool {
         self.get(name).and_then(Value::as_bool).unwrap_or(false)
@@ -1386,17 +1564,72 @@ impl GameplayStateSource for Value {
     fn text(&self, name: &str) -> &str {
         self.get(name).and_then(Value::as_str).unwrap_or("")
     }
-    fn sound_number(&self, name: &str) -> f64 {
-        self.get("sound")
-            .and_then(|s| s.get(name))
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0)
+    fn placement_sound(
+        &self,
+        resolve: &mut dyn FnMut(&str) -> io::Result<SoundEventKey>,
+    ) -> io::Result<BlockSound> {
+        let sound = &self["sound"];
+        Ok(BlockSound {
+            event: resolve(sound["place"]["id"].as_str().unwrap_or(""))?,
+            volume: sound["volume"].as_f64().unwrap_or(1.0) as f32,
+            pitch: sound["pitch"].as_f64().unwrap_or(1.0) as f32,
+        })
     }
-    fn sound_id(&self, name: &str) -> &str {
-        self.get("sound")
-            .and_then(|s| s.get(name))
-            .and_then(|s| s.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
+}
+
+#[cfg(test)]
+mod fluid_tag_tests {
+    use super::*;
+
+    #[test]
+    fn gameplay_fluid_tags_read_every_namespace_and_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, json) in [
+            (
+                "minecraft/tags/fluid/water.json",
+                r#"{"values":["minecraft:water","minecraft:flowing_water"]}"#,
+            ),
+            (
+                "minecraft/tags/fluid/lava.json",
+                r#"{"values":["minecraft:lava","minecraft:flowing_lava"]}"#,
+            ),
+            (
+                "c/tags/fluid/water.json",
+                r#"{"values":["minecraft:lava"]}"#,
+            ),
+            (
+                "minecraft/tags/fluid/supports_frogspawn.json",
+                r##"{"replace":true,"values":["#c:water"]}"##,
+            ),
+            (
+                "testmod/tags/fluid/wet.json",
+                r#"{"values":["minecraft:flowing_lava"]}"#,
+            ),
+            (
+                "minecraft/tags/fluid/supports_lily_pad.json",
+                r##"{"replace":true,"values":["#testmod:wet"]}"##,
+            ),
+            (
+                "minecraft/tags/fluid/nested/extra.json",
+                r#"{"values":["minecraft:water"]}"#,
+            ),
+            (
+                "minecraft/tags/fluid/bubble_column_can_occupy.json",
+                r##"{"replace":true,"values":["#minecraft:nested/extra"]}"##,
+            ),
+        ] {
+            let path = root.join("data").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, json).unwrap();
+        }
+
+        let tags = load_fluid_tags(root).unwrap();
+        assert_eq!(tags.water, 4 | 2);
+        assert_eq!(tags.lava, 16 | 8);
+        assert_eq!(tags.supports_frogspawn, 2 | 4 | 16);
+        assert_eq!(tags.supports_lily_pad, 8);
+        assert_eq!(tags.bubble_column_can_occupy, 4);
+        assert_eq!(tags.supports_sugar_cane_adjacently, 0);
     }
 }

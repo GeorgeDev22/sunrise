@@ -47,7 +47,7 @@ class RustChangesTests(unittest.TestCase):
             "tools/parity.py", "tools/test_tick_parity.py", "tests/test_ci_runners.py", "docs/setup.md",
         ]))
         for path in [
-            "crates/sunrise-client/src/game.rs", "xtask/src/main.rs", "Cargo.lock",
+            "crates/sunrise-gameplay-common/src/game.rs", "xtask/src/main.rs", "Cargo.lock",
             ".cargo/config.toml", ".github/workflows/ci.yml", "tools/ci/rust_changes.py",
             "tools/release_train.py", "tools/ci/sign_release.sh", "tools/native-hook-fragments/a.json",
             "tools/parity_hosts.json", "mods/sunrise/src/x.py",
@@ -61,7 +61,7 @@ class RustChangesTests(unittest.TestCase):
             # Generated references that Rust tests compare with their generator's output.
             "docs/api/server-reference.md", "docs/sunrise-ctl-commands.md",
             # Embedded with include_str!.
-            "docs/modpacks/atm10-mods.csv", "crates/sunrise-mod-api-gen/coverage-notes.md",
+            "docs/modpacks/atm10-mods.csv",
             # A page a Rust test requires to be absent: adding it fails that test.
             "docs/modding/src/reference/hook-notes.md",
             # A workspace crate's sources under docs/.
@@ -76,8 +76,10 @@ class RustChangesTests(unittest.TestCase):
                      "docs/setup.md"]:
             with self.subTest(path=path):
                 self.assertFalse(needs_server_build([path]))
-        for path in ["crates/sunrise-client/src/game.rs", "crates/sunrise-client-render/src/hud.rs",
-                     "crates/sunrise-client-core/src/lang.rs", "crates/sunrise-world/Cargo.toml", "Cargo.lock",
+        for path in ["crates/sunrise-client/src/entry.rs", "crates/sunrise-client-render/src/hud.rs",
+                     "crates/sunrise-gameplay-common/src/game.rs", "crates/sunrise-gameplay/src/game.rs",
+                     "crates/sunrise-client-gameplay/src/game.rs", "crates/sunrise-game/src/main.rs",
+                     "crates/sunrise-game-data/src/lang.rs", "crates/sunrise-world/Cargo.toml", "Cargo.lock",
                      "Cargo.toml", ".cargo/config.toml", ".github/workflows/ci.yml", "tools/ci/rust_changes.py"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_server_build(["docs/setup.md", path]))
@@ -114,7 +116,7 @@ class RustChangesTests(unittest.TestCase):
             "tools/README.md", "tests/fixtures/example.md", ".github/pull_request_template.md",
             "docs/modding/src/introduction.md", "roadmap/journal/example.md",
             "README.md", "ROADMAP.md", "docs/README.md",
-            "crates/sunrise-client/src/game.rs", "packaging/server/start.sh", "research-lock.json",
+            "crates/sunrise-gameplay-common/src/game.rs", "packaging/server/start.sh", "research-lock.json",
             "unknown-file",
         ]:
             with self.subTest(path=path):
@@ -192,8 +194,12 @@ class RustChangesTests(unittest.TestCase):
             (docs / "old.md").rename(docs / "renamed.md")
             (docs / "added.md").write_text("added\n")
             (docs / "type.md").unlink()
-            (docs / "type.md").symlink_to("modified.md")
             git("add", "-A")
+            # type.md becomes the entry git stores for a symbolic link (mode 120000, its target as content), made
+            # without one on disk.
+            link = subprocess.run(["git", "-C", directory, "hash-object", "-w", "--stdin"], input=b"modified.md",
+                                  capture_output=True, check=True).stdout.decode().strip()
+            git("update-index", "--add", "--cacheinfo", f"120000,{link},docs/type.md")
             git(*commit)
             previous = Path.cwd()
             try:
@@ -291,9 +297,9 @@ class RustChangesTests(unittest.TestCase):
                     self.assertFalse(needs_rust([path]))
 
     def test_this_repositorys_gated_helpers_select_their_steps(self):
-        # The boundary check runs only under rust_required; the shards script prepares the Rust test setup.
-        # The formatting driver runs only under rust_required, so a change to it alone runs it.
-        for path in ["tools/ci/check_api_boundary.py", "tools/ci/ignored_shards.py", "tools/ci/format_scan.py"]:
+        # The boundary check, the test binaries' runner and the formatting driver run only under rust_required, so a
+        # change to one alone runs it.
+        for path in ["tools/ci/check_api_boundary.py", "tools/ci/run_test_binaries.py", "tools/ci/format_scan.py"]:
             with self.subTest(path=path):
                 self.assertTrue(selections([("M", path)])["rust_required"])
         self.assertFalse(selections([("M", "tools/parity.py")])["rust_required"])
@@ -306,11 +312,59 @@ class RustChangesTests(unittest.TestCase):
             for data in [b"", b"M\0docs/setup.md", b"M\0", b"X\0docs/setup.md\0"]:
                 listing.write_bytes(data)
                 with self.subTest(data=data):
-                    self.assertEqual(rust_changes.pr_entries(sha, sha, listing), unknown)
+                    self.assertEqual(rust_changes.pr_entries(sha, sha, listing, 1), unknown)
             listing.write_bytes(b"M\0docs/setup.md\0")
-            self.assertEqual(rust_changes.pr_entries("", sha, listing), unknown)
-            self.assertEqual(rust_changes.pr_entries(sha, sha, listing), [("M", "docs/setup.md")])
+            self.assertEqual(rust_changes.pr_entries("", sha, listing, 1), unknown)
+            self.assertEqual(rust_changes.pr_entries(sha, sha, listing, 1), [("M", "docs/setup.md")])
             self.assertEqual(selections(unknown), {"rust_required": True, "tooling_required": True})
+
+    def test_a_listing_that_lost_a_record_or_repeats_or_misnames_one_selects_everything(self):
+        unknown = [("?", UNKNOWN_CHANGE)]
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            listing = Path(directory, "list")
+            listing.write_bytes(b"M\0docs/a.md\0")
+            # pr_files.py printed two entries: the listing lost its last record.
+            self.assertEqual(rust_changes.pr_entries(sha, sha, listing, 2), unknown)
+            for data in [b"M\0docs/a.md\0D\0docs/a.md\0", b"M\0docs/../src/lib.rs\0", b"M\0./src/lib.rs\0"]:
+                listing.write_bytes(data)
+                with self.subTest(data=data):
+                    self.assertEqual(rust_changes.pr_entries(sha, sha, listing, data.count(b"\0") // 2), unknown)
+
+    def test_an_empty_diff_endpoint_means_everything_changed(self):
+        self.assertEqual(changed_entries("", "a" * 40), [("?", UNKNOWN_CHANGE)])
+        self.assertEqual(changed_entries("a" * 40, ""), [("?", UNKNOWN_CHANGE)])
+
+    def test_a_path_attribute_split_over_lines_is_an_include(self):
+        # `#[` and `path` on different lines, and the value continued with an escaped newline.
+        source = '#[\n    path = "../docs/gen\\\n        erated.txt"\n]\nmod generated;\n'
+        with fixture_repository({"src/lib.rs": source, "docs/generated.txt": "", "docs/other.md": ""}):
+            self.assertTrue(selections([("M", "docs/generated.txt")])["rust_required"])
+            self.assertFalse(selections([("M", "docs/other.md")])["rust_required"])
+
+    def test_includes_are_found_at_the_line_start_and_mid_line_but_not_inside_longer_names(self):
+        sources = {
+            "src/a.rs": 'include_str!("../docs/a.md");\n',
+            "src/b.rs": 'const B: &[u8] = include_bytes!("../docs/b.bin");\n',
+            "src/c.rs": 'include!("../docs/c.txt");\n',
+            "src/d.rs": 'mod d { #[path = "../docs/d.txt"] mod inner; }\n',
+            "src/e.rs": '#[path = "../docs/e.txt"]\nmod e;\n',
+            "src/f.rs": 'my_include_str!("../docs/f.md");\n',
+            "src/g.rs": 'include_bytes_extra!("../docs/g.bin");\n',
+            "src/h.rs": 'let other_path = "../docs/h.txt";\n',
+        }
+        files = {name: "x\n" for name in ("docs/a.md", "docs/b.bin", "docs/c.txt", "docs/d.txt", "docs/e.txt",
+                                          "docs/f.md", "docs/g.bin", "docs/h.txt")}
+        with fixture_repository({**sources, **files}):
+            exact, patterns = rust_changes.rust_includes()
+            self.assertEqual(patterns, [])
+            self.assertEqual({path for path in exact if path.startswith("docs/")},
+                             {"docs/a.md", "docs/b.bin", "docs/c.txt", "docs/d.txt", "docs/e.txt"})
+
+    def test_out_dir_after_another_piece_is_not_a_build_output_path(self):
+        with fixture_repository({"src/lib.rs": 'const C: &str = include_str!(concat!(env!("A"), env!("OUT_DIR"), "/../docs/x.md"));',
+                                 "docs/x.md": ""}):
+            self.assertTrue(selections([("M", "docs/x.md")])["rust_required"])
 
     def test_pr_file_producer_changes_require_formatting(self):
         self.assertTrue(selections([("M", "tools/ci/pr_files.py")])["rust_required"])

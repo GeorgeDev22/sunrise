@@ -26,9 +26,12 @@ const STRIDE: u64 = std::mem::size_of::<TerrainVertex>() as u64;
 const FIRST_STORE: u64 = 1 << 20;
 /// Vertices the store holds at most: an instance's custom data holds its first quad in 24 bits.
 const MOST_STORE: u64 = 1 << 26;
-/// Chunks around the camera the TLAS spans, unless `SUNRISE_RT_CHUNKS` says otherwise. The
-/// #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render distance 32.
+/// Chunks around the camera the TLAS spans, unless `SUNRISE_RT_CHUNKS` gives a value from
+/// 0 to `MOST_REACH`. The #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame
+/// at render distance 32.
 const REACH: i32 = 8;
+/// Maximum reach accepted from `SUNRISE_RT_CHUNKS`, keeping `reach + 2` safe.
+const MOST_REACH: i32 = 64;
 
 /// The renderer's side: the calls gfx.rs makes, each one line there.
 impl Renderer {
@@ -72,7 +75,7 @@ impl Renderer {
 }
 
 /// The terrain's acceleration structures.
-pub(in crate::gfx) struct RayScene {
+pub(crate) struct RayScene {
     /// Each section's BLAS, while it has solid quads within reach.
     blas: FxHashMap<SectionKey, wgpu::Blas>,
     /// Sections meshed again or emptied since their BLAS was built.
@@ -94,7 +97,7 @@ pub(in crate::gfx) struct RayScene {
     /// Whether the log said the store is at its largest.
     full_logged: bool,
     /// `Resident::removals` when the scene last dropped the sections no longer resident:
-    /// gfx.rs releases sections (unloaded columns, far terrain's fade-out) without `ray_mark`.
+    /// gfx.rs releases sections (unloaded columns) without `ray_mark`.
     removals: u64,
 }
 
@@ -104,10 +107,7 @@ impl RayScene {
         if !super::on(device) {
             return None;
         }
-        let reach = std::env::var("SUNRISE_RT_CHUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(REACH);
+        let reach = reach_from(std::env::var("SUNRISE_RT_CHUNKS").ok().as_deref());
         // The unpack pass binds the store whole.
         let limits = device.limits();
         let bytes = limits
@@ -326,6 +326,14 @@ fn drop_released<B>(
 /// Whether section `key` is within `reach` chunks of column `column`, along x and z.
 fn within(key: &SectionKey, column: (i32, i32), reach: i32) -> bool {
     (key.0 - column.0).abs() <= reach && (key.2 - column.1).abs() <= reach
+}
+
+/// The BLAS reach from `SUNRISE_RT_CHUNKS`. Missing, invalid, or out-of-range values use `REACH`.
+fn reach_from(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|r| (0..=MOST_REACH).contains(r))
+        .unwrap_or(REACH)
 }
 
 /// A BLAS to build this frame.
@@ -680,6 +688,20 @@ mod tests {
         assert_eq!(instance_origin((2, 0, -2), -64, (2, -2)), [0.0, -64.0, 0.0]);
     }
 
+    #[test]
+    fn rt_chunks_env_is_bounded() {
+        assert_eq!(reach_from(None), 8);
+        assert_eq!(reach_from(Some("12")), 12);
+        // Reject values that could overflow the eviction reach or exclude every BLAS.
+        assert_eq!(reach_from(Some("2147483647")), 8);
+        assert_eq!(reach_from(Some("65")), 8);
+        assert_eq!(reach_from(Some("-1")), 8);
+        assert_eq!(reach_from(Some("far")), 8);
+        assert_eq!(reach_from(Some(" 3 ")), 3);
+        assert_eq!(reach_from(Some("0")), 0);
+        assert_eq!(reach_from(Some("64")), 64);
+    }
+
     const A: SectionKey = (0, 0, 0);
     const B: SectionKey = (1, 0, 0);
     const C: SectionKey = (2, 0, 0);
@@ -770,13 +792,14 @@ mod tests {
     /// The off path is main's: a device opened without ray queries (every device without
     /// `SUNRISE_RAY_TRACING`, and every plain build) gets no scene, and its buffers no usage.
     #[test]
+    #[ignore = "daily"]
     fn without_ray_queries_there_is_no_scene() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let Ok((device, _)) = pollster::block_on(adapter.request_device(&Default::default()))
+        let Some((device, _)) =
+            crate::gfx::test_gpu::optional_device_with(&adapter, &Default::default())
         else {
             return;
         };

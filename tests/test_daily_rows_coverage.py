@@ -49,14 +49,6 @@ class DailyRowsCoverage(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("no leg runs sunrise-world's shard", problems[0])
 
-    def test_a_row_needing_the_fixture_runs_in_the_fixture_job_not_a_shard(self):
-        rows = [ignored_tests.Row("sunrise-relay", "b", "test:tunnel", "daily", "daily-sunrise-relay.txt", "wasm-fixture")]
-        self.assertEqual(ignored_tests.daily_rows_groups(rows), {})
-        self.assertEqual(check.daily_problems(rows, self.TARGETS, FULL), [])
-        with unittest.mock.patch.object(ignored_tests, "DAILY_INPUTS", {"wasm-fixture": "SUNRISE_NO_SUCH_INPUT"}):
-            self.assertIn("no workflow runs the tests that need SUNRISE_NO_SUCH_INPUT",
-                          check.daily_problems(rows, self.TARGETS, FULL)[0])
-
     def test_a_windows_row_is_run_by_the_windows_job_not_a_linux_leg(self):
         rows = [ignored_tests.Row("sunrise-relay", "b", "test:tunnel", "daily", "daily-sunrise-relay.txt", "windows")]
         self.assertEqual(ignored_tests.daily_rows_groups(rows), {})
@@ -66,6 +58,39 @@ class DailyRowsCoverage(unittest.TestCase):
         with unittest.mock.patch.object(check, "windows_daily_runs", return_value=False):
             self.assertIn("daily.yml must call", check.daily_problems(rows, self.TARGETS, FULL)[0])
 
+    def test_own_sdk_tests_are_run_by_exact_name_only_in_quickstart(self):
+        log = row("cargo-sunrise-mod", "run_writes_native_registration_logs_to_latest_log", "test:run")
+        log = log._replace(reason="own-sdk")
+        self.assertEqual(ignored_tests.daily_rows_groups([log]), {})
+        targets = {log.package: {log.reference}}
+        self.assertEqual(check.daily_problems([log], targets, []), [])
+        missing = log._replace(test="run_writes_missing_log")
+        self.assertIn("by exact name", check.daily_problems([missing], targets, FULL)[0])
+
+    def test_an_own_sdk_call_runs_after_resolve_and_sdk_and_is_not_switched_off(self):
+        log = row("cargo-sunrise-mod", "run_writes_native_registration_logs_to_latest_log", "test:run")
+        with tempfile.TemporaryDirectory() as tmp:
+            workflows = Path(tmp) / ".github/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "book-quickstart.yml").write_bytes(
+                (ROOT / ".github/workflows/book-quickstart.yml").read_bytes())
+            cases = [("", True), ("if: false", False), ("if: ${{ false }}", False),
+                     ("if: ${{false}}", False), ("if: ${{  false  }}", False)]
+            for needs in ("[resolve, sdk]", "[resolve]", "[sdk]"):
+                cases_for = cases if needs == "[resolve, sdk]" else [("", False)]
+                for condition, runs in cases_for:
+                    (workflows / "daily.yml").write_text(textwrap.dedent(f"""\
+                        jobs:
+                          book-quickstart:
+                            needs: {needs}
+                            {condition}
+                            uses: ./.github/workflows/book-quickstart.yml
+                            with:
+                              commit: ${{{{ needs.resolve.outputs.commit }}}}
+                              own_sdk: true
+                        """), encoding="utf-8")
+                    self.assertEqual(check.own_sdk_daily_runs(Path(tmp), log), runs, (needs, condition))
+
     def test_a_row_must_name_a_package_and_one_of_its_targets(self):
         problems = check.daily_problems([row("sunrise-nothing", "a"), row("sunrise-relay", "b", "test:missing")],
                                         self.TARGETS, FULL)
@@ -74,12 +99,17 @@ class DailyRowsCoverage(unittest.TestCase):
 
     def test_each_row_runs_in_exactly_one_place(self):
         rows = [row("sunrise-world", "a"), row("sunrise-world", "b", "test:integration"),
-                row("sunrise-client", "c", "test:lan_bot"), row("sunrise-relay", "d")]
+                row("sunrise-client", "c", "test:lan_bot"), row("sunrise-relay", "d"),
+                row("sunrise-gameplay-common", "e"), row("sunrise-gameplay", "f"),
+                row("sunrise-client-gameplay", "g")]
         groups = ignored_tests.daily_rows_groups(rows)
         for entry in rows:
             in_shard = ignored_tests.shard_runs(entry.package, entry.reference)
             in_leg = entry.test in groups.get((entry.package, entry.reference), ())
             self.assertNotEqual(in_shard, in_leg, entry)
+        for package in ("sunrise-gameplay-common", "sunrise-gameplay", "sunrise-client-gameplay"):
+            self.assertTrue(ignored_tests.shard_runs(package, "lib"), package)
+            self.assertNotIn((package, "lib"), groups)
 
 
 class WindowsDailyWorkflow(unittest.TestCase):
@@ -164,7 +194,7 @@ class DailyRowsMatchTheSource(unittest.TestCase):
     def test_a_shared_source_folder_belongs_to_both_packages(self):
         owners = check.source_packages()
         self.assertEqual(owners["crates/sunrise-client"], self.CLIENT)
-        functions = [("crates/sunrise-client/src/save.rs", 3, "slow", self.CLIENT)]
+        functions = [("crates/sunrise-sim/src/save.rs", 3, "slow", self.CLIENT)]
         self.assertEqual(check.source_problems([row("sunrise-client-lib", "save::tests::slow")], functions), [])
         self.assertEqual(len(check.source_problems([row("sunrise-world", "save::tests::slow")], functions)), 2)
 

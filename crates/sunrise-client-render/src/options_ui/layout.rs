@@ -49,6 +49,7 @@ impl OptionsUi {
         w: f32,
         h: f32,
     ) -> std::sync::Arc<OptionsLayout> {
+        self.refresh_added_rows();
         // The scroll is an input too: a drag, the wheel or a focus move can
         // change it without a revision bump, and the rows move with it.
         let key = (w, h, self.rev, self.scroll.to_bits());
@@ -58,6 +59,41 @@ impl OptionsUi {
             return std::sync::Arc::clone(layout);
         }
         let (widgets, top, bottom, content) = self.layout(s, w, h);
+        // A live mod setting write can hide a Config row while this page is already
+        // open. Only native setting controls need pruning here; search and other
+        // Options focus is managed by their own screen.
+        let native_setting_focus = matches!(self.page(), Page::NativeMod(_))
+            && self.focus.as_ref().is_some_and(|focus| {
+                matches!(
+                    focus,
+                    FocusId::Slider(Opt::ModSetting(..)) | FocusId::Act(Act::NativeSetting(..))
+                )
+            });
+        if native_setting_focus
+            && self.focus.as_ref().is_some_and(|focus| {
+                !widgets
+                    .iter()
+                    .enumerate()
+                    .any(|(i, widget)| matches_focus(focus, i, widget))
+            })
+        {
+            self.focus = None;
+            self.focus_from_keyboard = false;
+            self.can_change_value = false;
+        }
+        if matches!(self.page(), Page::NativeMod(_))
+            && self.dragging.is_some_and(|opt| {
+                matches!(opt, Opt::ModSetting(..))
+                &&
+            !widgets.iter().any(
+                |widget| matches!(&widget.kind, WKind::Slider { opt: found, .. } if *found == opt),
+            )
+            })
+        {
+            self.dragging = None;
+            self.slider_value = None;
+            self.can_change_value = false;
+        }
         // `layout` clamps the scroll; key the settled value.
         let key = (w, h, self.rev, self.scroll.to_bits());
         let layout = std::sync::Arc::new(OptionsLayout {
@@ -91,10 +127,7 @@ impl OptionsUi {
         let mut rows = ListRows::default();
         let page = self.page();
         let cx = (w / 2.0).floor();
-        if matches!(
-            page,
-            Page::Video | Page::Controls | Page::KeyBinds | Page::ModBrowser
-        ) {
+        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
             self.settings_search.x = cx - 100.0;
             self.settings_search.y = 17.0;
         }
@@ -127,9 +160,9 @@ impl OptionsUi {
                 let entries = [
                     ("options.skinCustomisation", Some(Page::Skin)),
                     ("options.sounds", Some(Page::Sound)),
-                    // Video Settings... opens Sunrise's graphics screen, which holds every
-                    // video option, as Sodium's replaces vanilla's.
-                    ("options.video", Some(Page::Graphics)),
+                    // OptionsScreen's Video Settings button: VideoSettingsScreen. Sunrise's
+                    // graphics settings are on Sunrise Settings.
+                    ("options.video", Some(Page::Video)),
                     ("options.controls", Some(Page::Controls)),
                     ("options.language", Some(Page::Language)),
                     ("options.chat", Some(Page::Chat)),
@@ -256,22 +289,6 @@ impl OptionsUi {
                 });
                 let row_left = cx - 170.0;
                 let scrollbar_x = row_left + 340.0 + 6.0 + 2.0;
-                // VideoSettingsScreen.addTitle: a changed graphics API needs a restart.
-                if page == Page::Video && s.sunrise.api != s.startup_api {
-                    out.push(Widget {
-                        x: 0.0,
-                        y: 15.0,
-                        w,
-                        h: 9.0,
-                        kind: WKind::Text {
-                            text: tr("options.restartRequired"),
-                            color: rgba(223, 80, 80, 255),
-                            centered: true,
-                        },
-                        list: false,
-                        row: 0,
-                    });
-                }
                 let list_start = out.len();
                 let mut y = top + 2.0 - self.scroll;
                 let mut last_category = "";
@@ -370,6 +387,60 @@ impl OptionsUi {
                         Act::ResetKey(name_static),
                     );
                     out.push(if s.keys.is_default(name) {
+                        inactive(reset)
+                    } else {
+                        reset
+                    });
+                    y += 20.0;
+                    rows.end(&mut out, y);
+                }
+                // Sunrise's own keys, under a category of their own after vanilla's: the same
+                // bindings the Gameplay page sets.
+                let sunrise: Vec<_> = crate::extras::KEYS
+                    .iter()
+                    .filter(|(_, caption)| {
+                        query.is_empty() || lang::get(caption).to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if !sunrise.is_empty() {
+                    rows.begin(&out, y);
+                    out.push(section_title(tr(crate::extras::KEY_CATEGORY), y, w));
+                    y += 20.0;
+                    rows.end(&mut out, y);
+                }
+                for &&(name, caption) in &sunrise {
+                    rows.begin(&out, y);
+                    out.push(Widget {
+                        x: row_left + 2.0,
+                        y: y + 6.0,
+                        w: 200.0,
+                        h: 9.0,
+                        kind: WKind::Text {
+                            text: tr(caption),
+                            color: u32::MAX,
+                            centered: false,
+                        },
+                        list: false,
+                        row: 0,
+                    });
+                    let key = s.extras.key(name).unwrap_or("key.keyboard.unknown");
+                    let mut message = keybinds::display_name(key);
+                    if self.selected_key == Some(name) {
+                        message = Text::literal("> ")
+                            .append(message.with_style(&Style {
+                                color: Some(text::WHITE),
+                                underlined: Some(true),
+                                ..Style::default()
+                            }))
+                            .append(" <")
+                            .with_color(text::YELLOW);
+                    }
+                    let reset_x = scrollbar_x - 50.0 - 10.0;
+                    let change_x = reset_x - 5.0 - 75.0;
+                    out.push(button(change_x, y, 75.0, message, Act::Key(name)));
+                    let reset = button(reset_x, y, 50.0, tr("controls.reset"), Act::ResetKey(name));
+                    let default = crate::extras::Extras::default();
+                    out.push(if default.key(name) == s.extras.key(name) {
                         inactive(reset)
                     } else {
                         reset
@@ -557,12 +628,12 @@ impl OptionsUi {
             // Drawn by `pack_screen` and `mods_screen`.
             Page::Packs | Page::Mods => {}
             _ => {
-                if matches!(page, Page::Video | Page::Controls | Page::ModBrowser) {
+                if matches!(page, Page::Video | Page::Controls) {
                     top = 38.0;
                 }
                 out.push(Widget {
                     x: 0.0,
-                    y: if matches!(page, Page::Video | Page::Controls | Page::ModBrowser) {
+                    y: if matches!(page, Page::Video | Page::Controls) {
                         4.0
                     } else {
                         12.0
@@ -577,6 +648,22 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
+                // VideoSettingsScreen.addTitle: a changed graphics API needs a restart.
+                if page == Page::Video && s.sunrise.api != s.startup_api {
+                    out.push(Widget {
+                        x: 0.0,
+                        y: 15.0,
+                        w,
+                        h: 9.0,
+                        kind: WKind::Text {
+                            text: tr("options.restartRequired"),
+                            color: rgba(223, 80, 80, 255),
+                            centered: true,
+                        },
+                        list: false,
+                        row: 0,
+                    });
+                }
                 let list_start = out.len();
                 let mut y = top + 2.0 - self.scroll;
                 for row in self.list_rows(s) {

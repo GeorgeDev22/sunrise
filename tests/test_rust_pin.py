@@ -1,4 +1,4 @@
-"""CI, the launcher's native-mod toolchain and the wasm mods' toolchain use one Rust: tools/ci/rust-version.
+"""CI and the launcher's native-mod toolchain use one Rust: tools/ci/rust-version.
 
 A workflow names no floating channel (`stable`, `beta`, `nightly`) and no release of its own. The allowed forms:
 - `bash tools/ci/rustup_install.sh [rustup toolchain install options]`: installs the pin and makes it the job's
@@ -16,11 +16,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from tests.os_support import needs_runner_shell
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 # Upstream's workflows, disabled on this fork and kept as upstream writes them for syncs: nothing runs them.
-DISABLED = {"ci.yml", "launcher.yml", "mod-registry.yml", "pack-bench.yml"}
+DISABLED = {"ci.yml", "launcher.yml", "pack-bench.yml"}
 RELEASE = r"(?:stable|beta|nightly|\d+\.\d+(?:\.\d+)?)\b"
 FORBIDDEN = [
     (re.compile(rf"rustup_install\.sh\s+{RELEASE}"), "rustup_install.sh takes the pin itself"),
@@ -55,11 +56,6 @@ class RustPinTests(unittest.TestCase):
     def test_the_pin_is_one_exact_release(self):
         self.assertRegex((ROOT / "tools/ci/rust-version").read_text(), r"^\d+\.\d+\.\d+\n?$")
 
-    def test_the_wasm_toolchain_reads_the_pin(self):
-        for path, include in (("crates/cargo-sunrise-mod/src/wasm.rs", '"../../../tools/ci/rust-version"'),):
-            with self.subTest(path=path):
-                self.assertIn(f"include_str!({include}).trim_ascii()", (ROOT / path).read_text())
-
     def test_active_workflows_use_the_pin(self):
         found = []
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -90,6 +86,7 @@ class RustPinTests(unittest.TestCase):
 
 
 class RustupInstallTests(unittest.TestCase):
+    @needs_runner_shell
     def test_a_missing_rustup_fails_at_once_without_retrying(self):
         with tempfile.TemporaryDirectory() as directory:
             # Only what the script needs besides rustup.

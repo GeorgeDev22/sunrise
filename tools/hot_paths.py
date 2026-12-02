@@ -5,7 +5,7 @@
     python3 tools/hot_paths.py record run.json HISTORY     # validate, keep only known fields, add to HISTORY/runs
     python3 tools/hot_paths.py page HISTORY                # write HISTORY/index.html and HISTORY/README.md
 
-`measure` runs the game's built-in benchmark (`SUNRISE_HOT_PATHS`, crates/sunrise-client/src/game/runtime/
+`measure` runs the game's built-in benchmark (`SUNRISE_HOT_PATHS`, crates/sunrise-gameplay/src/game/runtime/
 hot_paths/; the executable is crates/sunrise-hot-paths-game) on fixed, seeded workloads. Each workload is one measured region, and three numbers come out of it,
 each divided by the workload's operations:
 
@@ -35,6 +35,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
 SCHEMA = 1
 # Callgrind names the allocator's entry points; the game allocates through mimalloc's aligned ones.
 ALLOCATOR_ENTRIES = re.compile(r'^(mi_(m|z|c|re)alloc(_aligned)?|mi_(heap_)?(m|z|c|re)alloc\w*|malloc|calloc|realloc)$')
@@ -52,7 +55,7 @@ NOISY = 0.01
 
 def scratch_env(root, **extra):
     """The game's environment for one run: lab.game_env with its homes under `root`, and no telemetry."""
-    import lab  # here, so the record and page commands need nothing beside this file
+    from tools import lab  # here, so the record and page commands need nothing beside this file
     homes = {}
     for key in ('SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
         folder = Path(root) / key.lower()
@@ -62,10 +65,12 @@ def scratch_env(root, **extra):
     return lab.game_env(SUNRISE_TELEMETRY_URL='off', SUNRISE_WORKER_THREADS='2', **homes, **extra)
 
 
-# The native mod built into sunrise-hot-paths-game: its package beside the executable, as the launcher leaves one.
+# Each compiled-in native mod has its own package beside the executable, as in a normal native build.
 LISTENER = 'hot_paths_listener'
-LISTENER_MANIFEST = f"""id = '{LISTENER}'
-name = '{LISTENER}'
+FANOUT_COUNTS = (1, 10, 100, 1000)
+FANOUT_HOOKS = ('entity_tick', 'server_started')
+LISTENER_MANIFEST = f"""id = '{{mod_id}}'
+name = '{{mod_id}}'
 version = '1.0.0'
 api = '0.2'
 side = 'both'
@@ -77,39 +82,28 @@ mixins = '{'b' * 40}'
 """
 
 
-def install(game, folder):
-    """Copy the benchmark's executable into `folder` with the listener mod's package beside it."""
-    package = folder / 'sunrise-native-mods' / LISTENER
-    (package / 'src').mkdir(parents=True)
-    (package / 'sunrise-mod.toml').write_text(LISTENER_MANIFEST)
-    (package / 'Cargo.toml').write_text(f"[package]\nname = '{LISTENER}'\nversion = '1.0.0'\n")
-    (package / 'src/lib.rs').write_text('// Built into the executable.\n')
+def install(game, folder, fanout_count):
+    """Copy the benchmark executable and write its matching native mod packages."""
+    for mod_id in [LISTENER, *(f'hot_paths_fanout_{i}' for i in range(fanout_count))]:
+        package = folder / 'sunrise-native-mods' / mod_id
+        (package / 'src').mkdir(parents=True)
+        (package / 'sunrise-mod.toml').write_text(LISTENER_MANIFEST.format(mod_id=mod_id))
+        (package / 'Cargo.toml').write_text(f"[package]\nname = '{mod_id}'\nversion = '1.0.0'\n")
+        (package / 'src/lib.rs').write_text('// Built into the executable.\n')
     return shutil.copy2(game, folder / 'sunrise-client')
-
-
-# The game wants a main-thread stack of 136 MiB and, finding less, raises the limit and starts itself again.
-# Under Valgrind that second start would not see the raised limit, so every run gets the stack up front.
-STACK = 160 << 20
-
-
-def big_stack():
-    import resource  # Unix only, and only a measuring run needs it
-    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    resource.setrlimit(resource.RLIMIT_STACK, (STACK if hard == resource.RLIM_INFINITY else min(STACK, hard), hard))
 
 
 def run_game(game, resources, work, mods, only, prefix=()):
     """One process of the benchmark; returns its lines by workload name."""
     work.mkdir(parents=True)
     out = work / 'workloads.jsonl'
-    env = scratch_env(work, SUNRISE_HOT_PATHS=str(out), SUNRISE_HOT_PATHS_MODS=mods)
-    if only:
-        env['SUNRISE_HOT_PATHS_ONLY'] = only
+    env = scratch_env(work, SUNRISE_HOT_PATHS=str(out), SUNRISE_HOT_PATHS_MODS=mods,
+                      SUNRISE_HOT_PATHS_ONLY=only)
     game_dir = work / 'game'
     game_dir.mkdir()
     command = [*prefix, str(game), '--resources', str(resources), '--game-dir', str(game_dir)]
     with open(work / 'game.log', 'w') as log:
-        done = subprocess.run(command, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=big_stack)
+        done = subprocess.run(command, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
     if done.returncode != 0:
         tail = (work / 'game.log').read_text(errors='replace')[-3000:]
         ran = out.read_text() if out.exists() else ''
@@ -156,10 +150,12 @@ def parse_dump(text):
     return name, instructions, allocations
 
 
-def callgrind(valgrind, game, resources, work, mods, only):
+def callgrind(valgrind, game, resources, work, mods, only, *, separate_threads=False):
     """One process under Callgrind; returns {workload: (instructions, allocator calls)} and the lines."""
-    prefix = [valgrind, '--tool=callgrind', f'--main-stacksize={STACK}', '--instr-atstart=no', '--dump-instr=no', '--collect-jumps=no',
+    prefix = [valgrind, '--tool=callgrind', '--instr-atstart=no', '--dump-instr=no', '--collect-jumps=no',
               '--cache-sim=no', '--branch-sim=no', f'--callgrind-out-file={work}/callgrind.out']
+    if separate_threads:
+        prefix.append('--separate-threads=yes')
     rows = run_game(game, resources, work, mods, only, prefix)
     counted = {}
     for dump in sorted(work.glob('callgrind.out*')):
@@ -193,28 +189,44 @@ def measure(args):
     valgrind = shutil.which(args.valgrind)
     samples = {}  # (workload, metric) -> per-operation values
     checksums, operations, notes = {}, {}, []
+    modes = {'none': set(), 'native': set()}
+    only = args.only if args.only is not None else os.environ.get('SUNRISE_HOT_PATHS_ONLY', '')
+    prefixes = tuple(only.split(','))
+    max_fanout = 0
+    for count in FANOUT_COUNTS:
+        names = {f'mod.hook.fanout.{hook}.{count}' for hook in FANOUT_HOOKS}
+        selected = {name for name in names if name.startswith(prefixes)}
+        if selected:
+            max_fanout = count
+            modes[f'fanout-{count}'] = selected
     with tempfile.TemporaryDirectory(prefix='hot-paths-', dir=args.work) as work:
         work = Path(work).resolve()
-        game = install(game, work)
+        game = install(game, work, max_fanout)
 
         def take(rows, mods, sample):
+            missing = modes[mods] - rows.keys()
+            if missing:
+                raise SystemExit(f'{mods}/{sample} did not measure: {", ".join(sorted(missing))}')
             for name, row in rows.items():
                 operations[name] = row['operations']
                 seen = checksums.setdefault(name, row['checksum'])
                 if seen != row['checksum']:
                     notes.append(f'{name}: sample {mods}/{sample} did different work (checksum differs)')
 
-        for mods in ('none', 'native'):
+        for mods in modes:
             for sample in range(args.wall_samples):
-                rows = run_game(game, resources, work / f'wall-{mods}-{sample}', mods, args.only)
+                rows = run_game(game, resources, work / f'wall-{mods}-{sample}', mods, only)
                 take(rows, mods, sample)
                 for name, row in rows.items():
                     samples.setdefault((name, 'wall_ns'), []).append(row['wall_ns'] / row['operations'])
             if not valgrind:
                 continue
             for sample in range(args.count_samples):
-                counted, rows = callgrind(valgrind, game, resources, work / f'count-{mods}-{sample}', mods, args.only)
+                counted, rows = callgrind(valgrind, game, resources, work / f'count-{mods}-{sample}', mods, only)
                 take(rows, mods, f'callgrind-{sample}')
+                missing = modes[mods] - counted.keys()
+                if missing:
+                    raise SystemExit(f'{mods}/callgrind-{sample} did not count: {", ".join(sorted(missing))}')
                 for name, (instructions, allocations) in counted.items():
                     samples.setdefault((name, 'instructions'), []).append(instructions / rows[name]['operations'])
                     samples.setdefault((name, 'allocations'), []).append(allocations / rows[name]['operations'])

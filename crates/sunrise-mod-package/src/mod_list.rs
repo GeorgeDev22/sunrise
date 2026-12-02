@@ -6,12 +6,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, Write},
     path::Path,
 };
 
 pub const FILE: &str = "sunrise-mods.txt";
-/// The `sunrise-mods.txt` key of [`ModList::wasm_memory_cap_mib`].
-const WASM_MEMORY_CAP: &str = "wasm.memory_cap_mib";
 /// The folder holding `.smod` files, beside `options.txt`.
 pub const DIR: &str = "sunrise-mods";
 /// Where the launcher installs native mods (`<id>.smod`), beside [`DIR`]. They run only in a
@@ -30,10 +29,6 @@ pub struct ModList {
     /// The keys the player chose for mods' keys, mod id → key name → key
     /// (`key.<id>.<name>:key.keyboard.x` lines).
     pub keys: BTreeMap<String, BTreeMap<String, String>>,
-    /// The player's cap on each wasm dependency group's memory, in MiB
-    /// (`wasm.memory_cap_mib:<1 to 4096>`); unset, wasm32's whole 4 GiB. A group whose mods
-    /// declare more (`wasm_memory_mib`) is refused at load, naming both numbers.
-    pub wasm_memory_cap_mib: Option<u32>,
     /// What the Mods page shows, filled by the game from the mods it found.
     pub installed: Vec<Installed>,
     /// What the Mods screen's panel shows of each installed mod, by id.
@@ -54,6 +49,8 @@ pub struct ModInfo {
     pub issues: Option<String>,
     /// The PNG bytes of `icon.png`.
     pub icon: Option<std::sync::Arc<[u8]>>,
+    /// Whether this mod is a statically linked built-in shipped with the game (`builtin = true`).
+    pub builtin: bool,
     /// Registration and dependency-policy warnings: translation key and literal arguments.
     pub warnings: Vec<(String, Vec<String>)>,
 }
@@ -69,6 +66,7 @@ impl ModInfo {
             homepage: manifest.homepage.clone(),
             issues: manifest.issues.clone(),
             icon: icon.map(|icon| icon.bytes().into()),
+            builtin: manifest.builtin,
             warnings: Vec::new(),
         }
     }
@@ -90,25 +88,39 @@ pub struct Installed {
     pub native: Option<NativePage>,
 }
 
-/// A native mod's settings page: its keys as Key Binds rows, then the settings it registered
-/// (`Registrar::register_setting`). The keys the player chooses are kept in `ModList::keys`, the
-/// settings in the mod's data folder.
+/// A native mod's settings page: its registered keys as Key Binds rows, then its settings.
+/// The keys the player chooses are kept in `ModList::keys`; settings stay in the mod's data folder.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativePage {
-    /// The keys the mod registers on Options > Controls, under its title.
+    /// The keys the mod registers on Options > Controls and its Config page, under its title.
     pub mappings: Vec<KeyMapping>,
     /// Its settings, in registration order, with the values the page shows.
     pub settings: Vec<NativeSetting>,
+    /// The mod registered its own config screen (`Registrar::register_config_screen`): Config
+    /// shows for it and opens that screen, not this page's settings.
+    pub own_screen: bool,
 }
 
 /// A setting on a native mod's page: its key within the mod, the translation keys of its label
-/// and tooltip, and its value.
+/// and tooltip, the translation key of its section, if any, and its value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeSetting {
     pub key: String,
     pub label: String,
     pub tooltip: Option<String>,
     pub value: NativeSettingValue,
+    /// The translation key of the section its row belongs to, if any: settings
+    /// sharing one are drawn under one heading on the mod's page.
+    pub category: Option<String>,
+    /// When present, render this row only while `choice_setting` selects `choice_index`.
+    pub visible_when: Option<SettingVisibility>,
+}
+
+/// A choice on the same native mod page that controls a setting row's visibility.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingVisibility {
+    pub choice_setting: String,
+    pub choice_index: usize,
 }
 
 /// A setting's value as its row shows and changes it.
@@ -363,17 +375,10 @@ impl ModList {
                 entry.insert(name.to_owned(), v.trim().to_owned());
             }
         }
-        let wasm_memory_cap_mib = text
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .filter(|(k, _)| k.trim() == WASM_MEMORY_CAP)
-            .filter_map(|(_, v)| v.trim().parse().ok())
-            .rfind(|mib| (1..=crate::manifest::MAX_WASM_MEMORY_MIB).contains(mib));
         Self {
             enabled,
             disabled,
             keys,
-            wasm_memory_cap_mib,
             installed: Vec::new(),
             info: BTreeMap::new(),
         }
@@ -385,15 +390,7 @@ impl ModList {
             keys.iter()
                 .map(move |(name, key)| format!("key.{id}.{name}:{key}\n"))
         });
-        let cap = self
-            .wasm_memory_cap_mib
-            .map(|mib| format!("{WASM_MEMORY_CAP}:{mib}\n"));
-        on.chain(off).chain(keys).chain(cap).collect()
-    }
-    /// The cap on each wasm group's memory this instance allows, in MiB.
-    pub fn wasm_memory_cap(&self) -> u32 {
-        self.wasm_memory_cap_mib
-            .unwrap_or(crate::manifest::MAX_WASM_MEMORY_MIB)
+        on.chain(off).chain(keys).collect()
     }
     /// Mod `id`'s chosen keys, for `Mods::set_bindings`.
     pub fn keys_of(&self, id: &str) -> Vec<(&str, &str)> {
@@ -422,18 +419,36 @@ impl ModList {
             keys.remove(name);
         }
     }
-    pub fn save(&self, dir: &Path) {
+    /// Saves a complete replacement for the player's mod settings.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        self.save_with(dir, |file, bytes| file.write_all(bytes))
+    }
+
+    fn save_with(
+        &self,
+        dir: &Path,
+        write: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let path = dir.join(FILE);
         if self.enabled.is_empty()
             && self.disabled.is_empty()
             && self.keys.is_empty()
-            && self.wasm_memory_cap_mib.is_none()
             && !path.exists()
         {
-            return;
+            return Ok(());
         }
-        let _ = fs::write(path, self.serialize());
+        let text = self.serialize();
+        crate::durable::write_with(&path, |file| write(file, text.as_bytes()))
     }
+    /// Installed third-party mods counted for the title screen's Mods button (excludes built-ins,
+    /// so a fresh install keeps vanilla's title).
+    pub fn title_count(&self) -> usize {
+        self.installed
+            .iter()
+            .filter(|row| !self.info.get(&row.id).is_some_and(|info| info.builtin))
+            .count()
+    }
+
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
             m.dev
@@ -443,14 +458,6 @@ impl ModList {
                     self.enabled.contains(&m.id)
                 }
         })
-    }
-    /// Turn the installed mod `id` on (nothing when it isn't installed).
-    pub fn turn_on(&mut self, id: &str) {
-        let Some(m) = self.installed.iter().find(|m| m.id == id && !m.dev) else {
-            return;
-        };
-        self.disabled.remove(&m.id);
-        self.enabled.insert(m.id.clone());
     }
     /// Turns installed mod `i` on or off (a dev mod stays on). A native mod's
     /// line says `false` when off, so that the launcher's next build leaves
@@ -467,8 +474,6 @@ impl ModList {
                 self.disabled.insert(m.id.clone());
             }
         } else if !self.enabled.remove(&m.id) {
-            // A wasm mod paused in the previous process is not loaded yet; selecting its
-            // package again must clear the same code-dispatch switch used while it ran.
             self.disabled.remove(&m.id);
             self.enabled.insert(m.id.clone());
         }
@@ -480,35 +485,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_save_keeps_the_previous_mod_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = ModList::parse("mod.ruby:true\nmod.sapphire:false\n");
+        old.save(dir.path()).unwrap();
+        let new = ModList::parse("mod.amethyst:true\nmod.ruby:false\n");
+        let error = new
+            .save_with(dir.path(), |file, bytes| {
+                file.write_all(&bytes[..b"mod.amethyst:true\n".len()])?;
+                Err(io::ErrorKind::Interrupted.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            fs::read(dir.path().join(FILE)).unwrap(),
+            old.serialize().as_bytes()
+        );
+    }
+
+    #[test]
     fn round_trips_and_ignores_the_rest() {
         let list = ModList::parse("mod.coords_hud:true\nmod.other:false\nzoom:true\n");
         assert_eq!(list.enabled.iter().collect::<Vec<_>>(), ["coords_hud"]);
         assert_eq!(ModList::parse(&list.serialize()), list);
         assert_eq!(ModList::default().serialize(), "");
-    }
-
-    #[test]
-    fn the_player_may_lower_the_wasm_memory_cap() {
-        assert_eq!(ModList::parse("").wasm_memory_cap(), 4096);
-        let list = ModList::parse("mod.a:true\nwasm.memory_cap_mib:512\n");
-        assert_eq!(list.wasm_memory_cap(), 512);
-        assert_eq!(ModList::parse(&list.serialize()), list);
-        // Outside 1 to 4096 MiB (wasm32's whole space) the line is ignored.
-        for text in [
-            "wasm.memory_cap_mib:0\n",
-            "wasm.memory_cap_mib:8192\n",
-            "wasm.memory_cap_mib:lots\n",
-        ] {
-            assert_eq!(ModList::parse(text).wasm_memory_cap(), 4096, "{text}");
-        }
-        // A cap alone is still saved, in a folder with no list yet.
-        let dir = tempfile::tempdir().unwrap();
-        let only_cap = ModList {
-            wasm_memory_cap_mib: Some(64),
-            ..ModList::default()
-        };
-        only_cap.save(dir.path());
-        assert_eq!(ModList::load(dir.path()).wasm_memory_cap(), 64);
     }
 
     #[test]
@@ -639,27 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_paused_package_clears_its_previous_code_switch() {
-        let mut list = ModList::parse("mod.wasm_mod:false\n");
-        list.installed.push(Installed {
-            id: "wasm_mod".into(),
-            title: "wasm_mod".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: None,
-        });
-        list.toggle(0);
-        assert!(list.enabled.contains("wasm_mod"));
-        assert!(!list.disabled.contains("wasm_mod"));
-        list.enabled.clear();
-        list.disabled.insert("wasm_mod".into());
-        list.turn_on("wasm_mod");
-        assert!(list.enabled.contains("wasm_mod"));
-        assert!(!list.disabled.contains("wasm_mod"));
-    }
-
-    #[test]
     fn toggles_installed_and_native_mods_but_not_dev_ones() {
         let installed = |id: &str, dev| Installed {
             id: id.into(),
@@ -693,6 +672,39 @@ mod tests {
         list.toggle(2);
         assert!(list.is_on(2));
         assert_eq!(list.serialize(), "mod.c:true\n");
+    }
+
+    #[test]
+    fn title_count_excludes_builtin_mods() {
+        let row = |id: &str| Installed {
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(NativePage::default()),
+        };
+        let mut list = ModList::default();
+        list.installed.push(row("sunrise_probe"));
+        list.info.insert(
+            "sunrise_probe".into(),
+            ModInfo {
+                name: "Probe".into(),
+                builtin: true,
+                ..ModInfo::default()
+            },
+        );
+        assert_eq!(list.title_count(), 0);
+        list.installed.push(row("third_party"));
+        list.info.insert(
+            "third_party".into(),
+            ModInfo {
+                name: "Third Party".into(),
+                builtin: false,
+                ..ModInfo::default()
+            },
+        );
+        assert_eq!(list.title_count(), 1);
     }
 }
 
