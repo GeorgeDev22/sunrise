@@ -238,8 +238,7 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
             ));
             game.offhand = None;
             game.selected = 0;
-            let mut place = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-                             kind: &str| {
+            let place = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, kind: &str| {
                 let kind = game.res.mob_types().get(kind).unwrap().clone();
                 game.entities.mobs.clear();
                 game.entities.mobs.push(Mob::new(
