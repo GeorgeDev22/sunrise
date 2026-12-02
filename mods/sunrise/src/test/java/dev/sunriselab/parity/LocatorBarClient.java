@@ -135,6 +135,7 @@ public final class LocatorBarClient {
     private static volatile boolean state;
     /** {@code mounts on}: teleports, passenger lists and other entities' effects in full, for a mount's packets. */
     private static volatile boolean mounts;
+    private static volatile boolean teleportBits;
     private static volatile boolean sounds;
     private static volatile boolean gameEvents;
     private static volatile boolean events;
@@ -292,6 +293,7 @@ public final class LocatorBarClient {
                         players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket(
                             Boolean.parseBoolean(sides[0]), Boolean.parseBoolean(sides[1])));
                     }
+                    case "teleport-bits" -> teleportBits = w[1].equals("on");
                     case "state" -> state = w[1].equals("on");
                     case "sounds" -> sounds = w[1].equals("on");
                     case "game-events" -> gameEvents = w[1].equals("on");
@@ -1064,6 +1066,15 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                     } else if (p instanceof ClientboundPlayerPositionPacket t) {
                         position = PositionMoveRotation.calculateAbsolute(position, t.change(), t.relatives());
                         Vec3 at = position.position();
+                        if (teleportBits) {
+                            PositionMoveRotation c = t.change();
+                            record(String.format(java.util.Locale.ROOT,
+                                "teleport-bits %016x %016x %016x %08x %08x",
+                                Double.doubleToRawLongBits(c.position().x),
+                                Double.doubleToRawLongBits(c.position().y),
+                                Double.doubleToRawLongBits(c.position().z),
+                                Float.floatToRawIntBits(c.yRot()), Float.floatToRawIntBits(c.xRot())));
+                        }
                         if (state && mounts) {
                             // The packet as sent: exact numbers, its relative flags in their declared order.
                             PositionMoveRotation c = t.change();
