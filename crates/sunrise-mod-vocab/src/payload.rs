@@ -1,4 +1,13 @@
 //! Registered raw custom-payload vocabulary.
+#[path = "payload/bundle.rs"]
+mod bundle;
+pub use bundle::{PAYLOAD_BUNDLE_LIMIT, PayloadBundle, bundled_payloads};
+#[path = "payload/codec.rs"]
+mod codec;
+pub use codec::{
+    PAYLOAD_DECODE_BUDGET, PAYLOAD_MAX_DEPTH, PAYLOAD_MAX_STRING_BYTES, PAYLOAD_SCHEMA_MARKER,
+    decode_payload, encode_payload, payload_schema, typed_payload_version,
+};
 #[path = "payload/registrar.rs"]
 mod registrar;
 pub use registrar::{
@@ -8,7 +17,10 @@ pub use registrar::{
 mod typed;
 pub use typed::{PayloadToken, ToClient, ToServer};
 
-use crate::{ClientHost, PlayerRef, ServerHost, Text};
+use crate::{
+    ClientHost, ConfigurationTaskError, PlayerRef, ServerHost, Text, TransactionContext,
+    TransactionError, TransactionScopeError, TransactionUnavailable,
+};
 use std::sync::Arc;
 
 /// Opaque application bytes. The transport never prepends a mod envelope.
@@ -21,6 +33,21 @@ pub struct PayloadBytes(pub Vec<u8>);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, sunrise_mod_api_macros::Wire)]
 // exhaustive: the single public field is the channel constructor contract; registration owns validation.
 pub struct PayloadId(pub String);
+
+/// Whether a connection completed Sunrise's `sunrise:payloads` negotiation (`Sunrise`) or
+/// did not (`Other`, such as a vanilla or third-party peer).
+///
+/// Mirrors NeoForge's `ConnectionType` (`NEOFORGE` / `OTHER`). Unlike
+/// [`PlayerRef::client_brand`], which reports the self-declared `minecraft:brand` string,
+/// `Sunrise` is reported only when Sunrise's negotiation ran and matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
+// exhaustive: NeoForge callers match exhaustively, and a third kind would change every caller's meaning.
+pub enum ConnectionType {
+    /// The peer completed Sunrise's `sunrise:payloads` negotiation.
+    Sunrise,
+    /// The peer did not complete Sunrise's `sunrise:payloads` negotiation.
+    Other,
+}
 
 /// The protocols occupied by a registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
@@ -201,6 +228,19 @@ pub enum PayloadSendError {
     StaleToken(PayloadId),
     /// `IPayloadContext::send_to` is for `Droppable` channels only.
     NotDroppable(PayloadId),
+    /// The current side, phase or world view cannot supply tracking recipients.
+    Unavailable,
+    /// A bundle has more entries than vanilla's per-bundle packet limit
+    /// (`BundlerInfo.BUNDLE_SIZE_LIMIT`, [`PAYLOAD_BUNDLE_LIMIT`]).
+    BundleTooLarge {
+        /// Number of payloads in the bundle.
+        count: u64,
+        /// Inclusive vanilla limit.
+        limit: u64,
+    },
+    /// A `Droppable` channel cannot be sent inside a bundle, because its queue drops frames
+    /// independently of the bundle.
+    DroppableInBundle(PayloadId),
 }
 
 impl crate::NoBackend for PayloadSendError {
@@ -235,74 +275,24 @@ pub enum PayloadWorkStatus {
     Queued,
 }
 
-/// A cheap snapshot of the guest currently occupying the receiving group.
-/// Names share the resolved holder metadata; taking a snapshot does not format diagnostics.
+/// A receiving native callback's failure.
 #[derive(Clone, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
-// exhaustive: the closed diagnostic snapshot identifies the holder and its elapsed occupancy.
-pub struct PayloadBusy {
-    /// The holding mod's id.
-    pub owner: Arc<str>,
-    /// The guest export holding the group.
-    pub export: Arc<str>,
-    /// The holding thread's diagnostic identity.
-    pub thread: Arc<str>,
-    /// Elapsed occupancy when the contention was observed.
-    pub held_millis: u64,
-}
-
-impl PayloadBusy {
-    /// Constructs a contention snapshot with every diagnostic field supplied.
-    pub fn new(owner: Arc<str>, export: Arc<str>, thread: Arc<str>, held_millis: u64) -> Self {
-        Self {
-            owner,
-            export,
-            thread,
-            held_millis,
-        }
-    }
-}
-
-impl std::fmt::Display for PayloadBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "mod {} export {} on thread {} held for {} ms",
-            self.owner, self.export, self.thread, self.held_millis
-        )
-    }
-}
-
-/// A receiving callback's closed failure or contention result.
-///
-/// `Busy` is not an application failure: the handler did not start and returns the
-/// same owned bytes. The transport, not the handler, must retain them at the head
-/// of the receiving connection's queue, preserving order and original ingress
-/// accounting. Retry is bounded by that queue's budget and the payload's original
-/// deadline, and cancelled when its connection phase or epoch ends. A nested
-/// cross-group call refuses immediately rather than waiting.
-#[derive(Clone, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
-// exhaustive: callers distinguish real callback failure from unstarted, retryable contention.
+// exhaustive: native callback failure.
 pub enum PayloadHandleError {
-    /// Application decoding, callback execution, or owner availability failed.
+    /// The mod refuses this delivery, such as when application decoding fails.
     Failed(String),
-    /// The callback did not start; retain these exact bytes for an ordered retry.
-    Busy {
-        /// The original owned application buffer, never a retry copy.
-        payload: PayloadBytes,
-        /// The resolved holder at the time contention was observed.
-        holder: PayloadBusy,
-    },
 }
 
 /// One receiving owner for a registered id and direction, never an all-mod broadcast.
 /// Return `Failed` when application decoding fails. For a typed or declared payload the session
 /// names the channel and fails instead of silently dropping the malformed message. For a raw
-/// channel (`PayloadRegistrar::play_raw`) a failure, or a busy expiry, logs the owner and the
+/// channel (`PayloadRegistrar::play_raw`) a failure logs the owner and the
 /// channel, drops only that delivery and rolls back its staged effects (a staged disconnect
 /// included); the other owners' copies still run. A successful handler's explicit disconnect
-/// and a main-queue refusal disconnect either way.
-/// `Busy` returns unconsumed bytes to the transport under [`PayloadHandleError`]'s
-/// ordering and deadline contract; this callback does not itself queue a retry.
+/// and a main-queue refusal disconnect either way. A panic is not `Failed`: it disables this
+/// callback for the session, reports the owning mod, and discards the current journal or staged
+/// sends without disconnecting or skipping other handlers. Later packets for this callback
+/// still undergo framing and channel checks but do not reserve callback queue capacity.
 pub trait IPayloadHandler: Send + Sync + 'static {
     /// Handle exact application bytes using connection-derived context.
     fn handle(
@@ -312,9 +302,18 @@ pub trait IPayloadHandler: Send + Sync + 'static {
     ) -> Result<(), PayloadHandleError>;
 }
 
-/// Work scheduled on the logical receiving main thread.
+/// Work scheduled on the logical receiving main thread. It retains the handler's owner and
+/// disablement guard: a panic aborts the work's transaction and disables that receiving callback
+/// for the session, without disconnecting the peer. The engine disposes of its work reference
+/// under that same policy, including when work is refused or cancelled. A panicking destructor
+/// is reported even for an already disabled callback; a destructor panic in the current
+/// delivery aborts its staged effects. Later deliveries to that callback follow the same
+/// rules as a panic in [`IPayloadHandler::handle`].
 pub trait PayloadWork: Send + Sync + 'static {
     /// Execute with the same connection-derived context and transaction rules.
+    /// A panic disables the receiving callback for the session and reports the owning mod
+    /// in the error log and client error toast, even if the handler aborts a child transaction
+    /// and handles its error. The abort only undoes work covered by the journal.
     fn run(&self, context: &mut dyn IPayloadContext) -> Result<(), String>;
 }
 
@@ -328,6 +327,10 @@ pub trait IPayloadContext {
     fn flow(&self) -> PayloadDirection;
     /// The current protocol, never Common.
     fn protocol(&self) -> PayloadProtocol;
+    /// Whether this connection completed Sunrise's `sunrise:payloads` negotiation (`Sunrise`)
+    /// or did not (`Other`), mirroring NeoForge's `ICommonPacketListener.getConnectionType()`.
+    /// Available during both configuration and play.
+    fn connection_type(&self) -> ConnectionType;
     /// The server host on the server main thread.
     fn server_host(&mut self) -> Result<&mut dyn ServerHost, PayloadContextError>;
     /// The client host on the client main thread.
@@ -355,12 +358,106 @@ pub trait IPayloadContext {
         id: &PayloadId,
         bytes: PayloadBytes,
     ) -> Result<u32, PayloadSendError>;
-    /// Disconnect this session with the supplied component.
+    /// In a server configuration payload handler (on either the main thread or the
+    /// network thread), complete the running configuration task matching `task_type`
+    /// on this receiving connection (matching NeoForge's
+    /// `ServerPayloadContext.finishCurrentTask(ConfigurationTask.Type)` and vanilla's
+    /// `ServerConfigurationPacketListenerImpl.finishCurrentTask`).
+    ///
+    /// Returns `WrongType` if the currently running task on this connection has a
+    /// different type, `NotRunning` if no configuration task is currently running or
+    /// completion was already requested, `WrongContext` if called on the client or
+    /// outside the configuration phase, and `Disconnected` if the connection or its
+    /// configuration epoch has ended or a disconnect was already requested. No refusal
+    /// advances a task.
+    ///
+    /// On the main thread, completion takes effect immediately in the configuration
+    /// session (without transaction staging; the server advances to the next task or
+    /// `FinishConfiguration` on the next tick, after this handler's replies commit).
+    /// On the network thread, completion is bound to the currently running task turn
+    /// and publishes inside the same active-epoch gate as staged replies after they
+    /// succeed; handler failure, an explicit disconnect, or epoch invalidation discards
+    /// that staged completion.
+    fn finish_configuration_task(
+        &mut self,
+        task_type: &crate::Identifier,
+    ) -> Result<(), ConfigurationTaskError>;
+    /// Disconnect this session with the supplied component. On the network thread this
+    /// also discards any staged configuration task completion from this handler.
     fn disconnect(&mut self, reason: Text);
     /// Run now on the main thread or schedule there from the network executor.
-    /// Failure of the work is reported as a named session failure.
+    /// A main-thread failure returns an error to the caller. An unhandled failure is reported
+    /// with the delivery; a panic is always reported by the receiving callback's owner boundary.
     fn enqueue_work(
         &mut self,
         work: Arc<dyn PayloadWork>,
     ) -> Result<PayloadWorkStatus, PayloadContextError>;
+    /// Lends the current scope without opening or settling a transaction.
+    fn with_current_transaction_scope(
+        &mut self,
+        _callback: &mut dyn for<'loan> FnMut(
+            &'loan mut dyn IPayloadContext,
+            &'loan TransactionContext,
+        ),
+    ) -> Result<(), TransactionUnavailable> {
+        Err(TransactionUnavailable)
+    }
+
+    /// Runs `callback` inside one scoped transaction on this payload context (server main
+    /// thread only), committing on `true` and aborting on `false` or unwind. Returns
+    /// `Ok(true)` on commit, `Ok(false)` on callback abort, or a [`TransactionScopeError`]
+    /// when opening or committing is refused.
+    /// Most callers use [`IPayloadContext::transaction`].
+    fn with_transaction_scope(
+        &mut self,
+        _callback: &mut dyn for<'loan> FnMut(
+            &'loan mut dyn IPayloadContext,
+            &'loan TransactionContext,
+        ) -> bool,
+    ) -> Result<bool, TransactionScopeError> {
+        Err(TransactionScopeError::Unavailable)
+    }
+}
+
+impl dyn IPayloadContext + '_ {
+    /// Borrows an already-open innermost transaction without opening or closing a frame.
+    /// Returns `None` without calling `f` if there is no current transaction to borrow.
+    pub fn current_transaction<T>(
+        &mut self,
+        f: impl for<'loan> FnOnce(&'loan mut dyn IPayloadContext, &'loan TransactionContext) -> T,
+    ) -> Option<T> {
+        let mut f = Some(f);
+        let mut value = None;
+        self.with_current_transaction_scope(&mut |access, tx| {
+            if let Some(f) = f.take() {
+                value = Some(f(access, tx));
+            }
+        })
+        .ok()?;
+        value
+    }
+
+    /// Runs `f` in a scoped transaction on this payload context (server main thread only).
+    /// `Ok` commits into the surrounding transaction (or for good at the root). A closure error
+    /// becomes [`TransactionError::Aborted`] and, like an unwind, rolls back writes made inside
+    /// `f`. Returns [`TransactionError::Unavailable`] without calling `f` when this context
+    /// cannot open a transaction.
+    pub fn transaction<T, E>(
+        &mut self,
+        f: impl for<'loan> FnOnce(
+            &'loan mut dyn IPayloadContext,
+            &'loan TransactionContext,
+        ) -> Result<T, E>,
+    ) -> Result<T, TransactionError<E>> {
+        let mut f = Some(f);
+        let mut result = None;
+        let settled = self.with_transaction_scope(&mut |context, tx| {
+            let Some(f) = f.take() else { return false };
+            let outcome = f(context, tx);
+            let commit = outcome.is_ok();
+            result = Some(outcome);
+            commit
+        });
+        crate::item::transaction::finish_scope(settled, result)
+    }
 }

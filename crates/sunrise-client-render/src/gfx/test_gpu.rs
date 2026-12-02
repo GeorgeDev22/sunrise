@@ -1,6 +1,8 @@
-//! The GPU tests' `wgpu::Instance` and adapters.
+//! The renderer GPU tests' instances and adapters, with the shared GPU skip policy.
 
 use std::sync::{Mutex, MutexGuard};
+
+pub use sunrise_render_shaderpack::test_gpu::skip_or_fail;
 
 static GPU_TEST: Mutex<()> = Mutex::new(());
 
@@ -9,7 +11,7 @@ static GPU_TEST: Mutex<()> = Mutex::new(());
 /// Bind this guard before creating any GPU objects, in the test itself rather
 /// than a helper returning those objects. Locals then drop before the guard,
 /// including during unwinding; one guard also covers tests opening several devices.
-pub(crate) fn lock() -> MutexGuard<'static, ()> {
+pub fn lock() -> MutexGuard<'static, ()> {
     GPU_TEST.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
@@ -17,25 +19,73 @@ pub(crate) fn lock() -> MutexGuard<'static, ()> {
 /// Default setup for tests that skip when either the adapter or device is unavailable.
 /// The caller must hold [`lock`] until every returned object and GPU resource drops.
 pub(crate) fn optional_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let instance = instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+    let adapter = adapter()?;
+    let (device, queue) = optional_device_with(&adapter, &Default::default())?;
     Some((adapter, device, queue))
 }
 
 #[cfg(test)]
 /// Find an adapter, reporting an unavailable adapter without hiding other failures.
 pub(crate) fn adapter() -> Option<wgpu::Adapter> {
-    let instance = instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
+    request_adapter(&instance(), &Default::default())
+}
+
+#[cfg(test)]
+/// Use the same missing adapter policy for tests that need a custom instance or request.
+pub(crate) fn request_adapter(
+    instance: &wgpu::Instance,
+    options: &wgpu::RequestAdapterOptions<'_, '_>,
+) -> Option<wgpu::Adapter> {
+    match pollster::block_on(instance.request_adapter(options)) {
+        Ok(adapter) => Some(adapter),
         Err(error @ wgpu::RequestAdapterError::NotFound { .. }) => {
-            eprintln!("skipped: no adapter: {error}");
-            return None;
+            missing_adapter(error);
+            None
         }
         Err(error) => panic!("GPU test adapter request failed: {error}"),
-    };
-    Some(adapter)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn missing_adapter(reason: impl std::fmt::Display) {
+    skip_or_fail(format_args!("no GPU adapter: {reason}"));
+}
+
+#[cfg(test)]
+/// Device creation may skip locally, but must succeed under the CI switch.
+pub(crate) fn optional_device_with(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    match pollster::block_on(adapter.request_device(descriptor)) {
+        Ok(pair) => Some(pair),
+        Err(error) => {
+            skip_or_fail(format_args!("GPU test device creation failed: {error}"));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+/// A device with Improved Transparency (`oit::features`), or none (said on stderr).
+pub(crate) fn oit_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = adapter()?;
+    let features = crate::gfx::oit::features(&adapter);
+    if !features.contains(wgpu::Features::FLOAT32_BLENDABLE) {
+        skip_or_fail(format_args!(
+            "Improved Transparency needs FLOAT32_BLENDABLE and blendable Rgba32Float on {:?}",
+            adapter.get_info()
+        ));
+        return None;
+    }
+    eprintln!("adapter {:?}", adapter.get_info());
+    optional_device_with(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -53,24 +103,10 @@ pub(crate) fn supports_texture_usage(
         return true;
     }
     let info = adapter.get_info();
-    eprintln!(
-        "skipped: {} / {:?} lacks {format:?} {usage:?}",
+    skip_or_fail(format_args!(
+        "{} / {:?} lacks {format:?} {usage:?}",
         info.name, info.backend
-    );
-    false
-}
-
-#[cfg(test)]
-/// Naga's GLSL writer cannot lower depth textureLoad (no downlevel flag describes it).
-pub(crate) fn supports_depth_load(adapter: &wgpu::Adapter) -> bool {
-    let info = adapter.get_info();
-    if info.backend != wgpu::Backend::Gl {
-        return true;
-    }
-    eprintln!(
-        "skipped: {} / {:?} lacks depth textureLoad in GLSL",
-        info.name, info.backend
-    );
+    ));
     false
 }
 
@@ -102,7 +138,7 @@ pub(crate) fn instance() -> wgpu::Instance {
 /// GPUs (`gfx/dx12_compiler.rs`); the two compile some shaders differently.
 #[cfg(test)]
 pub(crate) fn each_adapter() -> impl Iterator<Item = (wgpu::Adapter, &'static str)> {
-    [
+    let mut adapters = [
         (wgpu::Backends::VULKAN, Default::default(), "Vulkan"),
         (
             wgpu::Backends::DX12,
@@ -128,4 +164,9 @@ pub(crate) fn each_adapter() -> impl Iterator<Item = (wgpu::Adapter, &'static st
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         Some((adapter, name))
     })
+    .peekable();
+    if adapters.peek().is_none() {
+        missing_adapter("neither Vulkan nor DirectX 12 found a device");
+    }
+    adapters
 }

@@ -13,13 +13,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-try:
-    from . import lab, test_rust_parity as base
-    from .integration_env import game_environment
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from integration_env import game_environment
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness, test_rust_parity as base
+from tools.integration_env import game_environment
 
 
 def main():
@@ -46,9 +45,8 @@ def main():
         with (build / (name + '.log')).open('w') as log:
             subprocess.run(list(map(str, command)), stdout=log,
                            stderr=subprocess.STDOUT, check=True, timeout=240, **kwargs)
-    run(['javac', '--release', major, '-proc:none', '-cp', cp, '-d', classes,
-         oracle / 'VanillaCommandExecOracle.java',
-         oracle / 'VanillaDragonContactsOracle.java'], 'compile-java')
+    run(oracle_harness.javac_test_command(major, cp, classes, oracle / 'VanillaCommandExecOracle.java',
+                                         oracle / 'VanillaDragonContactsOracle.java'), 'compile-java')
     script = build / 'script.jsonl'
     script.write_text('{"op":"dragon_contacts"}\n')
     expected_path = build / 'java.json'
@@ -60,8 +58,8 @@ def main():
         run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + cp,
              'dev.sunriselab.parity.VanillaCommandExecOracle',
              Path(scratch) / 'universe', script, expected_path, '1'], 'java', env=env)
-    run(['cargo', 'test', '--locked', '-p', 'sunrise-client-lib', '--lib',
-         'mobs::dragon_contacts::', '--', '--include-ignored'], 'rust',
+    run(['cargo', 'test', '--locked', '-p', 'sunrise-gameplay', '--lib',
+         'dragon_contacts::', '--', '--include-ignored'], 'rust',
         env=dict(os.environ, SUNRISE_DRAGON_CONTACT_OUTPUT=str(actual_path)))
     expected = json.loads(expected_path.read_text())
     actual = json.loads(actual_path.read_text())

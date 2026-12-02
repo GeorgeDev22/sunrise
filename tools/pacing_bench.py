@@ -57,12 +57,11 @@ import subprocess
 import time
 from pathlib import Path
 
-try:
-    from . import lab
-    from . import perf_bench as pb
-except ImportError:
-    import lab
-    import perf_bench as pb
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, perf_bench as pb
 
 WORK = lab.ROOT / ".local/pacing-bench"
 SCENARIOS = ["fly16", "ocean", "fly64", "elytra", "teleport", "nether", "portal", "inventory", "mobs", "items",
@@ -112,9 +111,17 @@ def frame_line(row):
     """A `ticks` row as a line, spans with cpu after wall when it is under 90%: `slow frame 130.0 ms, cpu 18.0 ms: submit 110.0/1.0`."""
     spans = []
     for name, _depth, wall, cpu in row["spans"]:
-        if wall >= SPAN_MIN_MS:
-            spans.append(f"{name} {wall:.1f}/{cpu:.1f}" if cpu < wall * 0.9 else f"{name} {wall:.1f}")
-    return f"slow frame {row['wall_ms']:.1f} ms, cpu {row['cpu_ms']:.1f} ms: " + ", ".join(spans)
+        if wall < SPAN_MIN_MS:
+            continue
+        span = f"{name} {wall:.1f}"
+        if cpu is None:
+            span += " (CPU not measured)"
+        elif cpu < wall * 0.9:
+            span += f"/{cpu:.1f}"
+        spans.append(span)
+    cpu = row["cpu_ms"]
+    cpu_text = "not measured" if cpu is None else f"{cpu:.1f} ms"
+    return f"slow frame {row['wall_ms']:.1f} ms, cpu {cpu_text}: " + ", ".join(spans)
 
 
 def slowest_frames(reply, count, over_ms):
@@ -485,7 +492,7 @@ def launch(args, distance, tag):
 def dedicated_server(args, distance, directory):
     """A dedicated server of the same build (seed 1234, offline, the client's view distance), once it is up:
     (server, port)."""
-    from test_dedicated_server_parity import Server
+    from tools.test_dedicated_server_parity import Server
     directory.mkdir(parents=True, exist_ok=True)
     port = lab.free_port()
     properties = {

@@ -2,7 +2,7 @@ import os
 import tempfile
 import tomllib
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 from tools import sdk_api_source as api_source
@@ -298,8 +298,10 @@ class CollectTests(unittest.TestCase):
                                       self.messages("c", "pub struct Hook;\n")), "E_TARGET_DEPENDENT")
 
     def test_a_file_read_outside_the_crate_is_refused(self):
-        outside = self.messages("a", "", reads=("crates/api/src/lib.rs", "crates/sunrise-client/src/game.rs"))
-        self.assertEqual(self.refusal(outside), "E_SOURCE_OUTSIDE_CRATE")
+        for label, crate in (("common", "sunrise-gameplay-common"), ("server", "sunrise-gameplay"), ("client", "sunrise-client-gameplay")):
+            with self.subTest(crate=crate):
+                outside = self.messages(label, "", reads=("crates/api/src/lib.rs", f"crates/{crate}/src/game.rs"))
+                self.assertEqual(self.refusal(outside), "E_SOURCE_OUTSIDE_CRATE")
 
     def test_a_folder_or_other_file_in_the_build_scripts_output_is_refused(self):
         for entry, folder in (("nested", True), ("hooks.json", False)):
@@ -314,6 +316,62 @@ class CollectTests(unittest.TestCase):
 
     def test_a_build_script_that_sets_cfgs_is_refused(self):
         self.assertEqual(self.refusal(self.messages("a", "", cfgs=("generated_hooks",))), "E_BUILD_SCRIPT")
+
+
+class SourceKeyTests(unittest.TestCase):
+    """What `collect_build` keeps of a dep-info path, with explicit path flavours on every host."""
+
+    CRATE = Crate("vocab", "crates/vocab", True)
+    KEY = "crates/vocab/src/host/advancements.rs"
+    # One place, spelled DOS and verbatim, on a drive and on a share.
+    SPELLINGS = ((r"D:\a\s", r"\\?\D:\a\s"), (r"\\srv\share\s", r"\\?\UNC\srv\share\s"))
+
+    def windows_key(self, read, root, out_dir=None):
+        return api_source.source_key(PureWindowsPath(read), PureWindowsPath(root), self.CRATE,
+                                     None if out_dir is None else PureWindowsPath(out_dir))
+
+    def test_dos_and_verbatim_spellings_of_one_root_are_the_same_path(self):
+        for dos, verbatim in self.SPELLINGS:
+            for read in (dos, verbatim):
+                for root in (dos, verbatim):
+                    with self.subTest(read=read, root=root):
+                        self.assertEqual(self.windows_key(rf"{read}\crates\vocab\src\host\advancements.rs", root),
+                                         self.KEY)
+
+    def test_a_file_in_out_dir_is_left_to_the_generated_files_in_either_spelling(self):
+        for dos, verbatim in self.SPELLINGS:
+            for read in (dos, verbatim):
+                for out_dir in (dos, verbatim):
+                    with self.subTest(read=read, out_dir=out_dir):
+                        self.assertIsNone(self.windows_key(rf"{read}\target\out\gen.rs", dos, rf"{out_dir}\target\out"))
+
+    def test_a_different_root_is_refused_in_every_spelling(self):
+        other = ((r"E:\a\s", r"\\?\E:\a\s"), (r"\\srv\other\s", r"\\?\UNC\srv\other\s"))
+        for (dos, verbatim), (other_dos, other_verbatim) in zip(self.SPELLINGS, other):
+            for read in (other_dos, other_verbatim):
+                for root in (dos, verbatim):
+                    with self.subTest(read=read, root=root), self.assertRaises(Refusal) as refused:
+                        self.windows_key(rf"{read}\crates\vocab\src\host\advancements.rs", root)
+                    self.assertEqual(refused.exception.code, "E_SOURCE_OUTSIDE_CRATE")
+
+    def test_a_different_root_is_no_out_dir_and_a_sibling_crate_is_outside(self):
+        with self.assertRaises(Refusal) as refused:
+            self.windows_key(r"\\?\E:\a\s\target\out\gen.rs", r"D:\a\s", r"D:\a\s\target\out")
+        self.assertEqual(refused.exception.code, "E_SOURCE_OUTSIDE_CRATE")
+        for read in (r"\\?\D:\a\s\crates\other\src\lib.rs", r"D:\a\s\crates\vocab2\src\lib.rs",
+                     r"\\?\D:\a\s\crates\vocab\..\other\src\lib.rs"):
+            with self.subTest(read), self.assertRaises(Refusal) as refused:
+                self.windows_key(read, r"D:\a\s")
+            self.assertEqual(refused.exception.code, "E_SOURCE_OUTSIDE_CRATE")
+
+    def test_posix_paths_are_kept_as_they_were(self):
+        root = PurePosixPath("/w")
+        self.assertEqual(api_source.source_key(root / "crates/vocab/src/lib.rs", root, self.CRATE, None),
+                         "crates/vocab/src/lib.rs")
+        out_dir = root / "target/out"
+        self.assertIsNone(api_source.source_key(out_dir / "gen.rs", root, self.CRATE, out_dir))
+        with self.assertRaises(Refusal):
+            api_source.source_key(PurePosixPath("/x/crates/vocab/src/lib.rs"), root, self.CRATE, None)
 
 
 class PackingTests(unittest.TestCase):
@@ -403,6 +461,54 @@ class LockTests(unittest.TestCase):
                             {"name": "sunrise-core", "version": "0.1.0"}]}
         self.assertEqual(api_source.lock_disagreements(ours, game), ["serde 1.0.229"])
         self.assertEqual(api_source.lock_disagreements(game, game), [])
+
+
+class BuiltinLibraryStagingTests(unittest.TestCase):
+    def test_builtin_library_is_staged_under_builtin_prefix_and_passes_check_files(self):
+        import json
+        import shutil
+        import subprocess
+        import tomllib
+        if not shutil.which("cargo"):
+            self.skipTest("cargo is not on PATH")
+        workspace_root = api_source.ROOT
+        metadata = json.loads(
+            subprocess.check_output(
+                ["cargo", "metadata", "--locked", "--format-version", "1"],
+                cwd=workspace_root,
+                text=True,
+            )
+        )
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=workspace_root, text=True
+        ).strip()
+        crates = api_source.closure(metadata)
+        by_name = {c.name: c for c in crates}
+        workspace = tomllib.loads((workspace_root / "Cargo.toml").read_text())
+        game = api_source.target_features(
+            api_source.tree(workspace_root, api_source.prebuilt_game.GAME)
+        )
+        staged, builtin_dirs = api_source.stage_builtin_libraries(
+            metadata, workspace, by_name, game, workspace_root, commit
+        )
+        self.assertIn("builtin/geckolib", builtin_dirs)
+        self.assertEqual(builtin_dirs["builtin/geckolib"], "extras/libraries/geckolib")
+        self.assertIn("builtin/geckolib/Cargo.toml", staged)
+        self.assertIn("builtin/geckolib/sunrise-mod.toml", staged)
+        self.assertIn("builtin/geckolib/src/lib.rs", staged)
+        cargo_text = staged["builtin/geckolib/Cargo.toml"].decode()
+        self.assertIn("../../crates/sunrise-mod-api", cargo_text)
+        tracked = set(
+            filter(
+                None,
+                subprocess.check_output(
+                    ["git", "ls-files", "-z"], cwd=workspace_root, text=True
+                ).split("\0"),
+            )
+        )
+        api_source.check_files(
+            staged, crates, tracked, ["/nonexistent/local/folder"], builtin_dirs=builtin_dirs
+        )
 
 
 if __name__ == "__main__":

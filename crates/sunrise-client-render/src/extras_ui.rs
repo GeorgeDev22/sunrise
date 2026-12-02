@@ -1,10 +1,11 @@
-//! The Sunrise Extras page, on the settings shell (`settings_shell`): which rows it has and what
+//! The extras' page, on the settings shell (`settings_shell`), shown as Sunrise Settings' Gameplay
+//! page (`sunrise_ui`): which rows it has and what
 //! pressing them does. Each one's value and what it does stay in `extras::Item`; the sections crates
 //! add (`sunrise_hooks::pages::Place::Extras`) keep theirs.
 use crate::{
     extras::{self, Item},
     lang,
-    options_ui::{Event, Page},
+    options_ui::Event,
     settings::Settings,
     settings_shell::{self as shell, Binding, Group, Output, Row, Screen, Sheet, Value},
 };
@@ -12,27 +13,13 @@ use sunrise_hooks::pages::{self as added, Act, Label};
 
 const TITLE: &str = "sunrise.pages.extras";
 const ABOUT: &str = "sunrise.pages.extras.tooltip";
-/// The group of the mod that replaced an extra.
-const MODS: &str = "sunrise.pages.mods";
-const ZOOM: &str = "sunrise.extras.zoom";
-const ZOOM_INSTALL: &str = "sunrise.extras.zoom_mod_install";
-const MOD_SETTINGS: &str = "sunrise.mods.settings";
 /// Its descriptions run long, as tooltips they were: most need more than two lines.
-const NOTE_LINES: usize = 5;
-/// The official native mod that took over from the Zoom extra (#8713).
-const ZOOM_ID: &str = "zoom";
+pub(crate) const NOTE_LINES: usize = 5;
 
 /// A row of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtraRow {
     Item(Item),
-    /// The Zoom mod, at this place among the installed ones, on or off.
-    Zoom(usize),
-    /// Its own settings page.
-    ZoomSettings(usize),
-    /// It isn't installed: where to get it. A note, not a button: Options > Mods already has the
-    /// one way into the Mods page (`every_setting_and_page_is_reached_from_one_place`).
-    ZoomInstall,
     /// Row `.1` of the section registered page `.0` adds (`Place::Extras`).
     Added(usize, usize),
 }
@@ -121,7 +108,8 @@ fn add_sections(groups: &mut Vec<Group<ExtraRow>>) {
                     label, key, active, ..
                 } => {
                     let key = crate::keybinds::display_name(&key).plain();
-                    Row::new(id, lang::get(label), Value::Read(key)).live(active)
+                    let binding = Binding::page_key(page, r, key);
+                    Row::new(id, lang::get(label), Value::Binding(binding)).live(active)
                 }
                 // A row kind newer than this engine.
                 _ => continue,
@@ -156,7 +144,8 @@ fn steps(page: usize, r: usize) -> bool {
     )
 }
 
-fn item_row(item: Item, s: &Settings) -> Row<ExtraRow> {
+/// An extra's row: a key's binding, a switch or a choice, greyed while its parent is off.
+pub(crate) fn item_row(item: Item, s: &Settings) -> Row<ExtraRow> {
     let e = &s.extras;
     let value = match (item.key_name(), item.switch(e)) {
         (Some(key), _) => Value::Binding(Binding::key(key, item.value(e))),
@@ -172,28 +161,6 @@ fn item_row(item: Item, s: &Settings) -> Row<ExtraRow> {
         .live(live)
 }
 
-/// Zoom is an official mod now; Extras keeps a way to it, as players look for it here.
-fn zoom_rows(s: &Settings) -> Vec<Row<ExtraRow>> {
-    let installed = &s.mods.installed;
-    let found = installed
-        .iter()
-        .position(|m| m.id == ZOOM_ID && m.native.is_some());
-    let Some(i) = found else {
-        let note = Row::new(ExtraRow::ZoomInstall, lang::get(ZOOM_INSTALL), Value::Note);
-        return vec![note.live(false)];
-    };
-    let about = installed[i].problem.as_ref();
-    let about = about.unwrap_or(&installed[i].description).clone();
-    let on = Value::Switch(s.mods.is_on(i));
-    let mut rows = vec![Row::new(ExtraRow::Zoom(i), lang::get(ZOOM), on).about(about)];
-    let page = installed[i].native.as_ref();
-    if page.is_some_and(|page| !page.mappings.is_empty() || !page.settings.is_empty()) {
-        let name = lang::get(MOD_SETTINGS);
-        rows.push(Row::new(ExtraRow::ZoomSettings(i), name, Value::Press));
-    }
-    rows
-}
-
 /// The page itself holds nothing: everything it shows is in the settings.
 #[derive(Default)]
 pub(crate) struct ExtrasScreen;
@@ -207,19 +174,16 @@ impl Screen for ExtrasScreen {
     fn note_lines(&self) -> usize {
         NOTE_LINES
     }
-    /// The rows read the extras, the mods and the sections' rows.
+    /// The rows read the extras and the sections' rows.
     fn stamp(&self, s: &Settings) -> u64 {
         let mut added = Vec::new();
         for (_, section) in sections() {
             section.rows(&mut added);
         }
-        shell::stamp_of(&(&s.extras, &s.mods, added))
+        shell::stamp_of(&(&s.extras, added))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<(), ExtraRow>> {
-        let mut groups = vec![Group {
-            name: MODS,
-            rows: zoom_rows(s),
-        }];
+        let mut groups = Vec::new();
         for row in extras::rows() {
             match row {
                 Err(name) => groups.push(Group {
@@ -239,19 +203,9 @@ impl Screen for ExtrasScreen {
     fn press(&mut self, s: &mut Settings, row: ExtraRow, back: bool) -> Vec<Output> {
         match row {
             ExtraRow::Item(item) => {
-                item.cycle(&mut s.extras, back);
+                item.cycle(&mut s.extras);
                 vec![Output::Event(Event::Changed)]
             }
-            ExtraRow::Zoom(i) => {
-                s.mods.toggle(i);
-                vec![Output::Event(Event::Changed)]
-            }
-            ExtraRow::ZoomSettings(i) => vec![
-                Output::Event(Event::ButtonClick),
-                Output::Push(Page::NativeMod(i)),
-                Output::Event(Event::NativeSettings(i)),
-            ],
-            ExtraRow::ZoomInstall => Vec::new(),
             ExtraRow::Added(page, r) => {
                 act(page, r, if back { Act::PressBack } else { Act::Press })
             }
@@ -262,12 +216,12 @@ impl Screen for ExtrasScreen {
             act(page, r, Act::Slide(position as f32));
         }
     }
-    /// With the wheel extra on, the wheel over an item changes it, without a click; the mod's rows
-    /// let the list scroll.
+    /// With the wheel extra on, the wheel over a built-in item changes it, without a click; a
+    /// registered row that steps does the same, and other rows let the list scroll.
     fn wheel_step(&mut self, s: &mut Settings, row: ExtraRow, back: bool) -> Option<Vec<Output>> {
         match row {
             ExtraRow::Item(item) => {
-                item.cycle(&mut s.extras, back);
+                item.cycle(&mut s.extras);
                 Some(vec![Output::Event(Event::Changed)])
             }
             ExtraRow::Added(page, r) if steps(page, r) => {
@@ -291,34 +245,45 @@ mod tests {
         groups.flat_map(|group| group.rows).collect()
     }
 
-    /// Greyed exactly while its own switch is off, so it takes no press then.
+    /// A section with one key row.
+    struct KeyRow;
+    impl added::Page for KeyRow {
+        fn id(&self) -> &'static str {
+            "test.key"
+        }
+        fn title(&self) -> &'static str {
+            "sunrise.extras.header.chat"
+        }
+        fn place(&self) -> added::Place {
+            added::Place::Extras
+        }
+        fn rows(&self, rows: &mut Vec<added::Row>) {
+            rows.push(added::Row::key("test.key.row", "key.keyboard.r"));
+        }
+        fn act(&self, _: usize, act: Act) {
+            panic!("the key row waits for a key, it heard {act:?}");
+        }
+    }
+
+    /// A section's key row binds by its page and row instead of cycling; the wheel leaves it be.
     #[test]
-    fn a_setting_of_a_switch_that_is_off_is_greyed_and_takes_no_press() {
+    fn a_sections_key_row_waits_for_a_key() {
+        use crate::settings_shell::Capture;
+        static KEY_ROW: KeyRow = KeyRow;
+        static PAGES: [&dyn added::Page; 1] = [&KEY_ROW];
+        TEST_PAGES.set(Some(&PAGES));
         let mut s = Settings::default();
-        let live = |s: &Settings| {
-            let wheel = ExtraRow::Item(Item::MouseTweaksWheel);
-            rows_of(s).iter().find(|r| r.id == wheel).unwrap().live
-        };
-        s.extras.mouse_tweaks = false;
-        assert!(!live(&s));
         let mut shell = Shell::<ExtrasScreen>::default();
-        let row = ExtraRow::Item(Item::MouseTweaksWheel);
+        let row = ExtraRow::Added(0, 0);
         let at = shell.point_at(&s, SIZE, row);
-        let before = s.extras.mouse_tweaks_wheel;
-        assert!(
-            shell
-                .click(&mut s, at, SIZE, false, false, false)
-                .is_empty()
+        assert_eq!(
+            shell.click(&mut s, at, SIZE, false, false, false),
+            vec![
+                Output::Event(Event::ButtonClick),
+                Output::Bind(Capture::Page(0, 0))
+            ]
         );
-        assert_eq!(s.extras.mouse_tweaks_wheel, before);
-        s.extras.mouse_tweaks = true;
-        assert!(live(&s));
-        assert!(
-            !shell
-                .click(&mut s, at, SIZE, false, false, false)
-                .is_empty()
-        );
-        assert_ne!(s.extras.mouse_tweaks_wheel, before);
+        assert_eq!(ExtrasScreen.wheel_step(&mut s, row, true), None);
     }
 
     /// #3202: smooth chat moves a line in, but the indicator bar colours its left edge whether
@@ -340,58 +305,16 @@ mod tests {
         assert!(!s.extras.chat_indicator);
     }
 
-    /// The sort key binds instead of cycling; the wheel leaves it be.
     #[test]
-    fn the_key_row_waits_for_a_key() {
-        use crate::settings_shell::Capture;
-        let mut s = Settings::default();
-        s.extras.sort = true;
-        let mut shell = Shell::<ExtrasScreen>::default();
-        let row = ExtraRow::Item(Item::SortKey);
-        let key = s.extras.sort_key.clone();
-        let at = shell.point_at(&s, SIZE, row);
-        assert_eq!(
-            shell.click(&mut s, at, SIZE, false, false, false),
-            vec![
-                Output::Event(Event::ButtonClick),
-                Output::Bind(Capture::Key(extras::SORT_KEY))
-            ]
-        );
-        ExtrasScreen.wheel_step(&mut s, row, true);
-        assert_eq!(s.extras.sort_key, key);
-    }
-
-    /// The shader pack key binds the same way, without cycling: a click waits for its key.
-    #[test]
-    fn the_shader_pack_key_row_waits_for_a_key() {
-        use crate::settings_shell::Capture;
-        let mut s = Settings::default();
-        let mut shell = Shell::<ExtrasScreen>::default();
-        let row = ExtraRow::Item(Item::ShaderPackKey);
-        let key = s.extras.shader_pack_key.clone();
-        let at = shell.point_at(&s, SIZE, row);
-        assert_eq!(
-            shell.click(&mut s, at, SIZE, false, false, false),
-            vec![
-                Output::Event(Event::ButtonClick),
-                Output::Bind(Capture::Key(extras::SHADER_PACK_KEY))
-            ]
-        );
-        ExtrasScreen.wheel_step(&mut s, row, true);
-        assert_eq!(s.extras.shader_pack_key, key);
-    }
-
-    #[test]
-    fn the_wheel_flips_a_switch_and_leaves_the_mod_to_scroll() {
+    fn the_wheel_flips_a_switch() {
         let mut s = Settings::default();
         let mut screen = ExtrasScreen;
-        let row = ExtraRow::Item(Item::Sort);
+        let row = ExtraRow::Item(Item::OwnNameTag);
         assert_eq!(
             screen.wheel_step(&mut s, row, true),
             Some(vec![Output::Event(Event::Changed)])
         );
-        assert!(s.extras.sort);
-        assert_eq!(screen.wheel_step(&mut s, ExtraRow::Zoom(0), true), None);
+        assert!(s.extras.own_name_tag);
     }
 
     /// Extras has no Undo: a change leaves none to press or reach.
@@ -401,13 +324,13 @@ mod tests {
         use winit::keyboard::KeyCode as K;
         let mut s = Settings::default();
         let mut shell = Shell::<ExtrasScreen>::default();
-        let at = shell.point_at(&s, SIZE, ExtraRow::Item(Item::Sort));
+        let at = shell.point_at(&s, SIZE, ExtraRow::Item(Item::OwnNameTag));
         assert!(
             !shell
                 .click(&mut s, at, SIZE, false, false, false)
                 .is_empty()
         );
-        assert!(s.extras.sort && !shell.changed());
+        assert!(s.extras.own_name_tag && !shell.changed());
         let cols = Columns::of(SIZE.0, SIZE.1).with_note_lines(NOTE_LINES);
         let [x, y, ..] = cols.button(1);
         assert!(
@@ -415,7 +338,7 @@ mod tests {
                 .click(&mut s, (x + 2.0, y + 2.0), SIZE, false, false, false)
                 .is_empty()
         );
-        assert!(s.extras.sort);
+        assert!(s.extras.own_name_tag);
         let reached = (0..100).any(|_| {
             shell.key(&mut s, K::Tab, None, false, SIZE);
             shell.focused() == Some(Target::Undo)
@@ -448,7 +371,7 @@ mod tests {
         crate::widgets::end_frame(1);
         let size = (batch.width, batch.height);
         let cols = Columns::of(size.0, size.1).with_note_lines(NOTE_LINES);
-        // The Mods group's note can't take the focus: the first item can.
+        // The first extra's row.
         let first = ExtraRow::Item(Item::OwnNameTag);
         let at = shell.point_at(&s, size, first);
         let [x, y, w, h] = crate::widgets::linked_step(cols.search(), true).unwrap();
@@ -702,5 +625,49 @@ mod tests {
         );
         screen.slide(&mut s, ExtraRow::Added(1, 4), 0.25);
         assert_eq!(*section.volume.lock().unwrap(), 0.25);
+    }
+
+    /// A switch row shows its state on screen: vanilla's empty check box while off, the ticked one
+    /// once a click turns it on (#3715).
+    #[test]
+    fn a_switch_row_draws_the_check_box_of_its_state() {
+        use crate::graphics_style::{drew_sprite, widget_atlas};
+        let section = with_section();
+        let atlas = widget_atlas();
+        crate::hud::take_gui_sprite_misses();
+        let mut s = Settings::default();
+        let mut shell = Shell::<ExtrasScreen>::default();
+        shell.set_search("test.section.switch");
+        let switch = ExtraRow::Added(1, 0);
+        let frame = |shell: &mut Shell<ExtrasScreen>, s: &Settings| {
+            let mut batch = crate::hud::HudBatch::scratch([1708, 960]);
+            shell.draw_test_frame(
+                s,
+                &mut batch,
+                &atlas,
+                (0.0, 0.0),
+                false,
+                None,
+                &mut |_, _| {},
+            );
+            crate::widgets::end_frame(1);
+            let drew = |ids: [&str; 2]| ids.iter().any(|id| drew_sprite(&batch, &atlas, id));
+            let off = drew(["widget/checkbox", "widget/checkbox_highlighted"]);
+            let on = drew([
+                "widget/checkbox_selected",
+                "widget/checkbox_selected_highlighted",
+            ]);
+            (off, on)
+        };
+        assert_eq!(frame(&mut shell, &s), (true, false), "off: the empty box");
+        let at = shell.point_at(&s, SIZE, switch);
+        assert!(
+            !shell
+                .click(&mut s, at, SIZE, false, false, false)
+                .is_empty()
+        );
+        assert!(*section.on.lock().unwrap());
+        assert_eq!(frame(&mut shell, &s), (false, true), "on: the ticked box");
+        assert_eq!(crate::hud::take_gui_sprite_misses(), Vec::<String>::new());
     }
 }

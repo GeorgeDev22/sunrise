@@ -80,6 +80,7 @@ thread_local! {
 
 macro_rules! setter {
     ($name:ident, $field:ident, $t:ty) => {
+        #[inline]
         pub fn $name(v: $t) {
             CTX.with(|c| c.$field.store(v, Relaxed))
         }
@@ -91,6 +92,7 @@ setter!(set_entity_type, entity, u16);
 setter!(set_block, block, u16);
 setter!(set_dim, dim, u8);
 
+#[inline]
 pub fn set_chunk(x: i32, z: i32) {
     CTX.with(|c| (c.chunk.0.store(x, Relaxed), c.chunk.1.store(z, Relaxed)));
 }
@@ -101,8 +103,19 @@ pub(crate) fn sampled_name() -> Option<&'static str> {
     unsafe { LOCAL.with(Cell::get).as_ref() }.map(|s| s.name)
 }
 
+#[inline]
 pub fn span() -> u16 {
     CTX.with(|c| c.span.load(Relaxed))
+}
+
+/// Makes `v` the thread's span and returns the one it replaces, in one thread-local access.
+#[inline]
+pub fn replace_span(v: u16) -> u16 {
+    CTX.with(|c| {
+        let previous = c.span.load(Relaxed);
+        c.span.store(v, Relaxed);
+        previous
+    })
 }
 
 pub fn context() -> Context {
@@ -496,6 +509,7 @@ pub struct Stats {
 
 /// Threads being sampled; dropping it (or `stop`) cancels their timers.
 pub struct Session {
+    rttime_wall_only: bool,
     threads: Vec<Arc<ThreadState>>,
     unwinder: Option<eh::StackUnwinder>,
     unwound: u64,
@@ -504,6 +518,7 @@ pub struct Session {
 
 /// Starts sampling every registered thread `select` accepts and that no other session samples.
 pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Session> {
+    let rttime_wall_only = !os::cpu_timers_allowed()?;
     os::install_handler()?;
     let copy = match config.unwind {
         Unwind::FramePointer => 0,
@@ -513,10 +528,11 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
     let samples = match config.ring_samples {
         0 => 2 * config.hz as usize,
         n => n,
-    } * (1 + usize::from(config.wall));
+    } * (1 + usize::from(config.wall && !rttime_wall_only));
     let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * 8));
     let registry = REGISTRY.lock().unwrap();
     let mut session = Session {
+        rttime_wall_only,
         threads: Vec::new(),
         unwinder: None,
         unwound: 0,
@@ -534,8 +550,10 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
         state.copy_bytes.store(copy, Relaxed);
         state.armed.store(true, Release);
         session.threads.push(state.clone());
-        *state.timer.lock().unwrap() = Some(os::arm(&state.target, config.hz)?);
-        if config.wall {
+        if !rttime_wall_only {
+            *state.timer.lock().unwrap() = Some(os::arm(&state.target, config.hz)?);
+        }
+        if config.wall || rttime_wall_only {
             let period = 1_000_000_000 / u64::from(config.hz.max(1));
             state.wall_period_ns.store(period, Relaxed);
             state.wall_cpu_ns.store(0, Relaxed);
@@ -552,6 +570,11 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
 }
 
 impl Session {
+    /// Whether a zero RTTIME limit switched the session to monotonic-clock timers only.
+    pub fn rttime_wall_only(&self) -> bool {
+        self.rttime_wall_only
+    }
+
     /// Hands every record written so far, thread by thread, to `f`; stack copies are unwound here, on the calling thread.
     pub fn drain(&mut self, mut f: impl FnMut(&str, &Record)) {
         let mut refreshed = false;

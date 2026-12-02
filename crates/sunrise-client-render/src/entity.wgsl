@@ -23,6 +23,7 @@ struct Globals {
     // Sunrise Extras' dynamic lights: camera-relative position and level (dynamic_light.rs).
     dynamic_lights: array<vec4<f32>, 16>,
     colored_lights: array<vec4<f32>, 32>,
+    // x: coloured light count; yzw: padding.
     colored_count: vec4<u32>,
     emissive_layers: array<vec4<u32>, 128>,
     emissive_count: vec4<u32>,
@@ -94,9 +95,7 @@ fn entity_light(normal: vec3<f32>, nether: bool) -> f32 {
 // swelling). Alpha 1 changes nothing.
 fn overlay_texel(overlay: u32) -> vec4<f32> {
     if overlay == 1u || overlay == 8u {
-        // PvP & HUD's hit colour (pvp.rs `Hit::texel`) rides in colored_count.y; 0 is vanilla's.
-        let hit = globals.colored_count.y;
-        return select(HURT_OVERLAY, unpack4x8unorm(hit), hit != 0u);
+        return HURT_OVERLAY;
     }
     if overlay == 5u { return vec4(1.0, 1.0, 1.0, WHITE_OVERLAY_ALPHA[15]); }
     if overlay >= 16u && overlay < 32u { return vec4(1.0, 1.0, 1.0, WHITE_OVERLAY_ALPHA[overlay - 16u]); }
@@ -129,12 +128,16 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.clip = globals.view_proj * vec4(position, 1.0);
     out.proj = vec4(out.clip.xy * 0.5 + out.clip.w * 0.5, out.clip.zw);
     out.uv = uv;
-    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+    let exact_light = light.z != 0u && overlay != 6u && overlay != 11u && overlay != 12u;
+    let block_light = select(max(f32(light.y), dynamic_block_light(position)), f32(light.y), exact_light);
+    let l = vec2(block_light, f32(light.x));
     let lm = textureSampleLevel(lightmap, lightmap_sampler,
         clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
-    // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit.
+    // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit, and so
+    // is an item quad whose render type binds no lightmap (`RenderSetup.useLightmap` false:
+    // `light.z = 2`, item_render::NO_LIGHTMAP).
     let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
-        || overlay == 11u || overlay == 12u;
+        || overlay == 11u || overlay == 12u || (exact_light && light.z == 2u);
     out.light_color = select(lm, vec4(1.0), unlit);
     if globals.colored_count.x > 0u && !unlit {
         out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
@@ -193,6 +196,34 @@ struct CloudInfo {
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
     return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
 }
+// Minimal interpolant set for classic clouds and their HDR unmark pass: avoids
+// entity_vertex's unused dynamic light loop, lightmap vertex fetch, and
+// fs_entity's atlas fetch and uber-shader branches.
+struct CloudOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) fog_distance: f32,
+}
+@vertex fn vs_cloud_plain(@location(0) position: vec3<f32>, @location(4) light: vec4<u32>) -> CloudOut {
+    let world = position + cloud.offset.xyz;
+    var out: CloudOut;
+    out.clip = globals.view_proj * vec4(world, 1.0);
+    out.color = cloud.colors[light.x];
+    out.fog_distance = length(world);
+    return out;
+}
+@fragment fn fs_cloud_plain(in: CloudOut) -> @location(0) vec4<f32> {
+    let a = in.color.a * (1.0 - linear_fog(in.fog_distance, 0.0, globals.fog_ends.y));
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
+        return vec4(hdr_written(in.color.rgb, 1.0, globals.hdr_settings, globals.hdr_gains), a);
+    }
+    return frame_stored(vec4(in.color.rgb, a));
+}
+@fragment fn fs_hdr_cloud_mark_plain(in: CloudOut) -> @location(0) vec4<f32> {
+    let a = in.color.a * (1.0 - linear_fog(in.fog_distance, 0.0, globals.fog_ends.y));
+    if a < 0.1 { discard; }
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
 // rendertype_end_portal.fsh: the layer colours.
 const PORTAL_COLORS = array<vec3<f32>, 16>(
     vec3(0.022087, 0.098399, 0.110818),
@@ -247,18 +278,11 @@ fn armor_glint_uv(model: vec2<f32>) -> vec2<f32> {
     return vec2(scaled.x * c - scaled.y * s - offset0,
                 scaled.x * s + scaled.y * c + offset1);
 }
-// PvP & HUD's glint colour (pvp.rs `Tweaks::glint_texel`, 0 for vanilla's): the sample's
-// brightest channel over the chosen colour, so the shimmer keeps its pattern and strength.
-fn tinted_glint(glint: vec4<f32>, packed: u32) -> vec4<f32> {
-    if packed == 0u { return glint; }
-    let tint = unpack4x8unorm(packed).rgb;
-    return vec4(max(glint.r, max(glint.g, glint.b)) * tint, glint.a);
-}
 // RenderPipelines.GLINT: the source colour is scaled by itself, so `GlintAlpha`
 // is squared along with the sample.
 fn glint_over(color: vec4<f32>, glint: vec4<f32>) -> vec4<f32> {
     let alpha = globals.fog_ends.w;
-    let g = alpha * tinted_glint(glint, globals.colored_count.z);
+    let g = alpha * glint;
     return vec4(color.rgb + g.rgb * g.rgb, max(color.a, alpha));
 }
 // CRUMBLING_UV_BEGIN
@@ -273,7 +297,7 @@ fn crumbling_uv(uv: vec2<f32>, packed_origin: vec2<f32>, sprite_size: vec2<f32>,
 }
 // CRUMBLING_UV_END
 @fragment fn fs_entity(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return entity_written_color(in, entity_color(in, front));
+    return entity_written_color(in, entity_color(in, front, true));
 }
 // Takes entity_color's result rather than calling it: FXC (DX12) fails with "argument pulled into
 // unrelated predicate" when entity_color's discards sit a function call below the entry point.
@@ -295,14 +319,51 @@ struct ClippedEntity {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
 }
-@fragment fn fs_entity_clipped(in: Out, @builtin(front_facing) front: bool) -> ClippedEntity {
-    let color = entity_written_color(in, entity_color(in, front));
+fn clipped_entity(in: Out, color: vec4<f32>) -> ClippedEntity {
     return ClippedEntity(color, min(in.clip.z + globals.world_view.y / in.proj.w, 1.0));
 }
-@fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return frame_stored(entity_color(in, front));
+@fragment fn fs_entity_clipped(in: Out, @builtin(front_facing) front: bool) -> ClippedEntity {
+    return clipped_entity(in, entity_written_color(in, entity_color(in, front, true)));
 }
-fn entity_color(in: Out, front: bool) -> vec4<f32> {
+@fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return frame_stored(entity_color(in, front, true));
+}
+// Sign glyphs retain their glow tier in both the NORMAL and POLYGON_OFFSET text paths.
+@fragment fn fs_entity_text(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let color = entity_color(in, front, true);
+    if in.tier != 0u { return entity_written_color(in, color); }
+    return frame_stored(color);
+}
+@fragment fn fs_text_hdr_mark(in: Out) -> @location(0) vec4<f32> {
+    if in.tier == 0u || textureSample(atlas, atlas_sampler, in.uv).a * in.color.a < 0.1 { discard; }
+    return vec4(0.0, 0.0, 0.0, hdr_entity_mark(in));
+}
+// core/glint.fsh (`RenderPipelines.GLINT`, e.g. `RenderTypes.patternedShieldGlint`):
+// samples the glint texture alone, fades by fog and `GlintAlpha`, and squares RGB
+// to match `BlendFunction.GLINT` (`SRC_COLOR, ONE, ZERO, ONE`) under additive colour blend.
+@fragment fn fs_glint(in: Out) -> @location(0) vec4<f32> {
+    let color = textureSample(glint_tex, glint_sampler, in.glint_uv);
+    if color.a < 0.1 { discard; }
+    let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
+                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
+    let fade = (1.0 - f * globals.fog_color.a) * globals.fog_ends.w;
+    let rgb = color.rgb * fade;
+    return frame_stored(vec4(rgb * rgb, 0.0));
+}
+// core/entity.fsh (`RenderPipelines.BANNER_PATTERN`): NO_OVERLAY and no ALPHA_CUTOUT,
+// alpha-blended without depth writes over the shield or banner base model.
+@fragment fn fs_banner_pattern(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let texel = textureSample(atlas, atlas_sampler, in.uv);
+    var color = texel * select(in.back_color, in.color, front);
+    color *= in.light_color;
+    let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
+                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
+    color = vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+    let written = entity_written_color(in, color);
+    if in.cull != 0u && !front { discard; }
+    return written;
+}
+fn entity_color(in: Out, front: bool, apply_glint: bool) -> vec4<f32> {
     var uv = in.uv;
     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
     if in.overlay == 11u || in.overlay == 12u {
@@ -331,22 +392,24 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         // clouds.fsh: alpha fades out towards the cloud fog end.
         return vec4(color.rgb, color.a * (1.0 - linear_fog(in.fog_distance.x, 0.0, globals.fog_ends.y)));
     }
-    if color.a < 0.1 || (in.cull != 0u && !front) { discard; }
+    if color.a < 0.1 || ((in.cull != 0u || in.overlay == EXPLICIT_PARTICLE_OVERLAY) && !front) { discard; }
     // entity.fsh calculateFinalColor: the overlay (hurt red, TNT white) over the
     // lit texture, then the lightmap, then the glint and fog.
     color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
     color *= in.light_color;
-    if in.overlay == 7u || in.overlay == 8u || in.overlay == 33u {
-        // 33: a translucent item with the glint.
-        // Enchantment glint: item.fsh's GLINT path, sampled from
-        // enchanted_glint_item at the `GLINT_TEXTURING` UV.
-        color = glint_over(color, textureSample(glint_tex, glint_sampler, in.glint_uv));
-    } else if in.overlay == 36u {
-        // Enchanted armour (mobs::render::ARMOR_GLINT): enchanted_glint_armor at the scrolling model UV.
-        color = glint_over(
-            color,
-            textureSample(glint_armor_tex, glint_sampler, armor_glint_uv(in.glint_uv)),
-        );
+    if apply_glint {
+        if in.overlay == 7u || in.overlay == 8u || in.overlay == 33u {
+            // 33: a translucent item with the glint.
+            // Enchantment glint: item.fsh's GLINT path, sampled from
+            // enchanted_glint_item at the `GLINT_TEXTURING` UV.
+            color = glint_over(color, textureSample(glint_tex, glint_sampler, in.glint_uv));
+        } else if in.overlay == 36u {
+            // Enchanted armour (mobs::render::ARMOR_GLINT): enchanted_glint_armor at the scrolling model UV.
+            color = glint_over(
+                color,
+                textureSample(glint_armor_tex, glint_sampler, armor_glint_uv(in.glint_uv)),
+            );
+        }
     }
     let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
                 linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
@@ -381,7 +444,8 @@ fn shadow_color(in: Out) -> vec4<f32> {
     var uv = in.uv;
     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
     let texel = textureSample(atlas, atlas_sampler, uv);
-    if texel.a < 0.1 { discard; }
+    let alpha = select(texel.a, texel.a * in.color.a, in.overlay == EXPLICIT_PARTICLE_OVERLAY);
+    if alpha < 0.1 { discard; }
     return vec4(0.0, 0.0, 0.0, hdr_entity_mark(in));
 }
 fn hdr_entity_mark(in: Out) -> f32 {
@@ -475,7 +539,9 @@ fn sky_celestial(in: Out) -> vec4<f32> {
     }
     // Premultiplied after the decode: the light the texel adds, at its coverage.
     if HDR_WRITE_LIGHT { return vec4(frame_stored(color).rgb * color.a, color.a); }
-    if !full { return vec4(added, 0.0); }
+    // Without HDR output (`hdr_light.z` 0) nothing reads the mark, and the frame is what is
+    // presented: its alpha stays 1, as terrain's solid pass leaves it.
+    if globals.hdr_light.z == 0.0 || !full { return vec4(added, 0.0); }
     return vec4(added, 1.0 - hdr_mark(tier, y));
 }
 
@@ -513,6 +579,13 @@ fn sun_weight(in: Out, added: vec3<f32>) -> f32 {
 // it to the frame. The light bytes carry the sprite's origin and the colour bytes its size, both
 // as breaking::stage_light packs them.
 fn energy_swirl_base(in: Out) -> vec4<f32> {
+    if in.overlay == ARMOR_GLINT_ONLY_OVERLAY {
+        // The armor's texture still supplies its cutout, never its color. Draw only the
+        // additive contribution of the foil; a hidden material must not occlude the body.
+        if textureSample(atlas, atlas_sampler, in.uv).a * in.color.a < 0.1 { discard; }
+        let glint = textureSample(glint_armor_tex, glint_sampler, armor_glint_uv(in.glint_uv));
+        return vec4(glint_over(vec4(0.0), glint).rgb, 1.0);
+    }
     let bytes = round(in.color * 255.0);
     let size = vec2(bytes.x + bytes.y * 256.0, bytes.z + bytes.w * 256.0) / 65535.0;
     let color = textureSample(atlas, atlas_sampler, crumbling_uv(in.uv, in.wrap, size, textureDimensions(atlas)));
@@ -524,9 +597,17 @@ fn energy_swirl_fog(in: Out) -> f32 {
                 linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
     return f * globals.fog_color.a;
 }
-@fragment fn fs_energy_swirl(in: Out) -> @location(0) vec4<f32> {
+fn energy_swirl_color(in: Out) -> vec4<f32> {
     let color = energy_swirl_base(in);
-    return frame_stored(vec4(mix(color.rgb, globals.fog_color.rgb, energy_swirl_fog(in)), color.a));
+    let fog = energy_swirl_fog(in);
+    if in.overlay == ARMOR_GLINT_ONLY_OVERLAY { return frame_stored(vec4(color.rgb * (1.0 - fog), 0.0)); }
+    return frame_stored(vec4(mix(color.rgb, globals.fog_color.rgb, fog), color.a));
+}
+@fragment fn fs_energy_swirl(in: Out) -> @location(0) vec4<f32> {
+    return energy_swirl_color(in);
+}
+@fragment fn fs_foil_clipped(in: Out) -> ClippedEntity {
+    return clipped_entity(in, energy_swirl_color(in));
 }
 
 // RenderPipelines.WATER_MASK: depth only (the pipeline masks the colour off).

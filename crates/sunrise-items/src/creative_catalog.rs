@@ -47,6 +47,8 @@ enum Source {
         all_levels: bool,
     },
     Horns,
+    #[serde(skip_deserializing)]
+    SuspiciousStews,
     Banner {
         #[serde(deserialize_with = "stack")]
         snbt: ItemStack,
@@ -60,6 +62,40 @@ fn stack<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ItemStack, D::Error>
         .map_err(D::Error::custom)?
         .filter(|stack| stack.count == 1)
         .ok_or_else(|| D::Error::custom("creative generator stacks must contain one item"))
+}
+
+/// `CreativeModeTabs`' key for an exported tab id (`itemGroup.*`); the
+/// export's `title` is the English fallback.
+pub fn item_group_key(id: &str) -> Option<&'static str> {
+    Some(match id.trim_start_matches("minecraft:") {
+        "building_blocks" => "itemGroup.buildingBlocks",
+        "colored_blocks" => "itemGroup.coloredBlocks",
+        "natural_blocks" => "itemGroup.natural",
+        "functional_blocks" => "itemGroup.functional",
+        "redstone_blocks" => "itemGroup.redstone",
+        "hotbar" => "itemGroup.hotbar",
+        "search" => "itemGroup.search",
+        "tools_and_utilities" => "itemGroup.tools",
+        "combat" => "itemGroup.combat",
+        "food_and_drinks" => "itemGroup.foodAndDrink",
+        "ingredients" => "itemGroup.ingredients",
+        "spawn_eggs" => "itemGroup.spawnEggs",
+        "op_blocks" => "itemGroup.op",
+        "inventory" => "itemGroup.inventory",
+        _ => return None,
+    })
+}
+/// A mod tab's own `itemGroup.<mod>.<name>` key, for its id `<mod>:<name>`.
+pub fn mod_item_group_key(id: &str) -> String {
+    format!("itemGroup.{}", id.replace(':', "."))
+}
+
+pub fn parse_search_metadata_stack(row: &serde_json::Value) -> Result<ItemStack, String> {
+    let snbt = row["stack"]
+        .as_str()
+        .ok_or("missing search metadata stack")?;
+    let stack = parse_stack(snbt)?.ok_or("empty search metadata stack")?;
+    Ok(stack)
 }
 
 #[derive(Deserialize)]
@@ -146,14 +182,56 @@ fn enabled(required: Option<&Vec<String>>, features: &[String]) -> bool {
     required.is_none_or(|required| required.iter().all(|flag| features.contains(flag)))
 }
 
+/// Shared item feature-flag table extracted from [`Catalog`] so servers can check
+/// `ItemStack.isItemEnabled` without holding the client's creative screen.
+#[derive(Clone, Default)]
+pub struct ItemFeatureRequirements(Arc<HashMap<String, Vec<String>>>);
+
+impl ItemFeatureRequirements {
+    pub fn item_enabled(&self, stack: &ItemStack, features: &[String]) -> bool {
+        enabled(self.0.get(&*stack.item), features)
+    }
+}
+
 impl Catalog {
+    /// `ItemStack.isItemEnabled`: the item's required feature flags from the prepared registry.
+    pub fn item_enabled(&self, stack: &ItemStack, features: &[String]) -> bool {
+        enabled(self.item_features.get(&*stack.item), features)
+    }
+
+    pub fn item_features(&self) -> ItemFeatureRequirements {
+        ItemFeatureRequirements(Arc::new(self.item_features.clone()))
+    }
+
     pub fn parse(json: &serde_json::Value) -> Result<Self, String> {
-        let catalog = Self::deserialize(json).map_err(|e| e.to_string())?;
+        let mut catalog = Self::deserialize(json).map_err(|e| e.to_string())?;
         if catalog.schema != 4 {
             return Err(format!(
                 "unsupported creative inventory schema {}",
                 catalog.schema
             ));
+        }
+        if let Some(food) = catalog
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == "minecraft:food_and_drinks")
+        {
+            // The prepared rows mark where vanilla called the generator; only
+            // the position and visibility are kept, not the exported stacks.
+            for rows in std::iter::once(&mut food.build).chain(&mut food.operator_build) {
+                let mut inserted = false;
+                rows.retain_mut(|row| {
+                    if !matches!(&row.source, Source::Stack { snbt } if &*snbt.item == "minecraft:suspicious_stew") {
+                        return true;
+                    }
+                    if inserted {
+                        return false;
+                    }
+                    row.source = Source::SuspiciousStews;
+                    inserted = true;
+                    true
+                });
+            }
         }
         Ok(catalog)
     }
@@ -195,8 +273,7 @@ impl Catalog {
             let width = u16::from(p.width.get());
             (width * u16::from(p.height.get()), width)
         });
-        let admits =
-            |stack: &ItemStack| enabled(self.item_features.get(&*stack.item), params.features);
+        let admits = |stack: &ItemStack| self.item_enabled(stack, params.features);
         for category in [true, false] {
             for (i, tab) in self.tabs.iter().enumerate() {
                 if category != (tab.kind == Kind::Category) {
@@ -291,6 +368,15 @@ impl Catalog {
                             let mut book = ItemStack::new("minecraft:enchanted_book", 1);
                             book.enchant(&enchantment.id, u32::from(level));
                             add(book);
+                        }
+                    }
+                }
+                Source::SuspiciousStews => {
+                    for item in params.items.registry_order.iter() {
+                        if let Some(effects) = params.items.suspicious_stew_effects(item) {
+                            let mut stew = ItemStack::new("minecraft:suspicious_stew", 1);
+                            stew.data_mut().stew_effects = effects.to_vec();
+                            add(stew);
                         }
                     }
                 }

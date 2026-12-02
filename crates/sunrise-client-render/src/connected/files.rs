@@ -8,9 +8,12 @@
 use crate::pack_tags::Tags;
 use crate::resource_source::ResourceSource;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use sunrise_connected::{BlockSel, Connect, HeightJoin, Orient, Rule, Table, TableSheet, faces};
+use sunrise_connected::{
+    BlockSel, Connect, ConnectEntry, ConnectGroup, EntryBlock, HeightJoin, Orient, Rule, Table,
+    TableSheet, faces,
+};
 
 /// The most a rule or table file may hold: both are a few lines.
 const MAX_FILE: u64 = 1 << 20;
@@ -59,6 +62,11 @@ struct File {
     faces: Vec<String>,
     #[serde(default)]
     connect: FileConnect,
+    /// `true`: the block and each joining neighbour must share a mod-published connection group
+    /// (`LevelRef::set_connection_group`), and a block with none joins nothing. `"required"`: the
+    /// rule also applies only at positions with a group.
+    #[serde(default)]
+    connect_group: FileGroup,
     #[serde(default)]
     orient: FileOrient,
     /// The sprite the tiles are cut from.
@@ -126,6 +134,22 @@ enum OneOrMany {
 
 #[derive(Deserialize, Default)]
 #[serde(try_from = "serde_json::Value")]
+struct FileGroup(ConnectGroup);
+
+impl TryFrom<serde_json::Value> for FileGroup {
+    type Error = String;
+    fn try_from(value: serde_json::Value) -> Result<Self, String> {
+        match value {
+            serde_json::Value::Bool(false) => Ok(Self(ConnectGroup::Off)),
+            serde_json::Value::Bool(true) => Ok(Self(ConnectGroup::Joined)),
+            serde_json::Value::String(s) if s == "required" => Ok(Self(ConnectGroup::Required)),
+            _ => Err("connect_group is true, false or \"required\"".into()),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(try_from = "serde_json::Value")]
 enum FileConnect {
     /// The same block.
     #[default]
@@ -138,6 +162,8 @@ enum FileConnect {
     Same(Vec<String>),
     /// By the collision heights of the neighbour.
     Height(HeightFields),
+    /// The neighbours its entries name, each on its faces.
+    Entries(Vec<serde_json::Value>),
 }
 
 /// The object form of `connect.height`: the clauses and the blocks `same` compares.
@@ -171,6 +197,9 @@ struct ConnectFields {
 impl TryFrom<serde_json::Value> for FileConnect {
     type Error = String;
     fn try_from(value: serde_json::Value) -> Result<Self, String> {
+        if let serde_json::Value::Array(items) = value {
+            return Ok(Self::Entries(items));
+        }
         match string_or_object::<ConnectFields>(value, "connect")? {
             Ok(name) => match name.as_str() {
                 "block" => Ok(Self::Block),
@@ -280,6 +309,67 @@ fn tag_blocks(tags: &Tags, tag: &str) -> Result<Vec<BlockSel>, String> {
         .collect())
 }
 
+/// `connect`'s list form: entries `{"block"|"tag", "state": {...}, "faces": [...]}`, read by the
+/// parser of the block face rules (`skip_rendering`, `hides_neighbor_face`), whose neighbour and
+/// `faces` they are. Tags resolve to the members `tags` knows now; synced tags replace them.
+fn entries(
+    items: &[serde_json::Value],
+    tags: &Tags,
+) -> Result<(Vec<ConnectEntry>, BTreeMap<String, BTreeSet<String>>), String> {
+    if items.is_empty() {
+        return Err("connect needs an entry".into());
+    }
+    let mut rules = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err("a connect entry is an object".into());
+        };
+        if let Some(key) = object
+            .keys()
+            .find(|k| !matches!(k.as_str(), "block" | "tag" | "state" | "faces"))
+        {
+            return Err(format!("connect entry: unknown key {key}"));
+        }
+        let neighbor: serde_json::Map<_, _> = object
+            .iter()
+            .filter(|(k, _)| k.as_str() != "faces")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut rule = serde_json::Map::new();
+        rule.insert("neighbor".into(), neighbor.into());
+        if let Some(faces) = object.get("faces") {
+            rule.insert("faces".into(), faces.clone());
+        }
+        rules.push(serde_json::Value::Object(rule));
+    }
+    let rules = sunrise_mod_package::content::parse_face_rules(&rules.into(), "connect")?;
+    let mut out = Vec::new();
+    let mut members = BTreeMap::new();
+    for rule in rules {
+        let faces = rule.faces.mask();
+        if faces == 0 {
+            return Err("connect entry: faces is empty".into());
+        }
+        let (block, state) = match rule.neighbor {
+            mod_api::FaceNeighbor::Block { id, state } => (EntryBlock::Block(id), state),
+            mod_api::FaceNeighbor::Tag { id, state } => {
+                members.insert(
+                    id.clone(),
+                    tags.members("block", &id).iter().cloned().collect(),
+                );
+                (EntryBlock::Tag(id), state)
+            }
+            _ => return Err("connect entry: names a block or a tag".into()),
+        };
+        out.push(ConnectEntry {
+            block,
+            state: state.into_iter().collect(),
+            faces,
+        });
+    }
+    Ok((out, members))
+}
+
 fn face_bits(names: &[String]) -> Result<u8, String> {
     names.iter().try_fold(0, |bits, name| {
         Ok(bits
@@ -384,7 +474,12 @@ fn parse(
     };
     let table = table(root, namespace, file.table, tables)?;
 
+    let (mut connect_entries, mut entry_tags) = (Vec::new(), BTreeMap::new());
     let (connect, connect_blocks, connect_properties) = match file.connect {
+        FileConnect::Entries(items) => {
+            (connect_entries, entry_tags) = entries(&items, tags)?;
+            (Connect::Entries, Vec::new(), Vec::new())
+        }
         FileConnect::Block => (Connect::Block, Vec::new(), Vec::new()),
         FileConnect::State => (Connect::State, Vec::new(), Vec::new()),
         FileConnect::Sprite => (Connect::Tile, Vec::new(), Vec::new()),
@@ -434,6 +529,9 @@ fn parse(
         connect,
         connect_blocks,
         connect_properties,
+        connect_group: file.connect_group.0,
+        connect_entries,
+        entry_tags,
         orient: match file.orient {
             FileOrient::Default => Orient::None,
             FileOrient::Axis => Orient::StateAxis,
@@ -656,7 +754,98 @@ mod tests {
         let rules = read(&root);
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].path, "assets/demo/sunrise/connected/good.json");
+        assert_eq!(rules[0].connect_group, ConnectGroup::Off);
         // Nothing declared: nothing read (and the tag files are not even opened).
         assert!(read(&folder("none", &[]).1).is_empty());
+    }
+
+    #[test]
+    fn connect_group_field_defaults_false_and_parses_true() {
+        let (_scratch, root) = folder(
+            "connect_group",
+            &[
+                ("assets/demo/sunrise/connected_tables/row.json", ROW),
+                (
+                    "assets/demo/sunrise/connected/grouped.json",
+                    r#"{"method":"table","blocks":["demo:casing"],"connect_group":true,"sheet":"demo:block/casing_sheet","table":"row"}"#,
+                ),
+            ],
+        );
+        let rules = read(&root);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].connect_group, ConnectGroup::Joined);
+    }
+
+    #[test]
+    fn connect_takes_a_list_of_neighbour_entries() {
+        let (_scratch, root) = folder(
+            "entries",
+            &[("assets/demo/sunrise/connected_tables/row.json", ROW)],
+        );
+        let file = |connect: &str| {
+            parse_in(
+                &root,
+                &format!(
+                    r#"{{"method":"table","blocks":["demo:shaft"],"connect":{connect},"connect_group":"required","sheet":"demo:block/casing_sheet","table":"row"}}"#
+                ),
+            )
+        };
+        let rule = file(
+            r##"[{"block":"demo:shaft","state":{"axis":"x"},"faces":["up","down"]},
+                {"tag":"#demo:casings","faces":"horizontal"},
+                {"block":"demo:glass"}]"##,
+        )
+        .unwrap();
+        assert_eq!(rule.connect, Connect::Entries);
+        assert_eq!(rule.connect_group, ConnectGroup::Required);
+        assert_eq!(
+            rule.connect_entries,
+            [
+                ConnectEntry {
+                    block: EntryBlock::Block("demo:shaft".into()),
+                    state: vec![("axis".into(), "x".into())],
+                    faces: faces::UP | faces::DOWN,
+                },
+                ConnectEntry {
+                    block: EntryBlock::Tag("demo:casings".into()),
+                    state: Vec::new(),
+                    faces: faces::SIDES,
+                },
+                ConnectEntry {
+                    block: EntryBlock::Block("demo:glass".into()),
+                    state: Vec::new(),
+                    faces: faces::ALL,
+                },
+            ]
+        );
+        let members: Vec<_> = rule.entry_tags["demo:casings"].iter().collect();
+        assert_eq!(members, ["demo:brass_casing", "demo:copper_casing"]);
+        // An unknown tag is named by the entry and resolves when the server's tags arrive.
+        let unknown = file(r#"[{"tag":"demo:later"}]"#).unwrap();
+        assert!(unknown.entry_tags["demo:later"].is_empty());
+        // Entries are the face rules' neighbours: the same refusals, and no `self`.
+        for connect in [
+            "[]",
+            r#"[{"faces":["up"]}]"#,
+            r#"[{"block":"demo:shaft","tag":"demo:casings"}]"#,
+            r#"[{"block":"shaft"}]"#,
+            r#"[{"block":"self"}]"#,
+            r#"[{"block":"demo:shaft","faces":["front"]}]"#,
+            r#"[{"block":"demo:shaft","faces":[]}]"#,
+            r#"[{"block":"demo:shaft","state":{"axis":1}}]"#,
+            r#"[{"block":"demo:shaft","facts":{}}]"#,
+            r#"["demo:shaft"]"#,
+        ] {
+            assert!(file(connect).is_err(), "{connect}");
+        }
+        let err = file(r#"[{"block":"demo:shaft","facts":{}}]"#).unwrap_err();
+        assert!(err.contains("facts"), "{err}");
+        // `connect_group` is a boolean or "required".
+        let err = parse_in(
+            &root,
+            r#"{"method":"table","blocks":["demo:shaft"],"connect_group":"yes","sheet":"demo:block/casing_sheet","table":"row"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("required"), "{err}");
     }
 }

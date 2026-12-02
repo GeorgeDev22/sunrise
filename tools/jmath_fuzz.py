@@ -27,15 +27,15 @@ import shutil
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-import test_rust_parity as base  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base  # noqa: E402
 
 FUNCTIONS = ["sin", "cos", "tan", "exp", "log", "log10", "pow", "cbrt", "atan2", "atan", "asin", "acos", "hypot",
              "mthtable"]
 # Vanilla's own game functions (tools/jmath_fuzz/VanillaMathFuzz.java against
 # crates/sunrise-world/examples/probe/vanilla_math_fuzz.rs); they need the prepared 26.3 jars.
-GAME = ["view_vector", "vec3_yrot", "projectile_rot", "input_vector", "blocking_angle"]
+GAME = ["view_vector", "vec3_yrot", "projectile_rot", "input_vector", "blocking_angle", "mth_rounding"]
 WORK = lab.LOCAL / "jmath-fuzz"
 
 

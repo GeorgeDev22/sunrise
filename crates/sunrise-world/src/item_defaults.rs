@@ -170,7 +170,7 @@ pub fn validate_component_map_tag(value: &sunrise_core::nbt::Tag) -> Result<(), 
 /// `ItemStackTemplate.CODEC` / `ItemStack.CODEC`, not their network codecs.
 pub fn validate_stack_tag(value: &sunrise_core::nbt::Tag) -> Result<(), String> {
     if let Some(components) = value.get("components") {
-        validate_component_map_tag(components)?;
+        sunrise_core::nbt::with_tree_stack(|| validate_component_map_tag(components))?;
     }
     Ok(())
 }
@@ -200,7 +200,7 @@ pub fn validate_item_predicate_tag(value: &sunrise_core::nbt::Tag) -> Result<(),
             let Some(name) = ascii_name(name, &mut scratch) else {
                 continue;
             };
-            validate_partial_predicate_tag(name, value)?;
+            sunrise_core::nbt::with_tree_stack(|| validate_partial_predicate_tag(name, value))?;
         }
     }
     Ok(())
@@ -402,6 +402,23 @@ pub struct ItemDefaults {
 }
 
 impl ItemDefaults {
+    /// Decode the same default-component report accepted by [`read`], from in-memory bytes.
+    /// This codec does not run native load events.
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut entries: BTreeMap<String, Value> = serde_json::from_slice(bytes)?;
+        for components in entries.values_mut() {
+            if let Some(value) = components.get_mut(STACK_SIZE)
+                && let Some(size) = stack_size(value, VANILLA_MAX_STACK_SIZE)
+            {
+                *value = size.into();
+            }
+        }
+        Ok(Self {
+            entries,
+            generation: next_generation(),
+        })
+    }
+
     pub fn entries(&self) -> &BTreeMap<String, Value> {
         &self.entries
     }
@@ -446,19 +463,7 @@ impl ItemDefaults {
 /// vanilla's `1..=99`. This is a codec, not a native firing boundary: the owning
 /// loader calls `apply_native` once, then publishes the immutable snapshot.
 pub fn read(root: &Path) -> io::Result<ItemDefaults> {
-    let mut entries: BTreeMap<String, Value> =
-        serde_json::from_slice(&fs::read(root.join("items.json"))?)?;
-    for components in entries.values_mut() {
-        if let Some(value) = components.get_mut(STACK_SIZE)
-            && let Some(size) = stack_size(value, VANILLA_MAX_STACK_SIZE)
-        {
-            *value = size.into();
-        }
-    }
-    Ok(ItemDefaults {
-        entries,
-        generation: next_generation(),
-    })
+    ItemDefaults::decode(&fs::read(root.join("items.json"))?)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ import time
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "86f5eeb9053dc9ab79fd532ee93a3327a58d446b"
+PIN = "8a662253f74c441998752fbb7c1c64958ca717b5"
 
 
 def main():

@@ -3,6 +3,7 @@
 //! (OptiFine's `.properties`, a mod's asset file) builds these; the client's mesher walks them.
 
 use crate::{Symmetry, TableSheet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// In this order: the overlays last ([`Method::is_overlay`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +57,52 @@ pub enum Connect {
     Properties,
     /// By the collision height of the neighbour's block state (`max Y` of its shape).
     Height(HeightJoin),
+    /// A neighbour joins when it matches an entry of [`Rule::connect_entries`] whose faces hold
+    /// the face being drawn.
+    Entries,
+}
+
+/// How a rule uses the mod-published connection group of a position
+/// (`LevelRef::set_connection_group`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectGroup {
+    /// Groups are not read.
+    #[default]
+    Off,
+    /// The block and each joining neighbour must hold the same group; a block with none joins
+    /// nothing, and the rule still applies to it.
+    Joined,
+    /// [`Self::Joined`], and the rule applies only at positions with a group: an ungrouped
+    /// position falls through to the next rule or the block's own sprite.
+    Required,
+}
+
+/// The blocks a [`ConnectEntry`] names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryBlock {
+    /// A block's full id.
+    Block(String),
+    /// A block tag's full id, without the `#`: resolved to blocks when the rules load and again
+    /// when the client's tags sync.
+    Tag(String),
+}
+
+/// One neighbour a [`Connect::Entries`] rule joins: the blocks, the state properties a
+/// neighbour must have, and the faces of the drawn block it joins on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectEntry {
+    pub block: EntryBlock,
+    /// Required property values of the neighbour (all of them).
+    pub state: Vec<(String, String)>,
+    /// [`faces`] bits.
+    pub faces: u8,
+}
+
+impl ConnectEntry {
+    /// The entry's properties all hold in a neighbour state (`state` answers its properties).
+    pub fn matches_state<'a>(&self, state: impl Fn(&str) -> Option<&'a str>) -> bool {
+        self.state.iter().all(|(k, v)| state(k) == Some(v.as_str()))
+    }
 }
 
 /// The clauses of [`Connect::Height`]: a neighbour joins when any clause that is on holds.
@@ -135,14 +182,16 @@ pub enum Orient {
 
 /// Bits of [`Rule::faces`], by `Direction` order: down, up, north, south, west, east.
 pub mod faces {
-    pub const DOWN: u8 = 1;
-    pub const UP: u8 = 2;
-    pub const NORTH: u8 = 4;
-    pub const SOUTH: u8 = 8;
-    pub const WEST: u8 = 16;
-    pub const EAST: u8 = 32;
+    use crate::Face;
+
+    pub const DOWN: u8 = Face::Down.bit();
+    pub const UP: u8 = Face::Up.bit();
+    pub const NORTH: u8 = Face::North.bit();
+    pub const SOUTH: u8 = Face::South.bit();
+    pub const WEST: u8 = Face::West.bit();
+    pub const EAST: u8 = Face::East.bit();
     pub const SIDES: u8 = NORTH | SOUTH | WEST | EAST;
-    pub const ALL: u8 = 63;
+    pub const ALL: u8 = DOWN | UP | NORTH | SOUTH | WEST | EAST;
 }
 
 /// A block, and the values its state properties must have: `oak_log` with `axis` `x` or `y`.
@@ -216,6 +265,13 @@ pub struct Rule {
     pub connect_blocks: Vec<BlockSel>,
     /// [`Connect::Properties`]: the state properties that must be equal.
     pub connect_properties: Vec<String>,
+    /// Whether the block and each joining neighbour must hold the same mod-published
+    /// per-position connection group (`LevelRef::set_connection_group`).
+    pub connect_group: ConnectGroup,
+    /// [`Connect::Entries`]: the neighbours that join.
+    pub connect_entries: Vec<ConnectEntry>,
+    /// The members of the tags `connect_entries` name, as they resolved when the rule loaded.
+    pub entry_tags: BTreeMap<String, BTreeSet<String>>,
     pub inner_seams: bool,
     /// One per tile (`random`); empty when every tile counts the same.
     pub weights: Vec<u32>,
@@ -256,6 +312,9 @@ impl Rule {
             connect_tiles: Vec::new(),
             connect_blocks: Vec::new(),
             connect_properties: Vec::new(),
+            connect_group: ConnectGroup::Off,
+            connect_entries: Vec::new(),
+            entry_tags: BTreeMap::new(),
             inner_seams: false,
             weights: Vec::new(),
             random_loops: 0,
@@ -271,6 +330,22 @@ impl Rule {
             prioritize: false,
             table: Some(sheet),
         }
+    }
+
+    /// Whether the rule applies to `face_bit` (a [`faces`] bit) at altitude `y` in the biome
+    /// `biome` returns. The biome is looked up only when the rule tests one.
+    pub fn applies_at<'a>(
+        &self,
+        face_bit: u8,
+        y: i32,
+        biome: impl FnOnce() -> Option<&'a str>,
+    ) -> bool {
+        self.faces & face_bit != 0
+            && self.heights.as_ref().is_none_or(|h| h.contains(y))
+            && self
+                .biomes
+                .as_ref()
+                .is_none_or(|ids| biome().is_some_and(|name| ids.matches(name)))
     }
 
     /// The rule names this block state (`state` answers its properties).

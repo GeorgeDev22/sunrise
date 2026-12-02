@@ -6,7 +6,6 @@
 //! vanilla's own answer.
 use super::Behaviours;
 use crate::registry::BlockStateId;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -14,19 +13,34 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockMaps {
     flammable: HashMap<String, (i32, i32)>,
-    oxidizes_to: HashMap<String, String>,
+    oxidizes_to: HashMap<String, (String, bool)>,
     scrapes_to: HashMap<String, String>,
-    waxes_to: HashMap<String, String>,
+    waxes_to: HashMap<String, (String, bool)>,
     unwaxes_to: HashMap<String, String>,
+    /// Generated axe scrape rules `(oxidized, previous)` in block-id order for rows with
+    /// `generate_block_transform = true` (`DataMapHooks.onDataMapsUpdated`).
+    oxidizable_transforms: Vec<(String, String)>,
+    /// Generated axe wax-off rules `(waxed, unwaxed)` in block-id order for rows with
+    /// `generate_block_transform = true` (`DataMapHooks.onDataMapsUpdated`).
+    waxable_transforms: Vec<(String, String)>,
 }
 
-/// `minecraft:` for an id written without a namespace.
-fn full(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
+/// A decoded built-in block map value. Target names are resolved against the block registry
+/// before loading the layer.
+#[derive(Clone)]
+pub enum BlockMapValue {
+    Flammable {
+        ignite_odds: i32,
+        burn_odds: i32,
+    },
+    Oxidizable {
+        next_oxidation_stage: String,
+        generate_block_transform: bool,
+    },
+    Waxable {
+        waxed: String,
+        generate_block_transform: bool,
+    },
 }
 
 /// Record that `from` comes back to `to` in an inverse map, keeping the lowest
@@ -67,49 +81,42 @@ fn cycles(map: &HashMap<String, String>) -> Vec<Vec<String>> {
 }
 
 impl BlockMaps {
-    /// The maps from their merged values (block id to the value a file gave
-    /// it). A value of another shape is skipped with a warning, as a codec
-    /// error leaves the entry out. The inverse maps are derived here, never
-    /// declared: where several blocks share a next stage or a waxed twin, the
-    /// one with the lowest `rank` (its block registry id) is the one scraping
-    /// or unwaxing gives back, a Sunrise choice where NeoForge keeps whichever
-    /// its map iteration met last. An oxidation chain that loops (a block its
-    /// own next stage included) is refused with an error naming the map and the
+    /// Build from decoded, merged rows. The inverse maps are derived here, never declared:
+    /// where several blocks share a next stage or a waxed twin, the one with the lowest `rank`
+    /// (its block registry id) is the one scraping or unwaxing gives back, a Sunrise choice
+    /// where NeoForge keeps whichever its map iteration met last. An oxidation chain that loops
+    /// (a block its own next stage included) is refused with an error naming the map and the
     /// blocks: its scraping steps are left out, so no walk back can hang.
-    pub fn from_values<'a>(
-        flammable: impl IntoIterator<Item = (&'a str, &'a Value)>,
-        oxidizables: impl IntoIterator<Item = (&'a str, &'a Value)>,
-        waxables: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    pub fn from_values<K: Into<String>>(
+        values: impl IntoIterator<Item = (K, BlockMapValue)>,
         rank: impl Fn(&str) -> u32,
     ) -> Self {
         let mut maps = Self::default();
-        let int = |v: &Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
-        for (block, value) in flammable {
-            match (int(&value["ignite_odds"]), int(&value["burn_odds"])) {
-                (Some(ignite), Some(burn)) => {
-                    maps.flammable.insert(block.to_owned(), (ignite, burn));
+        for (block, value) in values {
+            let block = block.into();
+            match value {
+                BlockMapValue::Flammable {
+                    ignite_odds,
+                    burn_odds,
+                } => {
+                    maps.flammable.insert(block, (ignite_odds, burn_odds));
                 }
-                _ => log::warn!("Sunrise: neoforge:flammable {block}: not a Flammable, skipped"),
-            }
-        }
-        for (block, value) in oxidizables {
-            match value["next_oxidation_stage"].as_str() {
-                Some(next) => {
-                    inverse(&mut maps.scrapes_to, full(next), block, &rank);
-                    maps.oxidizes_to.insert(block.to_owned(), full(next));
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: next,
+                    generate_block_transform,
+                } => {
+                    inverse(&mut maps.scrapes_to, next.clone(), &block, &rank);
+                    maps.oxidizes_to
+                        .insert(block, (next, generate_block_transform));
                 }
-                None => {
-                    log::warn!("Sunrise: neoforge:oxidizables {block}: not an Oxidizable, skipped")
+                BlockMapValue::Waxable {
+                    waxed,
+                    generate_block_transform,
+                } => {
+                    inverse(&mut maps.unwaxes_to, waxed.clone(), &block, &rank);
+                    maps.waxes_to
+                        .insert(block, (waxed, generate_block_transform));
                 }
-            }
-        }
-        for (block, value) in waxables {
-            match value["waxed"].as_str() {
-                Some(waxed) => {
-                    inverse(&mut maps.unwaxes_to, full(waxed), block, &rank);
-                    maps.waxes_to.insert(block.to_owned(), full(waxed));
-                }
-                None => log::warn!("Sunrise: neoforge:waxables {block}: not a Waxable, skipped"),
             }
         }
         for cycle in cycles(&maps.scrapes_to) {
@@ -121,7 +128,35 @@ impl BlockMaps {
                 maps.scrapes_to.remove(block);
             }
         }
+        let mut ox_rows: Vec<(u32, String, String)> = maps
+            .oxidizes_to
+            .iter()
+            .filter(|(_, (_, generate))| *generate)
+            .map(|(block, (next, _))| (rank(block), next.clone(), block.clone()))
+            .collect();
+        ox_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        maps.oxidizable_transforms = ox_rows
+            .into_iter()
+            .map(|(_, from, to)| (from, to))
+            .collect();
+
+        let mut wax_rows: Vec<(u32, String, String)> = maps
+            .waxes_to
+            .iter()
+            .filter(|(_, (_, generate))| *generate)
+            .map(|(block, (waxed, _))| (rank(block), waxed.clone(), block.clone()))
+            .collect();
+        wax_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        maps.waxable_transforms = wax_rows
+            .into_iter()
+            .map(|(_, from, to)| (from, to))
+            .collect();
         maps
+    }
+    /// Generated axe transform pairs `(oxidizables, waxables)` in block-id order for rows
+    /// with `generate_block_transform = true` (`DataMapHooks.onDataMapsUpdated`).
+    pub fn generated_axe_transforms(&self) -> (&[(String, String)], &[(String, String)]) {
+        (&self.oxidizable_transforms, &self.waxable_transforms)
     }
     /// Whether no map gives any block a value.
     pub fn is_empty(&self) -> bool {
@@ -133,7 +168,7 @@ impl BlockMaps {
     }
     /// `DataMapHooks.getNextOxidizedStage`: the block one oxidation step on.
     pub fn next_oxidation(&self, block: &str) -> Option<&str> {
-        self.oxidizes_to.get(block).map(String::as_str)
+        self.oxidizes_to.get(block).map(|(next, _)| next.as_str())
     }
     /// `DataMapHooks.getPreviousOxidizedStage`: the block one step back (scraping).
     pub fn previous_oxidation(&self, block: &str) -> Option<&str> {
@@ -141,11 +176,68 @@ impl BlockMaps {
     }
     /// `DataMapHooks.getBlockWaxed`: the block's waxed twin.
     pub fn waxed(&self, block: &str) -> Option<&str> {
-        self.waxes_to.get(block).map(String::as_str)
+        self.waxes_to.get(block).map(|(waxed, _)| waxed.as_str())
     }
     /// `DataMapHooks.getBlockUnwaxed`: the block a waxed one unwaxes to.
     pub fn unwaxed(&self, block: &str) -> Option<&str> {
         self.unwaxes_to.get(block).map(String::as_str)
+    }
+    /// Empty canonical entries for the three built-in block maps, used when no pack defines any
+    /// block map rows so the maps remain registered and sync as empty on reload.
+    pub fn empty_nbt_maps() -> [(&'static str, Vec<(String, sunrise_core::nbt::Tag)>); 3] {
+        [
+            ("neoforge:flammable", Vec::new()),
+            ("neoforge:oxidizables", Vec::new()),
+            ("neoforge:waxables", Vec::new()),
+        ]
+    }
+    /// Forward rows of the three built-in block maps in canonical NeoForge NBT form, sorted by
+    /// block id for publication in `DataMaps` and client synchronization.
+    pub fn nbt_maps(&self) -> [(&'static str, Vec<(String, sunrise_core::nbt::Tag)>); 3] {
+        use sunrise_core::nbt::Tag;
+        let mut flammable: Vec<(String, Tag)> = self
+            .flammable
+            .iter()
+            .map(|(block, &(ignite_odds, burn_odds))| {
+                (
+                    block.clone(),
+                    Tag::compound([
+                        ("ignite_odds", Tag::Int(ignite_odds)),
+                        ("burn_odds", Tag::Int(burn_odds)),
+                    ]),
+                )
+            })
+            .collect();
+        flammable.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut oxidizables: Vec<(String, Tag)> = self
+            .oxidizes_to
+            .iter()
+            .map(|(block, (next, generate))| {
+                let mut fields = vec![("next_oxidation_stage", Tag::String(next.as_str().into()))];
+                if !*generate {
+                    fields.push(("generate_block_transform", Tag::Byte(0)));
+                }
+                (block.clone(), Tag::compound(fields))
+            })
+            .collect();
+        oxidizables.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut waxables: Vec<(String, Tag)> = self
+            .waxes_to
+            .iter()
+            .map(|(block, (waxed, generate))| {
+                let mut fields = vec![("waxed", Tag::String(waxed.as_str().into()))];
+                if !*generate {
+                    fields.push(("generate_block_transform", Tag::Byte(0)));
+                }
+                (block.clone(), Tag::compound(fields))
+            })
+            .collect();
+        waxables.sort_by(|a, b| a.0.cmp(&b.0));
+        [
+            ("neoforge:flammable", flammable),
+            ("neoforge:oxidizables", oxidizables),
+            ("neoforge:waxables", waxables),
+        ]
     }
 }
 
@@ -228,22 +320,37 @@ impl Behaviours {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use BlockMapValue::{Flammable, Oxidizable, Waxable};
 
     #[test]
-    fn values_decode_and_the_inverse_maps_follow() {
-        let flammable = json!({"ignite_odds": 5, "burn_odds": 20});
-        let bad = json!({"ignite_odds": 5});
-        let oxidizes = json!({"next_oxidation_stage": "test:tin_dull"});
-        let waxes = json!({"waxed": "test:waxed_tin"});
+    fn the_inverse_maps_follow_the_forward_rows() {
         let maps = BlockMaps::from_values(
-            [("minecraft:stone", &flammable), ("minecraft:dirt", &bad)],
-            [("test:tin", &oxidizes)],
-            [("test:tin", &waxes)],
+            [
+                (
+                    "minecraft:stone",
+                    Flammable {
+                        ignite_odds: 5,
+                        burn_odds: 20,
+                    },
+                ),
+                (
+                    "test:tin",
+                    Oxidizable {
+                        next_oxidation_stage: "test:tin_dull".into(),
+                        generate_block_transform: true,
+                    },
+                ),
+                (
+                    "test:tin",
+                    Waxable {
+                        waxed: "test:waxed_tin".into(),
+                        generate_block_transform: true,
+                    },
+                ),
+            ],
             |_| 0,
         );
         assert_eq!(maps.flammable("minecraft:stone"), Some((5, 20)));
-        assert_eq!(maps.flammable("minecraft:dirt"), None);
         assert_eq!(maps.next_oxidation("test:tin"), Some("test:tin_dull"));
         assert_eq!(maps.previous_oxidation("test:tin_dull"), Some("test:tin"));
         assert_eq!(maps.waxed("test:tin"), Some("test:waxed_tin"));
@@ -253,8 +360,6 @@ mod tests {
 
     #[test]
     fn a_shared_stage_scrapes_back_to_the_lowest_registry_id() {
-        let to_dull = json!({"next_oxidation_stage": "test:dull"});
-        let to_waxed = json!({"waxed": "test:waxed"});
         let rank = |block: &str| match block {
             "test:tin" => 7,
             "test:zinc" => 3,
@@ -263,9 +368,24 @@ mod tests {
         // Whichever order the files list them, zinc (id 3) wins over tin (id 7).
         for (first, second) in [("test:tin", "test:zinc"), ("test:zinc", "test:tin")] {
             let maps = BlockMaps::from_values(
-                [],
-                [(first, &to_dull), (second, &to_dull)],
-                [(first, &to_waxed), (second, &to_waxed)],
+                [first, second].into_iter().flat_map(|block| {
+                    [
+                        (
+                            block,
+                            Oxidizable {
+                                next_oxidation_stage: "test:dull".into(),
+                                generate_block_transform: true,
+                            },
+                        ),
+                        (
+                            block,
+                            Waxable {
+                                waxed: "test:waxed".into(),
+                                generate_block_transform: true,
+                            },
+                        ),
+                    ]
+                }),
                 rank,
             );
             assert_eq!(maps.previous_oxidation("test:dull"), Some("test:zinc"));
@@ -276,24 +396,19 @@ mod tests {
 
     #[test]
     fn a_looping_oxidation_chain_loses_its_scraping_steps_at_load() {
-        let next = |to: &str| json!({ "next_oxidation_stage": to });
-        let (b, c, a, s) = (
-            next("test:b"),
-            next("test:c"),
-            next("test:a"),
-            next("test:self"),
-        );
         // test:a -> b -> c -> a loops, test:self is its own next stage, test:d -> a does not.
+        let ox = |next: &str| Oxidizable {
+            next_oxidation_stage: next.into(),
+            generate_block_transform: true,
+        };
         let maps = BlockMaps::from_values(
-            [],
             [
-                ("test:a", &b),
-                ("test:b", &c),
-                ("test:c", &a),
-                ("test:self", &s),
-                ("test:d", &a),
+                ("test:a", ox("test:b")),
+                ("test:b", ox("test:c")),
+                ("test:c", ox("test:a")),
+                ("test:self", ox("test:self")),
+                ("test:d", ox("test:a")),
             ],
-            [],
             |_| 0,
         );
         for block in ["test:a", "test:b", "test:c", "test:self"] {

@@ -303,6 +303,13 @@ impl RulesScreen {
                 .wheel(delta, ROW / 2.0, HEADER, h - FOOTER, content);
         }
     }
+    pub fn wheel_at(&mut self, delta: f32, y: f32, h: f32) -> bool {
+        if self.confirm || !(HEADER..h - FOOTER).contains(&y) {
+            return false;
+        }
+        self.wheel(delta, h);
+        true
+    }
     /// A press on the scrollbar holds it (AbstractSelectionList.updateScrolling).
     pub fn press_scrollbar(&mut self, cursor: (f32, f32), (w, h): (f32, f32)) -> bool {
         let content = self.content();
@@ -310,15 +317,18 @@ impl RulesScreen {
             .press(cursor, Self::bar(w), HEADER, h - FOOTER, content)
     }
     /// The pointer moved while the scrollbar is held.
-    pub fn drag(&mut self, y: f32, h: f32) {
+    pub fn drag(&mut self, y: f32, h: f32) -> bool {
         if self.scroll.held() {
             let content = self.content();
-            self.scroll.drag(y, HEADER, h - FOOTER, content);
+            return self.scroll.drag(y, HEADER, h - FOOTER, content);
         }
+        false
     }
     /// The button came up: the scrollbar lets go.
-    pub fn release(&mut self) {
+    pub fn release(&mut self) -> bool {
+        let handled = self.scroll.held();
         self.scroll.release();
+        handled
     }
     fn focused(&mut self) -> Option<(Option<String>, &mut EditBox)> {
         if self.search.focused {
@@ -366,34 +376,42 @@ impl RulesScreen {
         !self.confirm && (self.search.focused || self.numbers.iter().any(|(_, b)| b.focused))
     }
 
-    /// A left click; Some when the screen closes.
+    pub fn blur_fields(&mut self) {
+        self.search.focused = false;
+        for (_, b) in &mut self.numbers {
+            b.focused = false;
+        }
+    }
+
+    /// A left click: the exit, if any, and whether the screen took the press.
     pub fn click(
         &mut self,
         atlas: &HudAtlas,
         cursor: (f32, f32),
         size: (f32, f32),
-    ) -> Option<Exit> {
+    ) -> (Option<Exit>, bool) {
         let (w, h) = size;
         let on = |x: f32, y: f32, bw: f32, bh: f32| ui::hovered(cursor, x, y, bw, bh);
         if self.confirm {
-            match confirm(&atlas.font, size).answer_at(cursor) {
-                Some(true) => return Some(Exit::Discard),
+            let answer = confirm(&atlas.font, size).answer_at(cursor);
+            match answer {
+                Some(true) => return (Some(Exit::Discard), true),
                 Some(false) => self.confirm = false,
                 None => {}
             }
-            return None;
+            return (None, answer.is_some());
         }
         let [(dx, dy), (cx, cy)] = footer(w, h);
         if on(dx, dy, 150.0, 20.0) && !self.invalid() {
-            return Some(Exit::Apply(self.changes()));
+            return (Some(Exit::Apply(self.changes())), true);
         }
         if on(cx, cy, 150.0, 20.0) {
-            return self.close();
+            return (self.close(), true);
         }
         // A press on the scrollbar holds it and clicks nothing else.
         if self.press_scrollbar(cursor, size) {
             self.unfocus();
-            return None;
+            return (None, true);
         }
         // A click moves the focus to the widget under it.
         let (sx, sy) = search_at(w);
@@ -402,16 +420,18 @@ impl RulesScreen {
             self.search.focused = true;
             self.search.reset_blink();
             self.search.click(atlas, cursor.0, false, false);
-            return None;
+            return (None, true);
         }
         let rows = self.rows();
-        let i = self.hovered(rows.len(), cursor, size)?;
+        let Some(i) = self.hovered(rows.len(), cursor, size) else {
+            return (None, false);
+        };
         let Row::Rule(ref name) = rows[i] else {
-            return None;
+            return (None, false);
         };
         let r = self.values.rule(name).expect("row rule exists").clone();
         if !on(control_x(w), self.row_top(i) + 2.0, 44.0, 20.0) {
-            return None;
+            return (None, false);
         }
         self.unfocus();
         match r.default {
@@ -427,7 +447,78 @@ impl RulesScreen {
                 }
             }
         }
-        None
+        (None, true)
+    }
+    /// Dispatch a press directly to a bound child widget without coordinate hit-testing.
+    /// Returns `(clicked_button, exit, handled)`.
+    pub fn press_child(
+        &mut self,
+        atlas: &HudAtlas,
+        tag: u64,
+        mapped_cursor: (f32, f32),
+    ) -> (bool, Option<Exit>, bool) {
+        if self.confirm {
+            return match tag {
+                0 => (true, Some(Exit::Discard), true),
+                1 => {
+                    self.confirm = false;
+                    (true, None, true)
+                }
+                _ => (false, None, false),
+            };
+        }
+        let kind = tag >> 32;
+        let idx = (tag & 0xffff_ffff) as usize;
+        match kind {
+            6 => match idx {
+                0 => {
+                    if !self.invalid() {
+                        (true, Some(Exit::Apply(self.changes())), true)
+                    } else {
+                        (false, None, false)
+                    }
+                }
+                1 => (true, self.close(), true),
+                _ => (false, None, false),
+            },
+            5 => {
+                self.unfocus();
+                self.search.focused = true;
+                self.search.reset_blink();
+                self.search.click(atlas, mapped_cursor.0, false, false);
+                (false, None, true)
+            }
+            3 | 4 => {
+                let rows = self.rows();
+                let Some(Row::Rule(name)) = rows.get(idx) else {
+                    return (false, None, false);
+                };
+                let Some(r) = self.values.rule(name).cloned() else {
+                    return (false, None, false);
+                };
+                match (kind, &r.default) {
+                    (3, Value::Bool(_)) => {
+                        self.unfocus();
+                        let on = matches!(self.values.get(&r.name), Some(Value::Bool(true)));
+                        self.values.set(&r.name, Value::Bool(!on));
+                        (true, None, true)
+                    }
+                    (4, Value::Int(_)) => {
+                        self.unfocus();
+                        if let Some(b) = self.number(&r.name) {
+                            b.focused = true;
+                            b.reset_blink();
+                            b.click(atlas, mapped_cursor.0, false, false);
+                            (false, None, true)
+                        } else {
+                            (false, None, false)
+                        }
+                    }
+                    _ => (false, None, false),
+                }
+            }
+            _ => (false, None, false),
+        }
     }
     fn unfocus(&mut self) {
         self.search.focused = false;
@@ -562,22 +653,22 @@ impl RulesScreen {
                             };
                             let label = Text::translate(key, &[]);
                             let value = matches!(self.values.get(&r.name), Some(Value::Bool(true)));
-                            ui::button_as(
-                                batch,
-                                atlas,
-                                x,
-                                cy,
-                                44.0,
-                                20.0,
-                                &label,
-                                true,
-                                hover,
-                                |rect| {
-                                    bool_narration(&r, value, rect)
-                                        .key(crate::widgets::key_of(&("game_rules", r.name)))
-                                        .child_of(list, i)
-                                },
-                            );
+                            crate::widgets::with_native_action((3u64 << 32) | (i as u64), || {
+                                ui::button_as(
+                                    batch,
+                                    atlas,
+                                    [x, cy, 44.0, 20.0],
+                                    &label,
+                                    true,
+                                    hover,
+                                    None,
+                                    |rect| {
+                                        bool_narration(&r, value, rect)
+                                            .key(crate::widgets::key_of(&("game_rules", r.name)))
+                                            .child_of(list, i)
+                                    },
+                                );
+                            });
                         }
                         Value::Int(_) => {
                             if let Some(b) = self.number(&r.name) {
@@ -592,7 +683,10 @@ impl RulesScreen {
                                         narration(&r)
                                     );
                                 }
-                                b.draw(batch, atlas, None);
+                                crate::widgets::with_native_action(
+                                    (4u64 << 32) | (i as u64),
+                                    || b.draw(batch, atlas, None),
+                                );
                                 crate::widgets::last_narratable(|n| {
                                     *n = n
                                         .clone()
@@ -633,7 +727,9 @@ impl RulesScreen {
         );
         self.search.x = sx;
         self.search.y = sy;
-        self.search.draw(batch, atlas, None);
+        crate::widgets::with_native_action(5u64 << 32, || {
+            self.search.draw(batch, atlas, None);
+        });
         // The header's search box is added before the list.
         crate::widgets::last_narratable_at(0, |_| {});
         if self.search.value.is_empty() && !self.search.focused {
@@ -647,20 +743,16 @@ impl RulesScreen {
             batch.text_styled(atlas, &hint, hx, hy, u32::MAX, true);
         }
         let invalid = self.invalid();
-        for ((bx, by), (key, active)) in footer(w, h)
+        for (idx, ((bx, by), (key, active))) in footer(w, h)
             .into_iter()
             .zip([("gui.done", !invalid), ("gui.cancel", true)])
+            .enumerate()
         {
             let hover = active && ui::hovered(cursor, bx, by, 150.0, 20.0);
             let label = Text::translate(key, &[]);
-            let action = if key == "gui.done" {
-                crate::widgets::Action::Done
-            } else {
-                crate::widgets::Action::Cancel
-            };
-            ui::action_button(
-                batch, atlas, action, bx, by, 150.0, 20.0, &label, active, hover,
-            );
+            crate::widgets::with_native_action((6u64 << 32) | (idx as u64), || {
+                ui::button(batch, atlas, bx, by, 150.0, 20.0, &label, active, hover);
+            });
         }
         // The hovered rule's tooltip: its id, description and default.
         if let Some(Row::Rule(id)) = hovered.map(|i| &rows[i]) {

@@ -103,13 +103,15 @@ const HIDDEN: [&str; 13] = [
 
 /// Names Iris 1.11.7's custom uniforms see (our probe of #8995) that the game doesn't give yet:
 /// such a name alone reads 0, and the expression keeps the rest.
-const NOT_GIVEN_YET: [&str; 2] = ["currentRenderedItemId", "lightningBoltPosition"];
+const NOT_GIVEN_YET: [&str; 1] = ["currentRenderedItemId"];
 
 /// The `int` built-ins of Iris 1.11.7's custom uniforms (an int vector for `eyeBrightness`,
 /// `eyeBrightnessSmooth` and the `...PositionInt`s). Our probe packs of #9126 wrote each name
 /// alone into an `int`, a `float` and a `bool` uniform: Iris kept these in `int` and `float`.
-const INT_NAMES: [&str; 21] = [
+/// `bossBattle` was not probed: it is here because spec 5.2 gives it as an `int`.
+const INT_NAMES: [&str; 22] = [
     "bedrockLevel",
+    "bossBattle",
     "biome",
     "biome_category",
     "biome_precipitation",
@@ -132,9 +134,12 @@ const INT_NAMES: [&str; 21] = [
     "worldTime",
 ];
 
-/// The `bool` built-ins (the same probes: Iris kept these only in `bool`). Every other built-in
-/// is a float there, kept only in `float`.
-const BOOL_NAMES: [&str; 16] = [
+/// The `bool` built-ins (the same probes: Iris kept these only in `bool`), with the player
+/// booleans only custom uniforms read (spec 3.4: `is_alive`, `is_child`, `is_glowing`,
+/// `is_in_lava`, `is_in_water`, `is_ridden`, `is_riding`, `is_wet`). Those eight were not
+/// probed: they are bool like the six that were, by inference (decision D-2,
+/// `docs/cleanroom/decisions.md`). Every other built-in is a float there, kept only in `float`.
+const BOOL_NAMES: [&str; 24] = [
     "feetInWater",
     "firstPersonCamera",
     "hasCeiling",
@@ -145,12 +150,20 @@ const BOOL_NAMES: [&str; 16] = [
     "isRiding",
     "isRightHanded",
     "isSpectator",
+    "is_alive",
     "is_burning",
+    "is_child",
+    "is_glowing",
     "is_hurt",
+    "is_in_lava",
+    "is_in_water",
     "is_invisible",
     "is_on_ground",
+    "is_ridden",
+    "is_riding",
     "is_sneaking",
     "is_sprinting",
+    "is_wet",
 ];
 
 /// The functions of Iris 1.11.7's custom uniforms that give a float whatever numbers they take
@@ -389,8 +402,6 @@ impl Custom {
             match builtin(n) {
                 _ if n == "pi" => Ty::Float,
                 _ if self.constants.contains_key(n) || n.starts_with("BIOME_") => Ty::Int,
-                // The game doesn't give `lightningBoltPosition` yet: its size is unknown.
-                None if n == "lightningBoltPosition" => Ty::Any,
                 None | Some(Val { n: 1, .. }) if int => Ty::Int,
                 None | Some(Val { n: 1, .. }) if BOOL_NAMES.contains(&n) => Ty::Bool,
                 None | Some(Val { n: 1, .. }) => Ty::Float,
@@ -591,12 +602,27 @@ impl Custom {
 struct Parser<'a> {
     tokens: Vec<String>,
     at: usize,
+    depth: usize,
     calls: &'a mut usize,
 }
 
 const OPERATORS: [&str; 18] = [
     "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", "(", ")", ",", ".",
 ];
+
+const MAX_EXPR_DEPTH: usize = naga::front::glsl::MAX_RECURSION_DEPTH as usize;
+
+fn nesting_error() -> String {
+    format!("expression nesting exceeds {MAX_EXPR_DEPTH} levels")
+}
+
+fn check_depth(depth: usize) -> Result<usize, String> {
+    if depth > MAX_EXPR_DEPTH {
+        Err(nesting_error())
+    } else {
+        Ok(depth)
+    }
+}
 
 impl<'a> Parser<'a> {
     fn new(text: &str, calls: &'a mut usize) -> Self {
@@ -641,8 +667,19 @@ impl<'a> Parser<'a> {
         Parser {
             tokens,
             at: 0,
+            depth: 0,
             calls,
         }
+    }
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err(nesting_error());
+        }
+        let out = f(self);
+        self.depth -= 1;
+        out
     }
     fn peek(&self) -> Option<&str> {
         self.tokens.get(self.at).map(String::as_str)
@@ -653,14 +690,17 @@ impl<'a> Parser<'a> {
         hit
     }
     fn expr_all(&mut self) -> Result<Expr, String> {
-        let e = self.binary(0)?;
+        let (e, _) = self.binary(0)?;
         match self.peek() {
             None => Ok(e),
             Some(t) => Err(format!("unexpected `{t}`")),
         }
     }
     /// Precedence levels from the loosest: `||`, `&&`, equality, relations, sums, products.
-    fn binary(&mut self, level: usize) -> Result<Expr, String> {
+    /// Returns the parsed expression and its AST height, both bounded by
+    /// `MAX_EXPR_DEPTH` so later recursive walkers (`names_in`, `ty`, `value`,
+    /// `Drop`) stay within the same depth.
+    fn binary(&mut self, level: usize) -> Result<(Expr, usize), String> {
         const LEVELS: [&[&str]; 6] = [
             &["||"],
             &["&&"],
@@ -672,36 +712,39 @@ impl<'a> Parser<'a> {
         if level == LEVELS.len() {
             return self.unary();
         }
-        let mut left = self.binary(level + 1)?;
+        let (mut left, mut left_h) = self.binary(level + 1)?;
         while let Some(op) = self
             .peek()
             .and_then(|t| LEVELS[level].iter().find(|o| **o == t))
         {
             self.at += 1;
-            let right = self.binary(level + 1)?;
+            let (right, right_h) = self.binary(level + 1)?;
+            left_h = check_depth(left_h.max(right_h) + 1)?;
             left = Expr::Bin(op, Box::new(left), Box::new(right));
         }
-        Ok(left)
+        Ok((left, left_h))
     }
-    fn unary(&mut self) -> Result<Expr, String> {
+    fn unary(&mut self) -> Result<(Expr, usize), String> {
         if self.eat("-") {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            let (inner, h) = self.enter(Self::unary)?;
+            return Ok((Expr::Neg(Box::new(inner)), check_depth(h + 1)?));
         }
         if self.eat("!") {
-            return Ok(Expr::Not(Box::new(self.unary()?)));
+            let (inner, h) = self.enter(Self::unary)?;
+            return Ok((Expr::Not(Box::new(inner)), check_depth(h + 1)?));
         }
         self.eat("+");
         self.primary()
     }
-    fn primary(&mut self) -> Result<Expr, String> {
+    fn primary(&mut self) -> Result<(Expr, usize), String> {
         let Some(t) = self.peek().map(str::to_owned) else {
             return Err("the expression ends early".into());
         };
         self.at += 1;
         if t == "(" {
-            let e = self.binary(0)?;
+            let (e, h) = self.enter(|p| p.binary(0))?;
             return if self.eat(")") {
-                Ok(e)
+                Ok((e, h))
             } else {
                 Err("missing `)`".into())
             };
@@ -710,7 +753,7 @@ impl<'a> Parser<'a> {
             return t
                 .trim_end_matches(['f', 'F'])
                 .parse()
-                .map(|x| Expr::Num(x, t.contains(['.', 'e', 'E', 'f', 'F'])))
+                .map(|x| (Expr::Num(x, t.contains(['.', 'e', 'E', 'f', 'F'])), 0))
                 .map_err(|_| format!("bad number `{t}`"));
         }
         if !is_name(&t) {
@@ -718,9 +761,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat("(") {
             let mut args = Vec::new();
+            let mut arg_h = 0usize;
             if !self.eat(")") {
                 loop {
-                    args.push(self.binary(0)?);
+                    let (arg, h) = self.enter(|p| p.binary(0))?;
+                    arg_h = arg_h.max(h);
+                    args.push(arg);
                     if self.eat(")") {
                         break;
                     }
@@ -733,7 +779,12 @@ impl<'a> Parser<'a> {
                 smooth_arguments(&args)?;
             }
             *self.calls += 1;
-            return Ok(Expr::Call(t, args, *self.calls));
+            let h = if args.is_empty() {
+                0
+            } else {
+                check_depth(arg_h + 1)?
+            };
+            return Ok((Expr::Call(t, args, *self.calls), h));
         }
         let component = if self.eat(".") {
             let c = self.peek().map(str::to_owned).ok_or("nothing after `.`")?;
@@ -755,7 +806,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Expr::Name(t, component))
+        Ok((Expr::Name(t, component), 0))
     }
 }
 
@@ -804,7 +855,7 @@ fn smooth_arguments(args: &[Expr]) -> Result<(), String> {
 /// - A matrix counts only through a component (`m.0.1`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ty {
-    /// A name whose type we don't know (`lightningBoltPosition`): it fits anything.
+    /// No type yet: what a list of no values gives (`same`, `numbers`); it fits anything.
     Any,
     Int,
     Float,
@@ -1387,21 +1438,28 @@ mod tests {
              uniform.float.u8 = v1 + 1.0\n\
              uniform.float.u9 = frameTime * 0.0 + 2.0\n\
              uniform.vec3.w = vec3(skyColor.r, entityColor.a, blockEntityId) * 0.0 + 2.0\n\
-             uniform.float.r = currentRenderedItemId * 0.0 + lightningBoltPosition.x + 2.0\n",
+             uniform.float.r = currentRenderedItemId * 0.0 + lightningBoltPosition.x + 2.0\n\
+             uniform.vec4.bolt = lightningBoltPosition\n\
+             uniform.vec3.bolt3 = lightningBoltPosition\n",
         );
-        // The game gives every name here but `notAName`, `currentRenderedItemId` and
-        // `lightningBoltPosition`, as Sunrise's frame uniforms do.
+        // The game gives every name here but `notAName` and `currentRenderedItemId`, as
+        // Sunrise's frame uniforms do; `lightningBoltPosition` is a vec4, so `bolt3` reads 0.
         let builtin = |n: &str| match n {
-            "notAName" | "currentRenderedItemId" | "lightningBoltPosition" => None,
+            "notAName" | "currentRenderedItemId" => None,
             "fogColor" | "skyColor" => Some(Val::vector(&[0.5, 0.6, 0.7])),
             "entityColor" => Some(Val::vector(&[0.0; 4])),
+            "lightningBoltPosition" => Some(Val::vector(&[3.5, -1.0, 4.0, 1.0])),
             _ => Some(Val::scalar(1.0)),
         };
-        let x: Vec<f64> = c.eval(0.016, &builtin).iter().map(|v| v.v[0]).collect();
+        let values = c.eval(0.016, &builtin);
+        assert_eq!(values[12].v[..4], [3.5, -1.0, 4.0, 1.0]);
+        let x: Vec<f64> = values.iter().map(|v| v.v[0]).collect();
         // `w` reads 0 as well: `vec3 * 0.0` joins a vector and a scalar (#9086).
         assert_eq!(
             x,
-            [2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 6.0, 2.0, 0.0, 2.0]
+            [
+                2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 6.0, 2.0, 0.0, 5.5, 3.5, 0.0
+            ]
         );
         assert_eq!(c.notes.len(), 10, "{:?}", c.notes);
         // The same on later frames, with no new notes.
@@ -1643,5 +1701,84 @@ mod tests {
             .map(|n| n[1..].split('`').next().unwrap())
             .collect();
         assert_eq!(noted, warned);
+    }
+
+    #[test]
+    fn deeply_nested_custom_expression_is_refused_with_key_note() {
+        let over = MAX_EXPR_DEPTH + 1;
+        // Interleaved unary and parentheses: neither category alone exceeds `MAX_EXPR_DEPTH`,
+        // but together their live frames exceed the bound.
+        let mixed_pairs = MAX_EXPR_DEPTH / 2 + 1;
+        // Left-skewed parens + short binary additions: neither parens nor any single chain
+        // exceeds `MAX_EXPR_DEPTH`, but the constructed `Expr::Bin` tree height does.
+        let skewed_levels = 50;
+        let skewed_adds = 5;
+        let text = format!(
+            "uniform.float.deep = {}1.0{}\n\
+             uniform.float.chain = 1.0{}\n\
+             uniform.float.mixed = {}1.0{}\n\
+             uniform.float.calls = {}1.0{}\n\
+             uniform.float.skewed = {}1.0{}\n",
+            "(".repeat(over),
+            ")".repeat(over),
+            "+1.0".repeat(over),
+            "-(".repeat(mixed_pairs),
+            ")".repeat(mixed_pairs),
+            "min(1.0, ".repeat(over),
+            ")".repeat(over),
+            "(".repeat(skewed_levels),
+            format!("){}", "+1.0".repeat(skewed_adds)).repeat(skewed_levels),
+        );
+        let parsed = custom(&text);
+        assert_eq!(parsed.uniforms().count(), 0);
+        assert_eq!(parsed.notes.len(), 5, "{:?}", parsed.notes);
+        for (note, key) in parsed.notes.iter().zip([
+            "uniform.float.deep: ",
+            "uniform.float.chain: ",
+            "uniform.float.mixed: ",
+            "uniform.float.calls: ",
+            "uniform.float.skewed: ",
+        ]) {
+            assert!(
+                note.starts_with(key) && note.contains("expression nesting exceeds"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_expression_at_nesting_limit_parses_and_evaluates_on_shader_pack_stack() {
+        // Matches `sunrise_threads::GAME_THREAD_STACK_BYTES` (8 MiB).
+        const SHADER_PACK_STACK_BYTES: usize = 8 * 1024 * 1024;
+        let handle = std::thread::Builder::new()
+            .stack_size(SHADER_PACK_STACK_BYTES)
+            .spawn(|| {
+                let depth = MAX_EXPR_DEPTH;
+                let mixed_pairs = depth / 2;
+                let broad_branches = depth + 50;
+                let text = format!(
+                    "uniform.float.parens = {}42.0{}\n\
+                     uniform.float.mixed = {}42.0{}\n\
+                     uniform.float.calls = {}42.0{}\n\
+                     uniform.float.broad = if({}42.0)\n",
+                    "(".repeat(depth),
+                    ")".repeat(depth),
+                    "-(".repeat(mixed_pairs),
+                    ")".repeat(mixed_pairs),
+                    "min(100.0, ".repeat(depth),
+                    ")".repeat(depth),
+                    "1 > 2, 0.0, ".repeat(broad_branches),
+                );
+                let mut parsed = custom(&text);
+                assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
+                let values = parsed.eval(0.016, &|_| None);
+                assert_eq!(values[0].v[0], 42.0);
+                // Even number of negations preserves 42.0.
+                assert_eq!(values[1].v[0], 42.0);
+                assert_eq!(values[2].v[0], 42.0);
+                assert_eq!(values[3].v[0], 42.0);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

@@ -1,6 +1,6 @@
-//! A project page's rules (docs/design/registry-v2.md): its categories, tags,
-//! description and images. Shared by the registry's CI ([`super::registry`]),
-//! the submission service and the index's readers.
+//! A project page's rules: its categories, tags,
+//! description and images. Shared by the registry's CI ([`super::registry`])
+//! and the index's readers.
 use super::Kind;
 
 /// At most this many categories, at least one ([`check_required`]).
@@ -120,7 +120,7 @@ pub fn categories(kind: &Kind) -> &'static [&'static str] {
         Kind::Mod | Kind::NativeMod | Kind::DataPack => MODS,
         Kind::Modpack => MODPACKS,
         Kind::ResourcePack => RESOURCE_PACKS,
-        Kind::Shader | Kind::ShaderPack => SHADERS,
+        Kind::ShaderPack => SHADERS,
         Kind::Other(_) => &[],
     }
 }
@@ -236,15 +236,25 @@ pub fn check_required(
         errors.push(format!("pick 1 to {MAX_CATEGORIES} categories"));
     }
     errors.extend(check_icon_path(id, icon));
-    for s in screenshots
-        .iter()
-        .filter(|s| !s.starts_with("screenshots/"))
-    {
-        errors.push(format!(
-            "screenshot {s:?} must be kept in the registry, screenshots/<id>/"
-        ));
-    }
+    errors.extend(check_screenshot_paths(id, screenshots));
     errors
+}
+
+/// A page's screenshots are always local to the project in the registry checkout.
+pub(super) fn check_screenshot_paths<'a>(
+    id: &str,
+    screenshots: &'a [String],
+) -> impl Iterator<Item = String> + use<'a> {
+    let folder = format!("screenshots/{id}/");
+    screenshots.iter().filter_map(move |s| {
+        if s.strip_prefix(&folder).is_some_and(super::plain_name) {
+            None
+        } else {
+            Some(format!(
+                "screenshot {s:?} must be kept in the registry as {folder}<name>"
+            ))
+        }
+    })
 }
 
 /// An image's format.
@@ -358,7 +368,7 @@ mod tests {
         // A shader category on a mod, a repeat, and one too many.
         let wrong = check(&Kind::Mod, "", &strings(&["bloom"]), &[]);
         assert!(wrong[0].contains("not a category of a mod"), "{wrong:?}");
-        let twice = check(&Kind::Shader, "", &strings(&["pbr", "pbr"]), &[]);
+        let twice = check(&Kind::ShaderPack, "", &strings(&["pbr", "pbr"]), &[]);
         assert_eq!(twice, ["category \"pbr\" is listed twice"]);
         let many = check(
             &Kind::Mod,

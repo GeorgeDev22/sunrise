@@ -26,11 +26,6 @@ to run).
   python3 tools/test_wire_stream_parity.py                      # the DEFAULT set
   python3 tools/test_wire_stream_parity.py --scenarios all      # every scenario
   python3 tools/test_wire_stream_parity.py --scenarios walk,bow --keep
-  python3 tools/test_wire_stream_parity.py --clients sunrise,sunrise-legacy   # Legacy (1.8.9) combat feel
-
-The second form plays the same scenarios with two Sunrise clients, the second set to the Legacy combat feel with
-every combat extra on (sunrise-extras.txt: `LEGACY_EXTRAS`), and compares their streams the same way: the feel
-changes what the player sees and hears, never what the client sends.
 
 Switches, in the environment: WIRE_STREAM_GRIM=DIR (Paper with Grim; WIRE_STREAM_VIA=VERSION an older Paper with
 ViaVersion), WIRE_STREAM_LATENCY=MS[~J] (a slow or changing connection), WIRE_STREAM_SERVER_TPS=N,
@@ -57,13 +52,11 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-import net_capture  # noqa: E402
-import test_rust_parity as base  # noqa: E402
-import wire_stream  # noqa: E402
-from server_pack_e2e import Game  # noqa: E402
-from test_dedicated_server_parity import Server, free_port  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, net_capture, test_rust_parity as base, wire_stream
+from tools.server_pack_e2e import Game
+from tools.test_dedicated_server_parity import Server, free_port  # noqa: E402
 
 PLAYER = 'Steve'
 PROPERTIES = {
@@ -103,11 +96,8 @@ TARGET = ('summon minecraft:husk {x} {y} {z} {{NoAI:1b,Silent:1b,PersistenceRequ
 PRELUDE = 10
 # Client ticks between a reset's last teleport and the scenario: the player lands and stands still.
 SETTLE = 40
-# The Legacy client's sunrise-extras.txt (crates/sunrise-client-render/src/pvp.rs): the 1.8.9 feel, its
-# indicator and sounds.
-LEGACY_EXTRAS = 'combatFeel:legacy\ncombatIndicator:true\ncombatSounds:true\n'
 # The clients --clients may name: the first is the reference, the second must send what it sends.
-CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise', 'sunrise-legacy': 'Sunrise Legacy'}
+CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise'}
 
 
 def taps(key, ticks):
@@ -1544,7 +1534,7 @@ class VanillaClient:
     """The vanilla 26.3 client, VanillaTickScript as its main class, joined to `address`."""
 
     def __init__(self, address, work, log):
-        import vanilla_client
+        from tools import vanilla_client
         classes = work / 'classes'
         classes.mkdir(parents=True)
         jars = os.pathsep.join(map(str, vanilla_client.classpath()))
@@ -1908,7 +1898,7 @@ def run(args, out):
                     # WIRE_STREAM_EXTRAS=key:value,...: the Sunrise client's sunrise-extras.txt.
                     extras = os.environ.get('WIRE_STREAM_EXTRAS', '').replace(',', '\n') or None
                     client = SunriseClient(Path(args.bin).resolve(), resources, work / who, f'127.0.0.1:{listen}',
-                                           scripts, LEGACY_EXTRAS if who == 'sunrise-legacy' else extras)
+                                           scripts, extras)
                 else:
                     client = VanillaClient(f'127.0.0.1:{listen}', work / 'vanilla', out / 'vanilla-client.log')
                     if not client.ready.wait(900):
@@ -2113,8 +2103,8 @@ def main():
                         help='compare Sunrise as it played against the live server, not the replay of vanilla\'s '
                              'server stream')
     parser.add_argument('--clients', default='vanilla,sunrise', type=lambda s: s.split(','),
-                        help='the reference client and the one compared with it, of vanilla, sunrise and '
-                             'sunrise-legacy; one alone is only captured (a loaded machine whose vanilla client fails '
+                        help='the reference client and the one compared with it, of vanilla and sunrise; '
+                             'one alone is only captured (a loaded machine whose vanilla client fails '
                              'to log in: rerun sunrise alone, copy an earlier vanilla.jsonl into --out, then '
                              '--compare-only)')
     parser.add_argument('--compare-only', action='store_true', help='compare the captures already in --out')
