@@ -5745,6 +5745,7 @@ mod tests {
             pings: Arc::default(),
             serial: next_serial(),
             payload_output: std::sync::OnceLock::new(),
+            memory: false,
         };
         let (thread_writer, thread_configuring, thread_recorder, thread_cookies) = (
             session.writer.clone(),
