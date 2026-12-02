@@ -12,12 +12,6 @@ fn shulker_position([x, y, z]: [f64; 3]) -> [f64; 3] {
     [x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5]
 }
 
-// Shulker.setPos centres the non-passenger on its block, including when
-// snapTo reapplies the position after recording the raw packet pose as old.
-fn shulker_position([x, y, z]: [f64; 3]) -> [f64; 3] {
-    [x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5]
-}
-
 pub fn main() {
     let args: Vec<String> = crate::args().collect();
     let input = std::fs::read_to_string(&args[1]).expect("input");
