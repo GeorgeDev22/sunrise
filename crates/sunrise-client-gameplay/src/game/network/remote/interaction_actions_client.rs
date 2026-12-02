@@ -1,5 +1,4 @@
 use super::*;
-use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_gameplay_common::game::remote::dry_level::DryLevelGameExt1 as _;
 
@@ -383,35 +382,17 @@ impl crate::game::ClientGame<'_> {
     /// `EntityAnchorArgument.Anchor.apply` on `ClientLevel.getEntity(id)`,
     /// where this client's copy of it is now. None when it has no such entity.
     pub fn look_at_anchor(&self, id: i32, eyes: bool) -> Option<[f64; 3]> {
-        let target = self.client_level_entity(id);
-        let (mut at, eye_height) = match target {
-            Some(target) => {
-                let at = self.client_target_position(target)?;
-                // `Entity.getEyeY` adds the type's own float eye height, not
-                // a subtraction of two positions that lose bits.
-                let eye = if let Target::Mob(mob) = target {
-                    self.common
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == mob)
-                        .map_or(0.0, |m| m.eye_height())
-                } else {
-                    self.target_eye_height(target)
-                };
-                (at, eye)
+        if let Some(target) = self.client_level_entity(id) {
+            let mut at = self.client_target_position(target)?;
+            if eyes {
+                at[1] += self.target_eye_height(target);
             }
-            None => {
-                let remote = self.client.remote.as_ref()?;
-                let (kind, row) = remote.tracked_entity(id)?;
-                // A hook or another family with a live copy moves between
-                // packets; only a family with no copy keeps its row.
-                let at = self.look_at_live_copy(id).unwrap_or(row);
-                (at, self.common.type_eye_height(kind))
-            }
-        };
+            return Some(at);
+        }
+        let (kind, row) = self.client.remote.as_ref()?.tracked_entity(id)?;
+        let mut at = self.look_at_live_copy(id).unwrap_or(row);
         if eyes {
-            at[1] += eye_height;
+            at[1] += self.common.type_eye_height(kind);
         }
         Some(at)
     }

@@ -31,7 +31,7 @@ fn turn_away(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
     let player = game.common.player.as_mut().unwrap();
     (player.yaw, player.head_yaw) = (45.0, 45.0);
     let model = game.client.player_model.as_mut().unwrap();
-    (model.head_pitch, model.previous_head_pitch) = (20.0, 20.0);
+    (model.head_pitch, model.previous_head_pitch) = (20.0, -30.0);
 }
 
 fn add(
@@ -132,14 +132,22 @@ fn look_at_aims_at_the_clients_live_copy_and_snaps_every_old_angle() {
             (0xc30e2002, 0x3f273b6b)
         );
 
-        // A thrown splash potion and an eye of ender move on the client between
-        // packets as well: each moved to the hook's live position, its row left
-        // at the packet's, aims the same as the hook's feet.
-        add(game, 42, "minecraft:splash_potion", [4.5, 64.0, 0.5], 0);
-        assert!(game.move_remote_thrown_for_test(42, Vec3::new(2.25, 65.375, -1.75)));
+        // Projectile copies move between packets while their tracking rows retain the last pose.
+        let at = Vec3::new(2.25, 65.375, -1.75);
+        for (id, kind) in [
+            (42, "minecraft:splash_potion"),
+            (44, "minecraft:experience_bottle"),
+        ] {
+            add(game, id, kind, [4.5, 64.0, 0.5], 0);
+            assert!(game.move_remote_thrown_for_test(id as u32, at));
+        }
         add(game, 43, "minecraft:eye_of_ender", [4.5, 64.0, 0.5], 0);
-        assert!(game.common.end.move_remote_eye(43, [2.25, 65.375, -1.75]));
-        for (id, label) in [(42, "the potion's live feet"), (43, "the eye's live feet")] {
+        assert!(game.common.end.move_remote_eye(43, [at.x, at.y, at.z]));
+        for (id, label) in [
+            (42, "potion"),
+            (43, "eye of ender"),
+            (44, "experience bottle"),
+        ] {
             assert_eq!(
                 game.client
                     .remote
@@ -164,8 +172,16 @@ fn look_at_aims_at_the_clients_live_copy_and_snaps_every_old_angle() {
             (0x41edf580, 0xc0ac531e)
         );
 
+        let (_, level_pitch) = look_at(game, [0.5, 64.0 + f64::from(1.62_f32), 4.0], None);
+        assert_eq!(level_pitch, (-0.0_f32).to_bits());
+
         // A mob's eyes: getEyeY's own 1.445F at a y a position subtraction would not round-trip.
         add(game, 41, "minecraft:creeper", [3.0, 64.1, 2.0], 0);
+        use sunrise_gameplay_common::game::commands_common::Target;
+        assert_eq!(
+            game.target_eye_height(Target::Mob(41)).to_bits(),
+            f64::from(1.445_f32).to_bits()
+        );
         let eyes = game.look_at_anchor(41, true).unwrap();
         assert_eq!(
             eyes.map(f64::to_bits),
