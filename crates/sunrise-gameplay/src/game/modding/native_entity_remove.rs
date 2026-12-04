@@ -29,8 +29,15 @@ impl crate::game::ServerGame<'_> {
     /// `discard`, or `Killed`, which also runs a mob's effects that act on
     /// removal (Oozing's slimes, Weaving's cobwebs, Wind Charged's burst),
     /// still with no death and no loot. False for a player, a dragon part, or a stale
-    /// handle.
+    /// handle. An entity of a parked level is removed in that level, entered for the removal as
+    /// `kill_target` enters it; false inside a transaction, which journals the level in place.
     pub fn entity_remove(&mut self, entity: EntityRef, reason: RemovalReason) -> bool {
+        if let Some(t) = self.parked_entity_target(entity) {
+            return self.common.transactions.is_empty()
+                && self
+                    .in_target_level(t, |game| game.entity_remove(entity, reason))
+                    .unwrap_or(false);
+        }
         let killed = reason == RemovalReason::Killed;
         match self.native_entity_target(entity) {
             // A part leaves the level with its dragon, never alone.
