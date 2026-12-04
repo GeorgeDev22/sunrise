@@ -40,16 +40,14 @@ impl ClientGame<'_> {
         let Some((lines, finished)) = self.client.tick_script.advance() else {
             return;
         };
-        // A tick's clicks go to the menu together, as a screen's drag does at its release (one
-        // menu session, so a quick craft keeps its state from start to end).
+        // One menu session per tick, so a quick craft keeps its state from start to end.
         let mut clicks = Vec::new();
         for line in lines {
             if let Some(click) = sunrise_client_gameplay::tick_script::click(&line) {
                 clicks.extend(click);
                 continue;
             }
-            // Any other line acts after the clicks before it, in the script's order (a beacon's
-            // payment click goes before its confirm).
+            // A beacon's payment click goes before its confirm.
             self.tick_script_clicks(&mut clicks);
             if !self.tick_script_line(&line) {
                 self.replay_line(&line, event_loop);
@@ -64,35 +62,41 @@ impl ClientGame<'_> {
 }
 
 impl ClientGame<'_> {
-    /// `click-slot` lines without a renderer: sunrise-ctl's version clicks where the slot is
-    /// drawn, and `--headless` draws nothing. The vanilla driver clicks the menu itself
-    /// (`MultiPlayerGameMode.handleContainerInput`), and so does this, with the tick's clicks in
-    /// one batch. -999 is outside the menu.
+    /// `click-slot` lines without a renderer, where sunrise-ctl's version needs the slot drawn.
+    /// The script's slots are the menu's own (-999 outside it), which `remote_menu_ops` takes as
+    /// game slots, so they are mapped first; one batch per tick.
     fn tick_script_clicks(&mut self, clicks: &mut Vec<(i16, i32, sunrise_sim::menu::Input)>) {
         if clicks.is_empty() {
             return;
         }
-        let ops: Vec<_> = clicks
-            .drain(..)
-            .map(|(slot, button, input)| (usize::try_from(slot).ok(), button, input))
-            .collect();
+        let menu = self.remote_menu().1;
+        let mut ops = Vec::with_capacity(clicks.len());
+        for (slot, button, input) in clicks.drain(..) {
+            let internal = if slot < 0 {
+                None
+            } else if let Some(internal) =
+                sunrise_gameplay_common::game::inventory_screen_slot(&menu, i32::from(slot))
+            {
+                Some(internal)
+            } else {
+                log::warn!("Sunrise: tick script clicks slot {slot}, which {menu} has not");
+                return;
+            };
+            ops.push((internal, button, input));
+        }
         self.remote_menu_ops(&ops);
     }
 
     /// The script's own lines, which a player does on a screen sunrise-ctl can't reach
     /// headless. False for a line sunrise-ctl plays.
     fn tick_script_line(&mut self, line: &str) -> bool {
-        // `mouse-move DX DY`: the motion a grabbed pointer adds between frames
-        // (MouseHandler.onMove), which the frame turns the view by, not sunrise-ctl's glide (one
-        // at a time), so a move every tick counts.
+        // `mouse-move DX DY`: the raw motion MouseHandler.onMove adds, not sunrise-ctl's glide.
         if let Some((dx, dy)) = sunrise_client_gameplay::tick_script::mouse_move(line) {
             self.client.mouse.add_motion(dx, dy);
             self.client.agent_pointer = true;
             return true;
         }
-        // `menu-button N`: what a station screen does with its button (a stonecutter's recipe, a
-        // loom's pattern): the menu's clickMenuButton, then handleInventoryButtonClick when the
-        // menu took it.
+        // `menu-button N`: clickMenuButton, then handleInventoryButtonClick when the menu took it.
         if let Some(button) = line
             .strip_prefix("menu-button ")
             .and_then(|n| n.trim().parse::<i32>().ok())
@@ -108,8 +112,7 @@ impl ClientGame<'_> {
             }
             return true;
         }
-        // `select-trade N`: a merchant's offer button, only on a merchant's screen, as the vanilla
-        // driver presses a MerchantScreen's button.
+        // `select-trade N`: a MerchantScreen offer button, only with a merchant open.
         if let Some(n) = line
             .strip_prefix("select-trade ")
             .and_then(|n| n.trim().parse::<usize>().ok())
@@ -147,9 +150,7 @@ impl ClientGame<'_> {
                 self.open_stats();
                 true
             }
-            // The open screen's own close, as the vanilla driver's `screen.onClose()` (a sign
-            // editor sends its text, a container its close), and nothing with no screen open.
-            // sunrise-ctl's `close` sends a container close whatever is open.
+            // The open screen's `onClose()`; sunrise-ctl's `close` sends a container close whatever is open.
             "close" => {
                 self.close_screen();
                 true
