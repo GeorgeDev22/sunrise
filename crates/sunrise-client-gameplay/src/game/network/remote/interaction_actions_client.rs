@@ -1,4 +1,5 @@
 use super::*;
+use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_gameplay_common::game::remote::dry_level::DryLevelGameExt1 as _;
 
@@ -367,25 +368,36 @@ impl crate::game::ClientGame<'_> {
             .and_then(|e| self.look_at_anchor(e.id, e.anchor == EYES))
             .unwrap_or(p.target);
         let (yaw, pitch) = look_at_rotation(from, to);
-        // Entity.lookAt: the head and `yRotO`/`xRotO` take the new angles
-        // too, so neither the view nor the model eases into the turn.
+        // Entity.setYRot/setXRot keep the old angle when the packet's is not finite.
+        let yaw = if yaw.is_finite() {
+            yaw
+        } else {
+            self.common.yaw
+        };
+        let pitch = if pitch.is_finite() {
+            pitch
+        } else {
+            self.common.pitch
+        };
+        // Entity.lookAt and LivingEntity.lookAt snap every angle at once.
         (self.common.yaw, self.common.pitch) = (yaw, pitch);
         self.client.rope_rot_old = (yaw, pitch);
         if let Some(player) = self.common.player.as_mut() {
-            player.yaw = yaw;
-            player.head_yaw = yaw;
+            (player.yaw, player.head_yaw) = (yaw, yaw);
         }
-        self.snap_player_model_pitch();
+        if let Some(m) = self.client.player_model.as_mut() {
+            (m.yaw, m.previous_yaw) = (yaw, yaw);
+            (m.head_yaw, m.previous_head_yaw) = (yaw, yaw);
+            (m.body_yaw, m.previous_body_yaw) = (yaw, yaw);
+            (m.head_pitch, m.previous_head_pitch) = (pitch, pitch);
+        }
     }
 
-    /// `ClientboundPlayerLookAtPacket.getPosition`'s entity half:
-    /// `EntityAnchorArgument.Anchor.apply` on `ClientLevel.getEntity(id)`,
-    /// where this client's copy of it is now. None when it has no such entity.
+    /// `ClientboundPlayerLookAtPacket.getPosition`: `Anchor.apply` on `ClientLevel.getEntity(id)`.
     pub fn look_at_anchor(&self, id: i32, eyes: bool) -> Option<[f64; 3]> {
-        if let Some(target) = self.client_level_entity(id) {
-            let mut at = self.client_target_position(target)?;
+        if let Some((mut at, eye)) = self.look_at_client_body(id) {
             if eyes {
-                at[1] += self.target_eye_height(target);
+                at[1] += eye;
             }
             return Some(at);
         }
@@ -397,19 +409,43 @@ impl crate::game::ClientGame<'_> {
         Some(at)
     }
 
-    /// Move a thrown potion or bottle for a fixture: its client copy moves
-    /// between the server's packets.
+    /// `ClientLevel.getEntity(id)` for a body the client holds, and its eye height.
+    fn look_at_client_body(&self, id: i32) -> Option<([f64; 3], f64)> {
+        if self
+            .client
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.entity_id == id)
+        {
+            return Some((
+                self.client_target_position(Target::Player)?,
+                self.target_eye_height(Target::Player),
+            ));
+        }
+        if let Some(target) = self.client_level_entity(id) {
+            return Some((
+                self.client_target_position(target)?,
+                self.target_eye_height(target),
+            ));
+        }
+        // A display keeps its own copy, still easing towards a teleport.
+        let at = self.client.text_displays.0.get(&id)?.position().to_array();
+        Some((at, 0.0))
+    }
+
+    /// Move a thrown potion or bottle for a fixture, as its client copy does between packets.
     #[cfg(any(test, feature = "test-support"))]
     pub fn move_remote_thrown_for_test(&mut self, id: u32, at: Vec3) -> bool {
         crate::game::client_side::potions::move_remote_thrown(&mut self.common.potions, id, at)
     }
 
-    /// Where this client's own copy of an entity nothing in `client_level_entity`
-    /// names here is now: a thrown potion, a bottle, an eye of ender or a
-    /// fishing hook, each moving between packets. None for one it keeps only
-    /// as its tracked row, whose last packet position is then its pose.
+    /// Where the client's own copy of a hook or projectile is now, between packets.
     fn look_at_live_copy(&self, id: i32) -> Option<[f64; 3]> {
         let uid = id as u32;
+        if let Some(hook) = self.common.hook.as_ref().filter(|h| h.id == uid) {
+            let p = hook.position;
+            return Some([p.x, p.y, p.z]);
+        }
         if let Some((_, _, _, p, _)) = self
             .common
             .potions
