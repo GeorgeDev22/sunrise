@@ -266,11 +266,18 @@ class Pipe(threading.Thread):
             wait = due - time.time()
             if wait > 0:
                 time.sleep(wait)
+            elif line is not None:
+                entry = json.loads(line)
+                entry["t"] = round(time.time() - self.session.start, 4)
+                line = json.dumps(entry) + "\n"
             if line is not None:
                 self.session.write(line)
             try:
                 self.dst.sendall(frame)
-            except OSError:
+            except OSError as e:
+                with self.session.lock:
+                    self.session.out.write(json.dumps({"conn": self.session.id, "event": "error",
+                                                       "dir": self.direction, "error": str(e)}) + "\n")
                 return
             if after is not None:
                 after()
