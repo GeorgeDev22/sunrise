@@ -90,3 +90,12 @@ pub fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
         _ => true,
     }
 }
+/// `LivingEntity.isEquippableInSlot` for an item whose `equippable` names `slot`, and
+/// `SulfurCube`'s override: its body takes a swallowable item whatever the `equippable` says.
+/// `allowed` is `Equippable.canBeEquippedBy` for this mob's type.
+pub fn mob_equippable_in_slot(m: &Mob, slot: Slot, item: &str, allowed: bool) -> bool {
+    if slot == Slot::Body && m.species() == Species::SulfurCube {
+        return super::sulfur_cube::swallowable(m, item);
+    }
+    mob_can_use_slot(m, slot) && allowed
+}

@@ -283,9 +283,10 @@ impl ClientGame<'_> {
     /// `Equippable.equipOnTarget` on a client, for the held stack's own `equippable` (a server's
     /// patch may add, replace or remove it) when its `equip_on_interact` is set: SUCCESS when the
     /// mob can wear it in its slot (`isEquippableInSlot`: the slot usable, the type allowed under
-    /// the server's entity type tags), the slot is empty and the mob is alive.
+    /// the server's entity type tags, `SulfurCube`'s own body rule), the slot is empty and the mob
+    /// is alive.
     fn equips_on_interact(&self, i: usize, hand: Hand) -> bool {
-        use sunrise_sim::mobs::equipment_slot::{Slot, mob_can_use_slot, mob_slot_item};
+        use sunrise_sim::mobs::equipment_slot::{Slot, mob_equippable_in_slot, mob_slot_item};
         let Some(m) = self.common.entities.mobs.get(i) else {
             return false;
         };
@@ -303,8 +304,12 @@ impl ClientGame<'_> {
             return false;
         };
         m.alive()
-            && mob_can_use_slot(m, slot)
-            && equippable.allows(m.kind.id.as_str())
+            && mob_equippable_in_slot(
+                m,
+                slot,
+                &stack.map_or("", |s| &*s.item),
+                equippable.allows(m.kind.id.as_str()),
+            )
             && mob_slot_item(m, slot).is_none()
     }
     /// `#minecraft:parrot_poisonous_food`, as the server's item tags have it.
