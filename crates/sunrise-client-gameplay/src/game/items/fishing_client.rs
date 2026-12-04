@@ -12,8 +12,7 @@ use sunrise_protocol::entity_data::Value;
 use sunrise_sim::pose::Pose;
 
 impl crate::game::ClientGame<'_> {
-    /// Move another player's hook for a fixture: its client copy moves
-    /// between the server's packets.
+    /// Move another player's hook for a fixture, as its client copy does between packets.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_remote_hook_position_for_test(&mut self, id: u32, position: Vec3) {
         if let Some(hook) = self.client.remote_hooks.iter_mut().find(|h| h.id() == id) {
