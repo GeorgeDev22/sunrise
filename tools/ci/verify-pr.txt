@@ -1,0 +1,6 @@
+cargo fmt --all -- --check
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client-gameplay --lib -- game::client_side::packs::reload_overlay_deadline_tests:: game::client_side::packs::overlay_gate_tests:: --include-ignored 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. 5 passed; 0 failed'
+cargo test --locked -p sunrise-client-render --lib level_loading::tests::
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- cut_layout::game::client_side::packs::tests:: --include-ignored
+cargo clippy --locked -p sunrise-client-render -p sunrise-client-gameplay -p sunrise-client --lib --tests -- -D warnings
+cargo clippy --locked --target-dir target/server-lint -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
