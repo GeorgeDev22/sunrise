@@ -55,7 +55,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import lab, net_capture, test_rust_parity as base, wire_stream
-from tools.server_pack_e2e import Game
+from tools.server_pack_e2e import Game, write_servers
 from tools.test_dedicated_server_parity import Server, free_port  # noqa: E402
 
 PLAYER = 'Steve'
@@ -1078,17 +1078,16 @@ SCENARIOS = {
         setup=[TARGET.format(x=0.5, y=FLOOR + 1, z=6.5), SWORD], ticks=60,
         steps={0: ['key w down'], 10: ['key space down'], 12: ['key space up'], 20: ['key ctrl down'], 30: ['mouse left click'],
                36: ['key ctrl up'], 45: ['key w up'], 50: ['mouse left click']},
-        # The virtual pad is read at the start of the frame, before the tick's script lines: each line comes a
-        # tick ahead, as a real pad's state, read between ticks, reaches the tick after it.
-        sunrise_steps={-2: ['pad connection connected'], -1: ['pad stick left 0 1'], 9: ['pad south down'], 11: ['pad south up'],
-                       19: ['pad ls down'], 29: ['pad trigger right 1'], 30: ['pad trigger right 0'], 35: ['pad ls up'],
-                       44: ['pad stick left 0 0'], 49: ['pad trigger right 1'], 50: ['pad trigger right 0'],
-                       58: ['pad connection disconnected']}),
+        # The controllers mod's `/pad` chat command; the pad is read before the tick's script lines, so each comes a tick ahead.
+        sunrise_steps={-2: ['chat /pad connection connected'], -1: ['chat /pad stick left 0 1'], 9: ['chat /pad south down'], 11: ['chat /pad south up'],
+                       19: ['chat /pad ls down'], 29: ['chat /pad trigger right 1'], 30: ['chat /pad trigger right 0'], 35: ['chat /pad ls up'],
+                       44: ['chat /pad stick left 0 0'], 49: ['chat /pad trigger right 1'], 50: ['chat /pad trigger right 0'],
+                       58: ['chat /pad connection disconnected']}),
     # Half a tilt of the stick forward and to the side: on a server the keys it sets, at full speed.
     'pad_half_stick': dict(
         ticks=50, steps={0: ['key w down', 'key d down'], 30: ['key w up', 'key d up']},
-        sunrise_steps={-2: ['pad connection connected'], -1: ['pad stick left 0.45 0.45'], 29: ['pad stick left 0 0'],
-                       48: ['pad connection disconnected']}),
+        sunrise_steps={-2: ['chat /pad connection connected'], -1: ['chat /pad stick left 0.45 0.45'], 29: ['chat /pad stick left 0 0'],
+                       48: ['chat /pad connection disconnected']}),
     # Death and respawn: killed, keys and clicks on the death screen (which take no action),
     # the respawn button, then walking again.
     'death_respawn': dict(
@@ -1451,17 +1450,11 @@ DEFAULT = [
 ]
 
 
-def sunrise_lines(lines):
-    """A scenario's lines for Sunrise's tick script, which takes them as the vanilla driver does: click-slot names
-    the menu's own slot (game/world/tick_script.rs)."""
-    return list(lines)
-
-
 def script(name, spec, sunrise):
     steps = {0: ['key 1 tap', 'key w down'], 2: ['key w up']}
     # `sunrise_steps`: what Sunrise does instead (a controller), where vanilla has only the keyboard and mouse.
     for tick, lines in (spec.get('sunrise_steps', spec['steps']) if sunrise else spec['steps']).items():
-        steps.setdefault(tick + PRELUDE, []).extend(sunrise_lines(lines) if sunrise else lines)
+        steps.setdefault(tick + PRELUDE, []).extend(lines)
     return {'name': name, 'ticks': spec['ticks'] + PRELUDE, 'steps': {str(k): v for k, v in sorted(steps.items())}}
 
 
@@ -1545,6 +1538,7 @@ class VanillaClient:
         args = argparse.Namespace(name=PLAYER, join=address, world=None, game_dir=work / 'client', assets=None,
                                   heap='2G', width=854, height=480, lan_port=None, backend=None)
         args.game_dir.mkdir()
+        seed_pack_preference(args.game_dir, address)
         # 20 frames a second at least: a tick's lines then act in their own frame, as Sunrise's do. On a virtual
         # screen the frames are drawn on the CPU: the lightest graphics keep each well under a tick, or the client
         # runs its missed ticks in bursts and takes the server's packets on other ticks than a smooth one would.
@@ -1611,6 +1605,13 @@ def serve_resource_pack(folder):
             'resource-pack-sha1': hashlib.sha1(pack.read_bytes()).hexdigest(), 'require-resource-pack': 'true'}
 
 
+def seed_pack_preference(game_dir, address):
+    """WIRE_STREAM_RESOURCE_PACK=1: the server-list entry for `address` accepts its pack, so neither fresh client
+    stops at the Prompt (ClientCommonPacketListenerImpl.handleResourcePackPush) a required pack's configuration waits on."""
+    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
+        write_servers(game_dir / 'servers.dat', address, True)
+
+
 # What both clients tell the server in ClientboundClientInformation and the server acts on: the view distance
 # (how many chunks it sends) and the particle level. The vanilla client runs light (2, minimal) to keep its frames
 # short on a virtual screen; Sunrise starts with the same, or the two get different chunks.
@@ -1628,10 +1629,11 @@ class HeadlessGame(Game):
     """server_pack_e2e's game, `--headless`: no display, window or GPU; the frame and the ticks run as a
     window's do (game/runtime/headless.rs), and only the ticks' packets matter here."""
 
-    def __init__(self, bins, resources, work, scripts, extras=None):
+    def __init__(self, bins, resources, work, scripts, address, extras=None):
         self.home = work / 'home'
         for d in ('home', 'launcher', 'data', 'config'):
             (work / d).mkdir(parents=True)
+        seed_pack_preference(self.home, address)
         if extras:
             # The game folder is the home here (Game runs sunrise-ctl there): extras sit next to options.txt.
             (self.home / 'sunrise-extras.txt').write_text(extras)
@@ -1650,7 +1652,7 @@ class HeadlessGame(Game):
 class SunriseClient:
     def __init__(self, bins, resources, work, address, scripts, extras=None):
         self.scripts = scripts
-        self.game = HeadlessGame(bins, resources, work, scripts, extras)
+        self.game = HeadlessGame(bins, resources, work, scripts, address, extras)
         self.game('connect', address, PLAYER)
         self.game('wait-for', 'loaded', '--timeout', 180)
 
@@ -1771,7 +1773,7 @@ def play_all(client, server, scenarios, scripts, sunrise, capture):
         # The server's floating kick counts its own ticks (80): at a faster tick rate a smash's or Wind Burst's
         # airtime would end in it, so these runs set allow-flight (server-side only; the clients send the same).
         tps = os.environ.get('WIRE_STREAM_SERVER_TPS')
-        commands = ([f'tick rate {tps}'] if tps else []) + RESET + spec.get('setup', []) + [f'tp {PLAYER} {PLAYER}']
+        commands = RESET + ([f'tick rate {tps}'] if tps else []) + spec.get('setup', []) + [f'tp {PLAYER} {PLAYER}']
         accepted = counts.update().accepted + sum(c.startswith('tp ') for c in commands)
         for command in commands:
             server.console(command)
@@ -1943,17 +1945,36 @@ def anchored_diffs(v, h, ticks, anchor, problems, names=('vanilla', 'Sunrise')):
 
 
 def resource_pack_exchange(capture):
-    """A required pack's configuration exchange in one client's capture: its ordered packets, and the action the
-    client last answered with (ServerboundResourcePackPacket.Action; 0 is loaded, 3 accepted)."""
-    entries = [e for e in net_capture.load(capture) if e.get('conn') == 1 and e.get('state') == 'configuration']
-    exchange = [(e['dir'], e['name']) for e in entries
-                if e['name'] in ('resource_pack_push', 'resource_pack_pop', 'resource_pack')]
-    final = None
-    for e in entries:
-        if e['dir'] == 'c2s' and e['name'] == 'resource_pack' and 'data' in e:
-            # The packet body: the pack's UUID, then the action VarInt.
-            final, _ = net_capture.read_varint(bytes.fromhex(e['data']), 16)
-    return exchange, final
+    """A required pack's configuration exchange in one client's capture, in order: (direction, packet, the pack's
+    UUID, the action) of the server's push and the client's answers (ServerboundResourcePackPacket.Action: 3 is
+    accepted, 4 downloaded, 0 loaded); a packet without a body has None for what it lacks."""
+    exchange = []
+    for e in net_capture.load(capture):
+        if e.get('conn') != 1 or e.get('state') != 'configuration' or e['name'] not in RESOURCE_PACK_PACKETS:
+            continue
+        body = bytes.fromhex(e['data']) if 'data' in e else b''
+        uuid = body[:16].hex() if e['name'] != 'resource_pack_pop' and len(body) >= 16 else None
+        action = net_capture.read_varint(body, 16)[0] if e['dir'] == 'c2s' and len(body) > 16 else None
+        exchange.append((e['dir'], e['name'], uuid, action))
+    return exchange
+
+
+RESOURCE_PACK_PACKETS = ('resource_pack_push', 'resource_pack_pop', 'resource_pack')
+
+
+def check_resource_pack(exchanges, names):
+    """Both clients' resource-pack exchanges (`exchanges` and `names` in the order of the captures), equal action
+    for action, every answer for the UUID the server offered, each ending loaded (0). Failed otherwise."""
+    (first, second), (first_name, second_name) = list(exchanges.values()), names
+    if first != second:
+        raise Failed(f'the resource-pack configuration exchange differs: {first_name} {first}, {second_name} {second}')
+    for who, exchange in zip(names, (first, second)):
+        offered = {uuid for d, n, uuid, _ in exchange if d == 's2c' and n == 'resource_pack_push'}
+        answers = [(uuid, action) for d, n, uuid, action in exchange if d == 'c2s' and n == 'resource_pack']
+        if not offered or any(uuid not in offered for uuid, _ in answers):
+            raise Failed(f'{who} answered a resource pack the server did not offer: {exchange}')
+        if not answers or answers[-1][1] != 0:
+            raise Failed(f'a required resource pack was not loaded: {who} answered {answers}')
 
 
 def compare(captures, scenarios, replayed=False, uncertain=None):
@@ -1970,17 +1991,11 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
 
     Live (not `replayed`): ids and sequences are renumbered per client, a scenario's answer tick is realigned
     (`anchor`) and the frame's answers compare by name and order only; a live match is not an exact pass."""
-    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
-        # The pack is required and only the live path serves it, so the configuration answers are the only proof
-        # that both clients accepted and loaded it before the play comparison means anything.
-        exchanges = {who: resource_pack_exchange(capture) for who, capture in captures.items()}
-        if exchanges[ref][0] != exchanges[new][0]:
-            raise Failed(f'the resource-pack configuration exchange differs: {ref_name} {exchanges[ref][0]}, '
-                         f'{new_name} {exchanges[new][0]}')
-        if exchanges[ref][1] != 0 or exchanges[new][1] != 0:
-            raise Failed(f'a required resource pack was not loaded: {ref_name} answered {exchanges[ref][1]}, '
-                         f'{new_name} answered {exchanges[new][1]}')
     (ref, ref_name), (new, new_name) = [(who, CLIENTS[who]) for who in captures]
+    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
+        # Only the live path serves the required pack: the configuration answers prove that both clients loaded it.
+        check_resource_pack({who: resource_pack_exchange(capture) for who, capture in captures.items()},
+                            (ref_name, new_name))
     runs, inputs = {}, {}
     for who, capture in captures.items():
         entries = [e for e in net_capture.load(capture) if e.get('conn') == 1 and 'name' in e]
@@ -1998,7 +2013,7 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
     for name in scenarios:
         v, h = runs[ref][name], runs[new][name]
         ticks = SCENARIOS[name]['ticks'] + PRELUDE
-        problems = [f'  {who} ended {max(len(run) - 1, 0)} ticks into the {ticks + 1}-tick measured window: the '
+        problems = [f'{INCOMPLETE} {who} ended {max(len(run) - 1, 0)} ticks into the {ticks + 1}-tick measured window: the '
                     'capture is short' for who, run in ((ref_name, v), (new_name, h))
                     if not wire_stream.complete(run, ticks)]
         if replayed:
@@ -2014,12 +2029,13 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
         for i, vt, ht in diffs:
             if replayed and wire_stream.interleaving_only(wire(v, i), wire(h, i)):
                 answers = [n for n, _ in wire(v, i) if n in wire_stream.NETWORK]
-                problems.append(f'{INCONCLUSIVE} tick {i}: the network thread\'s answers {answers} sit elsewhere '
+                problems.append(f'{UNVERIFIED} tick {i}: the network thread\'s answers {answers} sit elsewhere '
                                 'among the tick\'s packets, which its own timing decides: this order is not verified')
                 continue
             problems.append(f'  tick {i}:\n  {ref_name}:\n{wire_stream.describe(vt)}\n  {new_name}:\n'
                             f'{wire_stream.describe(ht)}')
-            problems += wire_stream.field_diff(vt, ht, (ref_name, new_name), (wire(v, i), wire(h, i)))
+            problems += wire_stream.field_diff(vt, ht, (ref_name, new_name),
+                                                (wire(v, i), wire(h, i)) if replayed else None)
         if replayed:
             problems += network_answers(v, h, ticks, (ref_name, new_name))
         else:
@@ -2041,28 +2057,36 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
 def network_answers(v, h, ticks, names):
     """Replay: the measured bodies the ordered stream leaves out (wire_stream.MEASURED), answer by answer. Their
     ticks and order are the stream's; a body that differs is each client's own measurement, not verified
-    (inconclusive)."""
+    (unverified)."""
     ref_name, new_name = names
     answers = lambda run: [(i, n, b) for i, t in enumerate(run[:ticks + 1]) for n, b in t['frame_wire']  # noqa: E731
                            if n in wire_stream.MEASURED]
     measured = [(x, y) for x, y in zip(answers(v), answers(h)) if x[2] != y[2]]
-    return [f'{INCONCLUSIVE} {x[1]} at tick {x[0]} carries each client\'s own timing measurement, not verified: '
+    return [f'{UNVERIFIED} {x[1]} at tick {x[0]} carries each client\'s own timing measurement, not verified: '
             f'{ref_name} {x[2]}, {new_name} {y[2]}' for x, y in measured]
 
 
 # Beside a replay's sunrise.jsonl: its delivery-timing record (wire_replay.py), read again by --compare-only.
 REPLAY_TIMING = 'timing.json'
 INCONCLUSIVE = '  inconclusive:'
+UNVERIFIED = '  unverified:'
+INCOMPLETE = '  incomplete:'
 
 
 def verdict(problems, how):
     """A scenario's verdict, `how` it was compared ('live' or 'replay'). Neither is an exact pass: a live comparison
     realigns the server's answers, and a replay infers the tick each client handled a server packet on from the
     proxy's timestamps; no client reports the tick it handled it on (an accepted-tick observation). So no
-    difference is a `match`, a diagnostic; one is a FAIL, or INCONCLUSIVE when the comparison can't vouch for it."""
+    difference is a `match`, a diagnostic. A short capture is a FAIL whatever else is said. Doubt about the
+    delivery ticks (INCONCLUSIVE) reaches every difference, so it leaves them inconclusive; a diagnostic about one
+    tick's network answers (UNVERIFIED) reaches no other difference, so a plain difference is still a FAIL."""
     if not problems:
         return f'match ({how})'
-    return 'INCONCLUSIVE' if any(p.startswith(INCONCLUSIVE) for p in problems) else 'FAIL'
+    starts = lambda prefix: any(p.startswith(prefix) for p in problems)  # noqa: E731
+    plain = any(not p.startswith((INCONCLUSIVE, UNVERIFIED, INCOMPLETE)) for p in problems)
+    if starts(INCOMPLETE) or (plain and not starts(INCONCLUSIVE)):
+        return 'FAIL'
+    return 'INCONCLUSIVE'
 
 
 def timing_record(path, scenarios):
