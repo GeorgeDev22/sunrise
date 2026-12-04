@@ -233,5 +233,26 @@ fn look_at_aims_at_the_clients_live_copy_and_snaps_every_old_angle() {
             game.target_eye_height(Target::Mob(45)).to_bits(),
             f64::from(1.445_f32).to_bits()
         );
+
+        // A scaled stand: LivingEntity.getDimensions doubles its 1.7775F eye height.
+        add(game, 47, "minecraft:armor_stand", [3.0, 64.0, 2.0], 0);
+        let scale = game
+            .common
+            .motion
+            .attributes()
+            .id("minecraft:scale")
+            .unwrap();
+        game.client
+            .remote
+            .as_mut()
+            .unwrap()
+            .synced_attributes
+            .entry(47)
+            .or_default()
+            .insert(scale, 2.0);
+        assert_eq!(
+            game.target_eye_height(Target::Stand(47)).to_bits(),
+            f64::from(1.7775_f32 * 2.0).to_bits()
+        );
     });
 }
