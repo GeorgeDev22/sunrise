@@ -219,34 +219,22 @@ pub fn smooth(smoothed: f32, progress: f32) -> f32 {
     smoothed + (progress - smoothed) * 0.2
 }
 
-/// Whether the optional short loading animation is enabled for this process.
-pub fn fast_overlay_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("SUNRISE_FAST_LOADING_OVERLAY").as_deref() == Ok("1"))
-}
-
 /// How long the overlay takes to fade in, and the least it stays up for.
 pub const OVERLAY_FADE_IN: Duration = Duration::from_millis(150);
 /// How long the bar fades out once the reload is done.
 pub const OVERLAY_BAR_FADE_OUT: Duration = Duration::from_millis(150);
 /// How long the background and logo fade out after the bar.
 pub const OVERLAY_FADE_OUT: Duration = Duration::from_millis(250);
-/// The bar's time constant: it covers 95% of a jump in progress in three of
-/// these, whatever the frame rate (vanilla moves it 5% a frame).
+/// The bar's time constant: it covers 95% of a jump in three of these.
 const OVERLAY_BAR_EASE: Duration = Duration::from_millis(40);
 
-/// `LoadingOverlay.extractRenderState`'s bar, moved toward the reload's actual
-/// progress by the time since the last frame, so a jump in stages slides in.
-pub fn ease_overlay(current: f32, actual: f32, elapsed: Duration, fast: bool) -> f32 {
-    if !fast {
-        return (current * 0.95 + actual * 0.050000012).clamp(0.0, 1.0);
-    }
+/// Moves the bar by the time since its last frame, so a stage jump slides in at any frame rate.
+pub fn ease_overlay(current: f32, actual: f32, elapsed: Duration) -> f32 {
     let moved = 1.0 - (-elapsed.as_secs_f32() / OVERLAY_BAR_EASE.as_secs_f32()).exp();
     (current + (actual - current) * moved).clamp(0.0, 1.0)
 }
 
-/// The overlay's bar as drawn (`LoadingOverlay.currentProgress`) and when it
-/// last moved.
+/// The bar as drawn (`currentProgress`) and when it last moved.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OverlayBar {
     value: f32,
@@ -257,7 +245,7 @@ impl OverlayBar {
     pub fn ease(&mut self, actual: f32, now: Instant) -> f32 {
         let elapsed = self.at.map_or(Duration::ZERO, |at| now.duration_since(at));
         self.at = Some(now);
-        self.value = ease_overlay(self.value, actual, elapsed, fast_overlay_enabled());
+        self.value = ease_overlay(self.value, actual, elapsed);
         self.value
     }
 }
@@ -369,31 +357,15 @@ impl OverlayFade {
         logo: 1.0,
         bar: Some(1.0),
     };
-    /// `LoadingOverlay.extractRenderState` for an overlay that fades in
-    /// (`fadeIn`): `fade_in` since its first frame (`fadeInStart`),
-    /// `fade_out` since the reload finished (`fadeOutStart`). It fades in over
-    /// `OVERLAY_FADE_IN`, then on finishing fades its bar out over
-    /// `OVERLAY_BAR_FADE_OUT` and itself over `OVERLAY_FADE_OUT`; `None` once
-    /// gone (`setOverlay(null)`).
-    pub fn at(fade_in: Duration, fade_out: Option<Duration>, fast: bool) -> Option<Self> {
-        let (fade_in, bar_out, out) = if fast {
-            let bar_out = fade_out.map_or(-1.0, |at| {
-                at.as_secs_f32() / OVERLAY_BAR_FADE_OUT.as_secs_f32()
-            });
-            let out = fade_out.map_or(-1.0, |at| {
-                at.saturating_sub(OVERLAY_BAR_FADE_OUT).as_secs_f32()
-                    / OVERLAY_FADE_OUT.as_secs_f32()
-            });
-            (
-                fade_in.as_secs_f32() / OVERLAY_FADE_IN.as_secs_f32(),
-                bar_out,
-                out,
-            )
-        } else {
-            // Vanilla's clock reads integer milliseconds.
-            let elapsed = fade_out.map_or(-1.0, |at| at.as_millis() as f32 / 1000.0);
-            (fade_in.as_millis() as f32 / 500.0, elapsed, elapsed - 1.0)
-        };
+    /// Fades in, then its bar out, then itself; `None` once gone.
+    pub fn at(fade_in: Duration, fade_out: Option<Duration>) -> Option<Self> {
+        let bar_out = fade_out.map_or(-1.0, |at| {
+            at.as_secs_f32() / OVERLAY_BAR_FADE_OUT.as_secs_f32()
+        });
+        let out = fade_out.map_or(-1.0, |at| {
+            at.saturating_sub(OVERLAY_BAR_FADE_OUT).as_secs_f32() / OVERLAY_FADE_OUT.as_secs_f32()
+        });
+        let fade_in = fade_in.as_secs_f32() / OVERLAY_FADE_IN.as_secs_f32();
         if bar_out >= 1.0 && out >= 1.0 {
             return None;
         }
@@ -748,17 +720,17 @@ mod tests {
     fn the_overlay_bar_slides_toward_a_jump_in_progress() {
         let ms = Duration::from_millis;
         // No time passed: the bar has not moved yet.
-        assert_eq!(ease_overlay(0.0, 1.0, Duration::ZERO, true), 0.0);
+        assert_eq!(ease_overlay(0.0, 1.0, Duration::ZERO), 0.0);
         // 120 ms covers 1 - e^-3, about 95% of the jump...
-        let bar = ease_overlay(0.0, 1.0, ms(120), true);
+        let bar = ease_overlay(0.0, 1.0, ms(120));
         assert!((bar - 0.950_213).abs() < 1e-4, "{bar}");
         // ...in one slow frame or in many fast ones alike.
         let mut many = 0.0;
         for _ in 0..30 {
-            many = ease_overlay(many, 1.0, ms(4), true);
+            many = ease_overlay(many, 1.0, ms(4));
         }
         assert!((many - bar).abs() < 1e-4, "{many}");
-        assert_eq!(ease_overlay(1.0, 1.0, ms(16), true), 1.0);
+        assert_eq!(ease_overlay(1.0, 1.0, ms(16)), 1.0);
     }
 
     #[test]
@@ -771,42 +743,23 @@ mod tests {
             })
         };
         let ms = Duration::from_millis;
-        assert_eq!(
-            OverlayFade::at(ms(250), None, false),
-            fade(128, 0.5, Some(1.0))
-        );
-        assert_eq!(
-            OverlayFade::at(ms(3000), Some(ms(500)), false),
-            fade(255, 1.0, Some(0.5))
-        );
-        assert_eq!(
-            OverlayFade::at(ms(3000), Some(ms(1500)), false),
-            fade(128, 0.5, None)
-        );
-        assert_eq!(OverlayFade::at(ms(3000), Some(ms(2000)), false), None);
         // From 15% over the frame to opaque in 150 ms, the logo from nothing.
-        assert_eq!(OverlayFade::at(ms(0), None, true), fade(39, 0.0, Some(1.0)));
-        assert_eq!(
-            OverlayFade::at(ms(75), None, true),
-            fade(128, 0.5, Some(1.0))
-        );
-        assert_eq!(
-            OverlayFade::at(ms(200), None, true),
-            fade(255, 1.0, Some(1.0))
-        );
+        assert_eq!(OverlayFade::at(ms(0), None), fade(39, 0.0, Some(1.0)));
+        assert_eq!(OverlayFade::at(ms(75), None), fade(128, 0.5, Some(1.0)));
+        assert_eq!(OverlayFade::at(ms(200), None), fade(255, 1.0, Some(1.0)));
         // Finished: the bar fades out over 150 ms on the full background...
         assert_eq!(
-            OverlayFade::at(ms(500), Some(ms(75)), true),
+            OverlayFade::at(ms(500), Some(ms(75))),
             fade(255, 1.0, Some(0.5))
         );
         // ...then the background and logo over the next 250 ms, without the bar.
         assert_eq!(
-            OverlayFade::at(ms(500), Some(ms(275)), true),
+            OverlayFade::at(ms(500), Some(ms(275))),
             fade(128, 0.5, None)
         );
-        assert_eq!(OverlayFade::at(ms(500), Some(ms(400)), true), None);
-        assert!(!OverlayFade::at(ms(75), None, true).unwrap().opaque());
-        assert!(OverlayFade::at(ms(200), None, true).unwrap().opaque());
+        assert_eq!(OverlayFade::at(ms(500), Some(ms(400))), None);
+        assert!(!OverlayFade::at(ms(75), None).unwrap().opaque());
+        assert!(OverlayFade::at(ms(200), None).unwrap().opaque());
     }
 
     #[test]

@@ -243,8 +243,3 @@ Splitscreen is temporarily unavailable; it returns as an official mod.
 ## Perf budget
 
 Off: a flag check per frame per extra (no allocations, no world access).
-
-## Fast loading overlay
-
-Set `SUNRISE_FAST_LOADING_OVERLAY=1` when starting the game to shorten the startup and
-resource-pack reload animations. Server resource-pack acknowledgements keep their existing timing.
