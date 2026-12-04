@@ -72,17 +72,17 @@ impl ClientGame<'_> {
         let menu = self.remote_menu().1;
         let mut ops = Vec::with_capacity(clicks.len());
         for (slot, button, input) in clicks.drain(..) {
-            let internal = if slot < 0 {
-                None
-            } else if let Some(internal) =
+            if slot < 0 {
+                ops.push((None, button, input));
+                continue;
+            }
+            let Some(internal) =
                 sunrise_gameplay_common::game::inventory_screen_slot(&menu, i32::from(slot))
-            {
-                Some(internal)
-            } else {
+            else {
                 log::warn!("Sunrise: tick script clicks slot {slot}, which {menu} has not");
                 return;
             };
-            ops.push((internal, button, input));
+            ops.push((Some(internal), button, input));
         }
         self.remote_menu_ops(&ops);
     }
