@@ -87,12 +87,12 @@ impl crate::game::ClientGame<'_> {
     }
     /// Opening a screen stops breaking before the next game tick (which may pause).
     pub(in crate::game) fn stop_mining(&mut self) {
-        if self.common.clicks.destroying.active {
-            let pos = self.common.clicks.destroying.pos;
+        if self.client.clicks.destroying.active {
+            let pos = self.client.clicks.destroying.pos;
             let state = self.common.world.block(pos[0], pos[1], pos[2]);
             self.tutorial_destroy(state, -1.0);
         }
-        self.common.clicks.destroying = Default::default();
+        self.client.clicks.destroying = Default::default();
         self.request_remote_mining_stop();
         self.set_client_mining(None);
     }

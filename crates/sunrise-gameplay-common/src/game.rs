@@ -1653,7 +1653,6 @@ pub struct CommonGame<'a> {
     pub mode: sunrise_command::args::GameMode,
     /// Minecraft.pause: a single-player screen that pauses the game is open.
     pub pause: bool,
-    pub previous: Instant,
     pub ticks: u64,
     /// What ends the game with an error; kept as it is, so main can tell a debug crash.
     pub error: Option<Box<dyn std::error::Error>>,
@@ -1703,9 +1702,6 @@ pub struct CommonGame<'a> {
     /// The arm swing (`LivingEntity.SwingState`) and how many swings started.
     pub swing: sunrise_sim::first_person_sim::SwingState,
     pub swings_started: u32,
-    /// `Minecraft`'s attack handling, attack clicks since the last tick and
-    /// the attack strength tickers the hand reads.
-    pub clicks: sunrise_sim::first_person_sim::Clicks<Option<ItemStack>>,
     pub flash: u32,
     /// The head of the bed while sleeping; the visual timer also survives waking.
     pub sleeping: Option<[i32; 3]>,
@@ -3429,7 +3425,6 @@ impl<const NO_SLOT: bool> ConstructInit<NO_SLOT> {
                 sunrise_command::args::GameMode::Survival
             },
             pause: false,
-            previous: wp.now,
             ticks: 0,
             error: None,
             level: wp.level,
@@ -3453,7 +3448,6 @@ impl<const NO_SLOT: bool> ConstructInit<NO_SLOT> {
             player_score: 0,
             swing: Default::default(),
             swings_started: 0,
-            clicks: Default::default(),
             flash: 0,
             sleeping: None,
             sleep_timer: 0,
