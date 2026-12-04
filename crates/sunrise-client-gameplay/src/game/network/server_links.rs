@@ -649,11 +649,25 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_first_bug_report_link_leaves_the_later_valid_one() {
+        let link = |url: &str| ServerLink {
+            kind: ServerLinkKind::Known(0),
+            link: url.to_owned(),
+        };
+        let kept = trusted(vec![
+            link("https://bad.example/%zz"),
+            link("https://good.example/report"),
+        ]);
+        assert_eq!(bug_report_link(&kept), Some("https://good.example/report"));
+    }
+
+    #[test]
     fn untrusted_uris_are_http_or_https_with_a_scheme() {
         for ok in [
             "https://example.net/x",
             "http://example.net",
             "HTTPS://EXAMPLE.NET",
+            "https://example.net/a%20b?q=%7B",
         ] {
             assert!(valid_untrusted_uri(ok), "{ok}");
         }
@@ -663,6 +677,9 @@ mod tests {
             "file:///etc/passwd",
             "javascript:alert(1)",
             "https://exa mple.net",
+            "https://example.net/%zz",
+            "https://example.net/%4",
+            "https://example.net/<x>",
             "://example.net",
             "",
         ] {
