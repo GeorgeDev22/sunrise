@@ -146,12 +146,8 @@ pub fn place_interpolated(m: &mut Mob, at: PosRot) {
 /// wrap that would spin it in the frame between ticks), its pitch clamped, and an axis that is
 /// not finite discarded as `setYRot` and `setXRot` do.
 pub fn set_mob_rotation(m: &mut Mob, yaw: f32, pitch: f32) {
-    if yaw.is_finite() {
-        m.yaw += wrap_degrees(yaw - m.yaw);
-    }
-    if pitch.is_finite() {
-        m.head_pitch = (pitch % 360.0).clamp(-90.0, 90.0);
-    }
+    m.yaw += wrap_degrees(yaw - m.yaw);
+    m.head_pitch = (pitch % 360.0).clamp(-90.0, 90.0);
 }
 
 /// Where a mob is, as its `SteppedInterpolationHandler` sees it.
