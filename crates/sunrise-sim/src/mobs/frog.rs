@@ -267,7 +267,7 @@ impl SwimActivity {
             .find(|&[x, y, z]| {
                 (x != at[0] || z != at[2])
                     && w.fluid(x, y, z) == Fluid::None
-                    && w.collision_bounds([x, y, z]).is_none()
+                    && w.collision_bounds_in_context(m, [x, y, z]).is_none()
                     && w.facts.get(w.world.block(x, y - 1, z)).sturdy_full
                         & (1 << Direction::Up as u8)
                         != 0
