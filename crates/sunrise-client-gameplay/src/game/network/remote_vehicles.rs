@@ -32,35 +32,6 @@ fn view_rotation(m: &Mob) -> (f32, f32) {
     (yaw, pitch)
 }
 
-/// `Entity.absSnapRotationTo`'s target as its setters keep it: an axis that is not finite is
-/// discarded (`setYRot`, `setXRot`), so the rider keeps its own angle there.
-#[derive(Clone, Copy)]
-struct SnapTo {
-    yaw: Option<f32>,
-    pitch: Option<f32>,
-}
-
-impl SnapTo {
-    fn new(yaw: f32, pitch: f32) -> Self {
-        Self {
-            yaw: Some(yaw % 360.0).filter(|v| v.is_finite()),
-            pitch: Some(pitch.clamp(-90.0, 90.0)).filter(|v| v.is_finite()),
-        }
-    }
-
-    fn yaw(self, current: f32) -> f32 {
-        self.yaw.unwrap_or(current)
-    }
-
-    fn pitch(self, current: f32) -> f32 {
-        self.pitch.unwrap_or(current)
-    }
-
-    fn rotation(self, [yaw, pitch]: [f32; 2]) -> [f32; 2] {
-        [self.yaw(yaw), self.pitch(pitch)]
-    }
-}
-
 impl Remote {
     pub(in crate::game::client_side) fn riding_entity_exists(
         &self,
@@ -347,14 +318,14 @@ impl crate::game::ClientGame<'_> {
             .filter(|m| equine::is_equine(m.species()))
             .map(view_rotation);
         if let Some((yaw, pitch)) = view {
-            let to = SnapTo::new(yaw, pitch);
+            let (yaw, pitch) = (yaw % 360.0, pitch.clamp(-90.0, 90.0));
             for &passenger in passengers {
                 if Some(passenger) == me {
-                    (self.yaw, self.pitch) = (to.yaw(self.yaw), to.pitch(self.pitch));
-                    self.client.rope_rot_old = (self.yaw, self.pitch);
+                    (self.yaw, self.pitch) = (yaw, pitch);
+                    self.client.rope_rot_old = (yaw, pitch);
                     self.snap_player_model_pitch();
                 } else {
-                    self.snap_rider_rotation(passenger, to);
+                    self.snap_rider_rotation(passenger, yaw, pitch);
                 }
             }
         } else if let Some(me) = me
@@ -378,24 +349,16 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `Entity.absSnapRotationTo` on a rider that is not the local player, in whichever store holds it and in its tracked copy.
-    fn snap_rider_rotation(&mut self, passenger: i32, to: SnapTo) {
+    fn snap_rider_rotation(&mut self, passenger: i32, yaw: f32, pitch: f32) {
         use crate::game::client_side::interactions;
         let id = passenger as u32;
-        // The dragon's camera and model read its own body; its mob-list copy keeps the metadata.
-        if let Some(d) = self.common.entities.dragon.as_mut().filter(|d| d.id == id) {
-            d.yaw = to.yaw(d.yaw);
-            d.previous_yaw = d.yaw;
-            d.pitch = to.pitch(d.pitch);
-        }
         if let Some(m) = self
             .common
             .mob_index
             .get_mut(&mut self.common.entities.mobs, id)
         {
-            m.yaw = to.yaw(m.yaw);
-            m.previous_yaw = m.yaw;
-            m.head_pitch = to.pitch(m.head_pitch);
-            m.previous_head_pitch = m.head_pitch;
+            (m.yaw, m.previous_yaw) = (yaw, yaw);
+            (m.head_pitch, m.previous_head_pitch) = (pitch, pitch);
         } else if let Some(a) = self
             .common
             .entities
@@ -403,10 +366,8 @@ impl crate::game::ClientGame<'_> {
             .iter_mut()
             .find(|a| a.core.id == id)
         {
-            a.yaw = to.yaw(a.yaw);
-            a.previous_yaw = a.yaw;
-            a.pitch = to.pitch(a.pitch);
-            a.previous_pitch = a.pitch;
+            (a.yaw, a.previous_yaw) = (yaw, yaw);
+            (a.pitch, a.previous_pitch) = (pitch, pitch);
         } else if let Some(i) = self
             .common
             .entities
@@ -415,9 +376,8 @@ impl crate::game::ClientGame<'_> {
             .position(|b| b.core.id == id)
         {
             self.common.entities.boats.update(i, |b| {
-                b.yaw = to.yaw(b.yaw);
-                b.previous_yaw = b.yaw;
-                b.pitch = to.pitch(b.pitch);
+                (b.yaw, b.previous_yaw) = (yaw, yaw);
+                b.pitch = pitch;
             });
         } else if let Some(i) = self
             .common
@@ -427,52 +387,9 @@ impl crate::game::ClientGame<'_> {
             .position(|c| c.core.id == id)
         {
             self.common.entities.carts.update(i, |c| {
-                c.yaw = to.yaw(c.yaw);
-                c.previous_yaw = c.yaw;
-                c.pitch = to.pitch(c.pitch);
-                c.previous_pitch = c.pitch;
+                (c.yaw, c.previous_yaw) = (yaw, yaw);
+                (c.pitch, c.previous_pitch) = (pitch, pitch);
             });
-        } else if let Some(i) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == id)
-        {
-            self.common.entities.projectiles.update(i, |p| {
-                p.yaw = to.yaw(p.yaw);
-                p.previous_yaw = p.yaw;
-                p.pitch = to.pitch(p.pitch);
-                p.previous_pitch = p.pitch;
-            });
-        } else if let Some(t) = self
-            .common
-            .entities
-            .tridents
-            .iter_mut()
-            .find(|t| t.core.id == id)
-        {
-            t.yaw = to.yaw(t.yaw);
-            t.previous_yaw = t.yaw;
-            t.pitch = to.pitch(t.pitch);
-            t.previous_pitch = t.pitch;
-        } else if let Some(r) = self
-            .common
-            .entities
-            .rockets
-            .iter_mut()
-            .find(|r| r.core.id == id)
-        {
-            r.rotation = to.rotation(r.rotation);
-            r.previous_rotation = r.rotation;
-        } else if let Some(o) = self
-            .common
-            .entities
-            .orbs
-            .iter_mut()
-            .find(|o| o.core.id == id)
-        {
-            o.rotation = to.rotation(o.rotation);
         } else if let Some(i) = self
             .common
             .entities
@@ -480,7 +397,7 @@ impl crate::game::ClientGame<'_> {
             .iter_mut()
             .find(|i| i.core.id == id)
         {
-            i.rotation = to.rotation(i.rotation);
+            i.rotation = [yaw, pitch];
         } else if let Some(i) = self
             .common
             .entities
@@ -491,7 +408,7 @@ impl crate::game::ClientGame<'_> {
             self.common
                 .entities
                 .falling
-                .update(i, |f| f.rotation = to.rotation(f.rotation));
+                .update(i, |f| f.rotation = [yaw, pitch]);
         } else if let Some(t) = self
             .common
             .entities
@@ -499,31 +416,28 @@ impl crate::game::ClientGame<'_> {
             .iter_mut()
             .find(|t| t.core.id == id)
         {
-            t.rotation = to.rotation(t.rotation);
+            t.rotation = [yaw, pitch];
         } else if let Some(d) = self.client.text_displays.0.get_mut(&passenger) {
             // Rotation only: `absSnapRotationTo` does not reset the position.
-            let [yaw, pitch] = to.rotation(d.rotation);
             d.set_y_rot_raw(yaw);
             d.set_x_rot_raw(pitch);
             d.old_rotation = d.rotation;
         } else if let Some(i) = self.client.interactions.get_mut(&passenger) {
-            interactions::set_rot(i, to.yaw(i.yaw), to.pitch(i.pitch));
+            interactions::set_rot(i, yaw, pitch);
             (i.previous_yaw, i.previous_pitch) = (i.yaw, i.pitch);
         } else if let Some(handle) = self.client_walk_entity(id) {
-            with_entity_mut!(self.common, handle, e => e.set_rotation(to.rotation(e.rotation())));
+            with_entity_mut!(self.common, handle, e => e.set_rotation([yaw, pitch]));
         }
         let Some(remote) = self.client.remote.as_mut() else {
             return;
         };
         if let Some(row) = remote.general.rows.get_mut(&passenger) {
-            row.rotation = to.rotation(row.rotation);
+            row.rotation = [yaw, pitch];
             row.previous_rotation = row.rotation;
         }
         if let Some(t) = remote.entities.get_mut(&passenger) {
-            t.yaw = to.yaw(t.yaw);
-            t.previous_yaw = t.yaw;
-            t.pitch = to.pitch(t.pitch);
-            t.previous_pitch = t.pitch;
+            (t.yaw, t.previous_yaw) = (yaw, yaw);
+            (t.pitch, t.previous_pitch) = (pitch, pitch);
         }
     }
 
