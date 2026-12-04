@@ -125,8 +125,8 @@ impl PlayIo {
     }
 
     /// `ClientCommonPacketListenerImpl.onPacketError`, after a main-thread handler fails.
-    pub fn packet_error(&self) -> Event {
-        Reason::keyed("disconnect.packetError", &self.lang).ended(false, true)
+    pub fn packet_error(&self, fault: impl Into<String>) -> Event {
+        Reason::packet_error(fault, &self.lang).ended(false, true)
     }
 
     pub fn incompatible_payload(&self, detail: &str) -> Event {

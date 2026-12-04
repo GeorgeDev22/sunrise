@@ -1199,6 +1199,14 @@ impl Reason {
             transport: false,
         }
     }
+    /// `ClientCommonPacketListenerImpl.onPacketError`: `disconnect.packetError`, with the
+    /// handler's error kept for the disconnect report.
+    fn packet_error(fault: impl Into<String>, lang: &Language) -> Self {
+        Self {
+            fault: Some(fault.into()),
+            ..Self::keyed("disconnect.packetError", lang)
+        }
+    }
     /// A Sunrise key's text with a `%s` argument filled.
     fn keyed_arg(key: &str, lang: &Language, arg: &str) -> Self {
         let mut r = Self::keyed(key, lang);
@@ -2639,7 +2647,10 @@ fn configure(
                 config.queue(
                     &io,
                     send,
-                    ConfigurationAction::PostEffects(Reason::keyed("disconnect.packetError", lang)),
+                    ConfigurationAction::PostEffects(Reason::packet_error(
+                        "Cannot set player post effects before the player is created.",
+                        lang,
+                    )),
                 )?;
             }
             // The game shows it immediately, before Joined/Reconfigured installs
@@ -6929,7 +6940,15 @@ mod tests {
                 );
                 let got = match ended {
                     Ok(_) => "none".to_owned(),
-                    Err(reason) => reason.key.unwrap_or(reason.text),
+                    Err(reason) => {
+                        if reason.key.as_deref() == Some("disconnect.packetError") {
+                            assert!(
+                                reason.fault.is_some(),
+                                "config post_effects ({case_name}): the report needs the handler's error"
+                            );
+                        }
+                        reason.key.unwrap_or(reason.text)
+                    }
                 };
                 assert_eq!(got, expected_key, "config post_effects ({case_name})");
             },

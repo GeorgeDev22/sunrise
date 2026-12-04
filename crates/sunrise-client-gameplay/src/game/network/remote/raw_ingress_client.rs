@@ -283,7 +283,7 @@ impl crate::game::ClientGame<'_> {
                 BundleStep::Event(event) => {
                     if let Err(error) = self.handle_remote_event(event, turn) {
                         log::warn!("Sunrise: bundle packet handler failed: {error}");
-                        self.record_packet_error(turn, || io.packet_error());
+                        self.record_packet_error(turn, || io.packet_error(error.to_string()));
                         break;
                     }
                     if self.client.remote.is_none() || turn.packet_error {
@@ -292,7 +292,9 @@ impl crate::game::ClientGame<'_> {
                 }
                 BundleStep::HandlerFailed => {
                     log::warn!("Sunrise: oversized debug sample in play bundle");
-                    self.record_packet_error(turn, || io.packet_error());
+                    self.record_packet_error(turn, || {
+                        io.packet_error("Oversized debug sample in play bundle")
+                    });
                     break;
                 }
                 BundleStep::Payload(payload) => {
