@@ -144,7 +144,7 @@ impl ClientGame<'_> {
             stand.previous_pitch = clamped;
             self.common.entities.armor_stands.push(stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
-            let frame = ItemFrame {
+            self.common.entities.item_frames.push(ItemFrame {
                 attachment_lifetime: Default::default(),
                 join: Default::default(),
                 id,
@@ -160,10 +160,7 @@ impl ClientGame<'_> {
                 ticks: 0,
                 custom_name: None,
                 random: sunrise_level::random_source::entity(),
-            };
-            let [yaw, pitch] = frame.entity_rotation();
-            self.common.entities.item_frames.push(frame);
-            self.face_hanging(id, yaw, Some(pitch));
+            });
         } else if kind == "minecraft:cushion" {
             // BlockAttachedEntity.pos: `BlockPos.containing` of the spawn.
             self.common.entities.cushions.push(Cushion {
@@ -207,28 +204,10 @@ impl ClientGame<'_> {
                 check_interval: 0,
                 ticks: 0,
             });
-            self.face_hanging(id, f32::from(facing) * 90.0, None);
         } else {
             return false;
         }
         true
-    }
-
-    /// `HangingEntity.setDirection` (and `ItemFrame`'s, which also sets `xRot`) on the
-    /// tracked copy, which holds the entity's rotation that its camera reads.
-    fn face_hanging(&mut self, id: u32, yaw: f32, pitch: Option<f32>) {
-        let Some(t) = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.entities.get_mut(&(id as i32)))
-        else {
-            return;
-        };
-        (t.yaw, t.previous_yaw) = (yaw, yaw);
-        if let Some(pitch) = pitch {
-            (t.pitch, t.previous_pitch) = (pitch, pitch);
-        }
     }
 
     /// A `painting_variant` by its network id, preferring the synced registry entry over local resources.
@@ -303,22 +282,14 @@ impl ClientGame<'_> {
                 else {
                     continue;
                 };
-                let mut faced = None;
                 match (index, value) {
                     (0, Value::Byte(flags)) => f.invisible = (*flags as u8 & 0x20) != 0,
-                    (8, Value::Id(d)) => {
-                        f.facing = (*d).clamp(0, 5) as u8;
-                        faced = Some(f.entity_rotation());
-                    }
+                    (8, Value::Id(d)) => f.facing = (*d).clamp(0, 5) as u8,
                     (10, Value::Int(r)) => f.rotation = r.rem_euclid(8) as i8,
                     _ => {}
                 }
                 if let Some(item) = item {
                     f.item = item;
-                }
-                // `HangingEntity.onSyncedDataUpdated` runs `setDirection` again.
-                if let Some([yaw, pitch]) = faced {
-                    self.face_hanging(id, yaw, Some(pitch));
                 }
             } else if let Some(p) = self
                 .common
@@ -332,7 +303,6 @@ impl ClientGame<'_> {
                     (8, Value::Id(direction)) => {
                         if let Some(facing) = painting_facing(*direction) {
                             p.facing = facing;
-                            self.face_hanging(id, f32::from(facing) * 90.0, None);
                         }
                     }
                     // Painting.DATA_PAINTING_VARIANT_ID: the packet decoder resolved the holder.

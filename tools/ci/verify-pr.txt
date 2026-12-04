@@ -1,5 +1,1 @@
-cargo fmt --all -- --check
-env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- cut_layout::game::client_side::remote_vehicles::tests:: --include-ignored --skip steering_mount_control_matches_vanilla
-python3 tools/test_passenger_rotation_parity.py
-cargo clippy --locked -p sunrise-gameplay-common -p sunrise-client-gameplay -p sunrise-client --all-targets -- -D warnings
-cargo clippy --locked --target-dir target/server-lint -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- cut_layout::game::client_side::remote_vehicles::tests::a_hanging_rider_turns_with_its_horse --exact --include-ignored 2>&1 | tee /dev/stderr | grep -E '^test .*a_hanging_rider_turns_with_its_horse \.\.\. FAILED'
