@@ -295,9 +295,7 @@ fn a_far_move_snaps_by_the_packets_own_measure() {
     assert!(!MovePacket::Teleport.snaps(&idle, at(0.0), [60.0, 0.0, 0.0]));
 }
 
-/// A far sync puts the entity there and drops the steps it was walking;
-/// a rotation alone keeps the position it is headed for and turns there
-/// over the update interval.
+/// A far sync leaves the steps running, shifted by the jump; a rotation alone turns over the update interval.
 #[test]
 fn a_living_entitys_move_snaps_or_steps() {
     use {
@@ -314,7 +312,6 @@ fn a_living_entitys_move_snaps_or_steps() {
     let mut handler = SteppedInterpolation::new(3);
     // Walking to x 5 when the far sync comes.
     handler.interpolate_to(at(0.0, 0.0), Some(Path::Linear([5.0, 0.0, 0.0])), None);
-    assert!(handler.active());
     let far = [100.0, 0.0, 0.0];
     let snap = stepped_move(
         &mut handler,
@@ -325,9 +322,12 @@ fn a_living_entitys_move_snaps_or_steps() {
         Some((90.0, 0.0)),
     );
     assert_eq!(snap, Some(at(100.0, 90.0)));
-    assert!(!handler.active());
-    assert_eq!(handler.interpolate(), None, "no step back toward x 5");
+    assert!(handler.active());
+    // The step after it walks toward x 105, not back toward x 5.
+    let step = handler.step(at(100.0, 90.0), |_| true).unwrap();
+    assert!((step.position[0] - (100.0 + 5.0 / 3.0)).abs() < 1e-6);
     // A rotation-only move packet.
+    let mut handler = SteppedInterpolation::new(3);
     let turn = stepped_move(
         &mut handler,
         MovePacket::Move,
@@ -337,7 +337,13 @@ fn a_living_entitys_move_snaps_or_steps() {
         Some((180.0, 0.0)),
     );
     assert_eq!(turn, None);
-    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate()).collect();
+    let mut entity = at(100.0, 90.0);
+    let steps: Vec<_> = std::iter::from_fn(|| {
+        let at = handler.step(entity, |_| true)?;
+        entity = at;
+        Some(at)
+    })
+    .collect();
     assert_eq!(
         steps.iter().map(|s| s.yaw).collect::<Vec<_>>(),
         [120.0, 150.0, 180.0]
@@ -522,8 +528,7 @@ fn entity_interpolate_to_steps_observed_boat_and_refuses_simulated_bodies() {
     });
 }
 
-/// `Entity.setRot` keeps an interpolated step's yaw within a turn, while a
-/// far position sync's `snapTo` keeps the packet's raw angle.
+/// An interpolated step's yaw stays within a turn (`Entity.setRot`), a far sync's `snapTo` keeps the raw angle.
 #[test]
 #[ignore = "daily"]
 fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
@@ -541,8 +546,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             remote.loaded_sent = true;
             remote.entity_id = 7;
         }
-        // Both chunks must tick so distance, rather than chunk availability,
-        // determines whether a sync interpolates.
+        // Both chunks tick, so distance decides whether a sync interpolates.
         for x in [0, 7] {
             game.client.streaming.insert_remote(
                 &mut game.common.world,
@@ -571,8 +575,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             data: 0,
         }))
         .unwrap();
-        // More than 64 blocks: handleEntityPositionSync snaps, and snapTo
-        // keeps the packet's 570 degrees as it is.
+        // More than 64 blocks: snapTo keeps the packet's 570 degrees.
         game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
             id: 60,
             path: play::PositionPath::Linear([120.0, 64.0, 5.0]),
@@ -592,8 +595,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
         // snapTo's setOldPosAndRot: no interpolation from the old pose.
         assert_eq!(mob.previous, mob.core.position);
         assert_eq!((mob.previous_yaw, mob.previous_head_pitch), (570.0, 30.0));
-        // A near sync interpolates over the pig's three steps; each step goes
-        // through setRot, so the yaw is within one turn.
+        // A near sync interpolates over three steps, each through setRot.
         game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
             id: 60,
             path: play::PositionPath::Linear([121.0, 64.0, 5.0]),
@@ -614,8 +616,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .unwrap();
         assert_eq!(mob.yaw.to_bits(), 210.0f32.to_bits());
 
-        // A shulker's NO_OP handler: a near sync falls through to setRot (within
-        // a turn), a far one is snapTo again (raw, with the old pose reset).
+        // A shulker's NO_OP handler: a near sync is setRot, a far one snapTo.
         game.spawn_entity(61, "minecraft:shulker", [10.0, 64.0, 5.0], [0.0; 3]);
         game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
             id: 61,
@@ -681,9 +682,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
     });
 }
 
-/// `RemotePlayer.lerpMotion`/`aiStep` eases another player's motion over
-/// three ticks, while a mob this client doesn't simulate keeps 0.98 a tick;
-/// a spawn that reuses the id drops the ease.
+/// Another player's motion eases over three ticks while an observed mob keeps 0.98 a tick; a spawn or removal drops the ease.
 #[test]
 #[ignore = "daily"]
 fn a_remote_player_eases_its_motion_and_a_mob_decays() {

@@ -3,3 +3,7 @@ sunrise-client cut_layout::game::remote::tests::movement_snap_tests::client_enti
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::entity_interpolate_to_steps_observed_boat_and_refuses_simulated_bodies lib daily resources
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it lib daily resources
 sunrise-client cut_layout::game::remote::tests::movement_snap_tests::a_remote_player_eases_its_motion_and_a_mob_decays lib daily resources
+sunrise-client cut_layout::game::remote::tests::mob_interpolation_tests::a_far_position_sync_keeps_the_interpolation_and_the_motion lib daily resources
+sunrise-client cut_layout::game::remote::tests::mob_interpolation_tests::an_observed_mobs_own_move_carries_its_target_only_where_it_fits lib daily resources
+sunrise-client cut_layout::game::remote::tests::mob_interpolation_tests::a_shulkers_sync_is_measured_from_where_it_stands lib daily resources
+sunrise-client cut_layout::game::remote::tests::mob_interpolation_tests::a_far_teleport_slides_a_shulker_from_the_block_it_left lib daily resources
