@@ -252,7 +252,8 @@ pub fn layout(
     y += 17.0;
     let message_x = cell(mw);
     for line in &message {
-        let x = message_x + ((mw - font.width_text(line)) / 2.0).trunc();
+        // TextAlignment.CENTER halves the widget and the line width separately.
+        let x = message_x + (mw / 2.0).trunc() - (font.width_text(line) / 2.0).trunc();
         lines.push((line.clone(), x, y));
         y += 9.0;
     }
