@@ -221,7 +221,8 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
 /// answer; a stick a server's data makes a saddle equips too, and one whose component is removed
 /// or allows only cows does not. A baby pig can't wear it, and a saddled pig's slot takes
 /// nothing. A carrot made equippable is still the pig's food first: the mob's answer. A cookie
-/// poisons any parrot: the mob's answer.
+/// poisons any parrot: the mob's answer. Each click through `remote_use` ends at the mob with one
+/// interact, and swings only for a SUCCESS: the equip and the poisoned parrot.
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "daily"]
@@ -230,12 +231,15 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
     use sunrise_sim::{first_person_sim::Hand, mobs::Mob};
     mod_platform::testing::with_mods(Vec::new().into(), || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "EquipOnInteractTest").unwrap();
+            let (mut peer, _writer) = connect_menu_test(game);
+            peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
             game.player = Some(sunrise_sim::motion::PlayerMotion::new(
                 game.motion,
                 sunrise_core::geometry::Vec3::new(4.5, 100.0, 4.5),
             ));
+            // Looking down at the mob two blocks ahead (+z) of the player.
+            (game.yaw, game.pitch) = (0.0, 30.0);
             game.offhand = None;
             game.selected = 0;
             let place = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, kind: &str| {
@@ -244,7 +248,7 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                 game.entities.mobs.push(Mob::new(
                     7,
                     kind,
-                    sunrise_core::geometry::Vec3::new(0.5, 100.0, 0.5),
+                    sunrise_core::geometry::Vec3::new(4.5, 100.0, 6.5),
                     0.0,
                 ));
             };
@@ -277,12 +281,38 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                 game.common.inventory[game.common.selected] = Some(stack);
                 format!("{:?}", game.remote_mob_takes(0, Hand::Main))
             };
+            // The whole click: whether the arm swung, and what the server was sent.
+            let mut click = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                             stack: ItemStack| {
+                game.common.inventory[game.common.selected] = Some(stack);
+                while peer.recv().is_ok() {}
+                let swings = game.swings_started;
+                game.remote_use(mod_api::InteractionAttempt::Press);
+                let mut sent = Vec::new();
+                while let Ok((id, bytes)) = peer.recv() {
+                    match sunrise_protocol::packets::play::Serverbound::decode(id, &bytes) {
+                        Ok(sunrise_protocol::packets::play::Serverbound::Interact(_)) => {
+                            sent.push("interact")
+                        }
+                        Ok(sunrise_protocol::packets::play::Serverbound::UseItem(_)) => {
+                            sent.push("use_item")
+                        }
+                        _ => {}
+                    }
+                }
+                (game.swings_started != swings, sent)
+            };
             let saddle = || ItemStack::new("minecraft:saddle", 1);
             place(game, "minecraft:pig");
             assert_eq!(
                 answer(game, saddle()),
                 "Some(Equip)",
                 "a saddle on an adult pig"
+            );
+            assert_eq!(
+                click(game, saddle()),
+                (true, vec!["interact"]),
+                "the equip swings and ends the click"
             );
             assert_eq!(
                 answer(game, patched("minecraft:stick", Some(None))),
@@ -308,6 +338,21 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
             game.entities.mobs[0].extra.set_saddled(true);
             assert_eq!(
                 answer(game, saddle()),
+                "Some(Mob)",
+                "a saddled pig nobody rides is ridden"
+            );
+            // A rider makes it a vehicle, so the click reaches the occupied slot.
+            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut rider = Mob::new(
+                8,
+                kind,
+                sunrise_core::geometry::Vec3::new(4.5, 100.0, 6.5),
+                0.0,
+            );
+            rider.extra.mount = Some(7);
+            game.entities.mobs.push(rider);
+            assert_eq!(
+                answer(game, saddle()),
                 "None",
                 "the occupied slot takes nothing"
             );
@@ -317,11 +362,21 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                 "Some(Mob)",
                 "the pig's food comes first"
             );
+            assert_eq!(
+                click(game, patched("minecraft:carrot", Some(None))),
+                (false, vec!["interact"]),
+                "Animal.mobInteract's food is CONSUME: no swing"
+            );
             place(game, "minecraft:parrot");
             assert_eq!(
                 answer(game, ItemStack::new("minecraft:cookie", 1)),
                 "Some(Mob)",
                 "a cookie poisons any parrot"
+            );
+            assert_eq!(
+                click(game, ItemStack::new("minecraft:cookie", 1)),
+                (true, vec!["interact"]),
+                "the poisoned parrot swings"
             );
         })
     });
