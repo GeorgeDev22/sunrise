@@ -58,7 +58,7 @@ fn sync(game: &mut ClientGame<'_>, id: i32, to: [f64; 3], yaw: f32) {
     .unwrap();
 }
 
-fn mob(game: &ClientGame<'_>, id: u32) -> &Mob {
+fn mob<'a>(game: &'a ClientGame<'_>, id: u32) -> &'a Mob {
     game.common
         .entities
         .mobs
