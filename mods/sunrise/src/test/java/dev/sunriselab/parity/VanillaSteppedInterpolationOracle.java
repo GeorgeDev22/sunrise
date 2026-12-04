@@ -36,24 +36,12 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
- * How a client walks a living entity along the positions its server sends: a real pig in a client
- * level with its real {@code SteppedInterpolationHandler}, moved by {@code Entity.moveOrInterpolateTo}
- * on each move packet and by the handler's {@code interpolate} each tick. Both place it through the
- * entity's own {@code setPos} and {@code setRot}, so {@code setYRot} and {@code setXRot} wrap, clamp
- * and discard non-finite angles. The entities are constructed normally in an empty test level
- * so collision queries have initialized entity data and no geometry to collide with.
- * A motion packet is the entity's own {@code lerpMotion}, and each tick runs the handler's step,
- * then the entity's real {@code aiStep} up to its motion: {@code LivingEntity.aiStep}'s decay and
- * cutoffs for a pig, stopped at {@code applyInput}; for another player a {@code RemotePlayer}, whose
- * {@code aiStep} replaces it, stopped at {@code updateBob}.
- *
- * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker|P]} (a fresh
- * entity there with a handler of that many interpolation steps; a shulker keeps its {@code NO_OP}
- * handler, {@code P} makes it another player), {@code motion X Y Z} ({@code handleSetEntityMotion}),
- * {@code move L X Y Z} or {@code move S N (X Y Z TICKS)xN} or {@code move N} (no position), then
- * {@code R YAW PITCH} or {@code -} (no rotation), {@code sync X Y Z YAW PITCH} (a packet the client
- * puts the entity at with {@code snapTo}) and {@code tick}. Output (args[1]): the entity's position,
- * rotation, previous pose and motion after every event.
+ * A real pig (or shulker, or {@code RemotePlayer}) in a test level with its real handler, driven by
+ * {@code moveOrInterpolateTo}, {@code snapTo}, {@code lerpMotion} and each tick's {@code interpolate}
+ * and {@code aiStep} motion.
+ * Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker|P]}, {@code motion X Y Z},
+ * {@code move L X Y Z | S N (X Y Z TICKS)xN | N} then {@code R YAW PITCH | -}, {@code sync X Y Z YAW PITCH}
+ * and {@code tick}. Output (args[1]): position, rotation, previous pose and motion after every event.
  */
 public final class VanillaSteppedInterpolationOracle {
     /** Set when the handler starts walking to a packet ({@code onInterpolationStart}). */

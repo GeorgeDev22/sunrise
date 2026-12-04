@@ -6,8 +6,7 @@ use sunrise_world::stepped_interpolation::{
     Path, PosRot, RemotePlayerMotion, Start, SteppedInterpolation, mob_motion,
 };
 
-// Shulker.setPos centres the non-passenger on its block, including when
-// snapTo reapplies the position after recording the raw packet pose as old.
+// Shulker.setPos centres the non-passenger on its block.
 fn shulker_position([x, y, z]: [f64; 3]) -> [f64; 3] {
     [x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5]
 }
@@ -18,15 +17,12 @@ pub fn main() {
     let mut out = String::new();
     let mut handler = SteppedInterpolation::new(0);
     let mut entity = PosRot::default();
-    // A shulker's `createInterpolationHandler` is `NO_OP`: its moves fall
-    // through `moveOrInterpolateTo` to `setRot`, and only a packet snap is a
-    // `snapTo`.
+    // A shulker's handler is `NO_OP`: its moves fall through to `setRot`.
     let mut shulker = false;
     let mut player = false;
-    // `Entity.xo/yo/zo` and `yRotO/xRotO`: set by `setOldPosAndRot` each tick,
-    // and by `snapTo`.
+    // `Entity.xo/yo/zo` and `yRotO/xRotO`.
     let mut previous = PosRot::default();
-    // `Entity.deltaMovement`, and another player's `RemotePlayer.lerpMotion` target.
+    // `Entity.deltaMovement` and another player's `lerpMotion` target.
     let mut velocity = [0.0f64; 3];
     let mut player_motion = RemotePlayerMotion::default();
     for line in input.lines() {
@@ -90,8 +86,7 @@ pub fn main() {
                 } else {
                     match handler.interpolate_to(entity, path, rotation) {
                         Start::Snap(at) => {
-                            // A handler with no steps calls snapTo: setYRot and
-                            // setXRot, no turn taken off.
+                            // No steps: snapTo, no turn taken off.
                             entity.position = at.position;
                             entity.set_y_rot(at.yaw);
                             entity.set_x_rot(at.pitch);
@@ -104,8 +99,7 @@ pub fn main() {
                 }
             }
             "motion" => {
-                // handleSetEntityMotion: Entity.lerpMotion sets the motion; another
-                // player's RemotePlayer.lerpMotion keeps it as a target to ease to.
+                // handleSetEntityMotion: Entity.lerpMotion.
                 let v = [num(1), num(2), num(3)];
                 if player {
                     // RemotePlayer.lerpMotion stores a target; the current motion stays.
@@ -116,9 +110,7 @@ pub fn main() {
                 "m"
             }
             "sync" => {
-                // `handleEntityPositionSync`'s `entity.snapTo`: setPosRaw,
-                // setYRot, setXRot and setOldPosAndRot keep the packet's
-                // angles; an interpolation it had running is not cancelled.
+                // `handleEntityPositionSync`'s `snapTo`: the packet's angles, the interpolation keeps running.
                 entity.position = [num(1), num(2), num(3)];
                 entity.set_y_rot(f[4].parse().expect("yaw"));
                 entity.set_x_rot(f[5].parse().expect("pitch"));
@@ -131,10 +123,7 @@ pub fn main() {
             "tick" => {
                 // commonTick: setOldPosAndRot, then the handler's step.
                 previous = entity;
-                // adjustInterpolationTargetFromDeltas: the entity's own move and
-                // turn since the handler last placed it carry the target.
-                handler.follow(entity, |_| true);
-                let what = match handler.interpolate() {
+                let what = match handler.step(entity, |_| true) {
                     Some(at) => {
                         entity.position = at.position;
                         entity.set_rot(at.yaw, at.pitch);
@@ -142,9 +131,7 @@ pub fn main() {
                     }
                     None => "n",
                 };
-                // LivingEntity.aiStep's motion, after the tick's step: another
-                // player eases to its target, a mob keeps 0.98 unless it is
-                // interpolating, then drops an axis under 0.003.
+                // LivingEntity.aiStep's motion, after the tick's step.
                 velocity = if player {
                     player_motion.step(velocity)
                 } else {

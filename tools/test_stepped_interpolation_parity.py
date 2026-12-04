@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """Compare how a client walks a living entity along its server's positions with vanilla.
 
-A real pig in a client level, moved by vanilla's own `Entity.moveOrInterpolateTo`, its
-SteppedInterpolationHandler and `Entity.setRot` (VanillaSteppedInterpolationOracle), and sunrise-world's
-SteppedInterpolation with `PosRot::set_rot` replay the same packets and client ticks: move packets with
-and without a position or rotation, straight or stepped paths, repeats of the one the entity is headed
-for, packets a tick apart that pile up and others after it stopped, for update intervals of 0 to 3 ticks, turns past a full circle, pitches past the ±90 clamp, rotations
-that aren't finite (which `setYRot`/`setXRot` discard), packet snaps (`sync`, `snapTo` keeps the raw
-angles) and a shulker's `NO_OP` handler, plus a punched pig's knockback as the server sends it (its
-first move at once, `needsSync`, then every update interval). The entity's position and rotation after
-every event must match bit for bit, and the previous pose (`xo/yo/zo`, `yRotO/xRotO`) is compared on
-every line too. The game places mobs with the same `PosRot::set_rot` (and `set_y_rot`/`set_x_rot`
-for a snap), and shifts a running interpolation by the entity's own move on the next tick. Nothing else moves the entity (riding, physics).
+A real pig in a client level (vanilla's `Entity.moveOrInterpolateTo`, SteppedInterpolationHandler, `snapTo`,
+`lerpMotion` and `aiStep`'s motion; VanillaSteppedInterpolationOracle) and sunrise-world's SteppedInterpolation
+replay the same packets and ticks: moves with and without a position or rotation, straight or stepped, repeated or
+piled up, intervals of 0 to 3 ticks, turns past a circle, pitches past the clamp, non-finite angles, packet snaps (a
+far sync mid-interpolation included), a shulker's `NO_OP` handler, another player's motion ease and a punched pig's
+knockback. The position, rotation, previous pose and motion after every event must match bit for bit.
 """
 import os
 import random
@@ -109,8 +104,7 @@ def cases(count, seed):
             last = line
             lines.append(line)
             lines += ['tick'] * rng.choice([0, 1, 1, 2, 3, 6])
-    # A handler with no steps (`case 0`) calls `snapTo` on every move, and so
-    # does a packet the client puts the entity at with `sync`.
+    # A handler with no steps (`case 0`) calls `snapTo` on every move, as `sync` does.
     for _ in range(count // 60):
         p = [rng.uniform(-100, 100), rng.uniform(-64, 300), rng.uniform(-100, 100)]
         yaw, pitch = rotation(rng)
@@ -129,14 +123,20 @@ def cases(count, seed):
                 if odd.random() < 0.1:
                     yaw2 = odd.choice(NON_FINITE)
                 lines.append(f'sync {far[0]!r} {far[1]!r} {far[2]!r} {angle(yaw2)} {angle(pitch2)}')
-    # A far position sync on a mob that is mid-interpolation: vanilla does not
-    # cancel the handler, and the next tick shifts what is left by the jump.
+    # A far sync mid-interpolation: the handler keeps running, shifted by the jump.
     for _ in range(count // 60):
         p = [rng.uniform(-100, 100), rng.uniform(-64, 300), rng.uniform(-100, 100)]
         yaw, pitch = rotation(rng)
         lines.append(f'case {rng.choice([1, 2, 3])} {p[0]!r} {p[1]!r} {p[2]!r} {yaw!r} {pitch!r}')
         q = position(rng, p)
-        lines.append(f'move L {q[0]!r} {q[1]!r} {q[2]!r} R {angle(yaw)} {angle(pitch)}')
+        if rng.random() < 0.5:
+            lines.append(f'move L {q[0]!r} {q[1]!r} {q[2]!r} R {angle(yaw)} {angle(pitch)}')
+        else:
+            steps = []
+            for _ in range(rng.randrange(2, 4)):
+                q = position(rng, q)
+                steps.append(f'{q[0]!r} {q[1]!r} {q[2]!r} {rng.randrange(1, 4)}')
+            lines.append(f'move S {len(steps)} ' + ' '.join(steps) + f' R {angle(yaw)} {angle(pitch)}')
         lines.append('tick')
         far = [q[0] + rng.choice([-300, 300]), q[1] + rng.uniform(-20, 20),
                q[2] + rng.choice([-300, 300])]
@@ -145,8 +145,7 @@ def cases(count, seed):
             yaw2 = odd.choice(NON_FINITE)
         lines.append(f'sync {far[0]!r} {far[1]!r} {far[2]!r} {angle(yaw2)} {angle(pitch2)}')
         lines += ['tick'] * rng.choice([1, 2, 3, 4])
-    # A shulker's `NO_OP` handler: an ordinary move falls through to setRot
-    # (within a turn), a packet snap keeps the raw angles.
+    # A shulker's `NO_OP` handler: a move is setRot, a packet snap keeps the raw angles.
     for _ in range(count // 100):
         p = [rng.uniform(-50, 50), rng.uniform(0, 128), rng.uniform(-50, 50)]
         lines.append(f'case 0 {p[0]!r} {p[1]!r} {p[2]!r} 570.0 0.0 shulker')
