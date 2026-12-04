@@ -26,6 +26,7 @@ pub fn stepped_move(
     rotation: Option<(f32, f32)>,
 ) -> Option<PosRot> {
     if packet.snaps(handler, entity, to) {
+        handler.cancel();
         let (yaw, pitch) = rotation.unwrap_or((entity.yaw, entity.pitch));
         return Some(PosRot {
             position: to,
