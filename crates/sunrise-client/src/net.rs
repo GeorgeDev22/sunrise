@@ -2693,7 +2693,12 @@ fn configure(
                 })))
                 .map_err(|error| Reason::plain(error.to_string()))?;
                 let (registries, datapacks, custom_registries) = match ready.recv() {
-                    Ok(result) => result?,
+                    Ok(result) => result.map_err(|failure| match failure {
+                        configuration::FinishFailure::Reason(reason) => reason,
+                        configuration::FinishFailure::Transport(error) => {
+                            connection_lost(error, lang)
+                        }
+                    })?,
                     Err(_) => {
                         if let Some(reason) = config.take_packet_error() {
                             return Err(reason);
