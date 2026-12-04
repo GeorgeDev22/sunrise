@@ -1,5 +1,7 @@
 use self::block_entity_tick::ResidentBlockEntityAccess;
 use crate::game::ServerGame;
+#[cfg(test)]
+use crate::game::server_side::server_lifecycle::interrupted_turn_tests::landing_probe;
 use mod_api::BlockPlacement;
 pub use sunrise_gameplay_common::game::native_hooks::mob_kind;
 pub use sunrise_gameplay_common::game::native_hooks::*;
@@ -447,6 +449,8 @@ impl crate::game::ServerGame<'_> {
         pos: BlockPos,
         write: sunrise_world::level::LandingWrite,
     ) {
+        #[cfg(test)]
+        landing_probe(self, pos);
         let at = [pos.x, pos.y, pos.z];
         match write {
             // `Level.setBlockAndUpdate`: flag 3, the neighbours and the clients.

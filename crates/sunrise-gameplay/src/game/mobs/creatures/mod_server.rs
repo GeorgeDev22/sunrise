@@ -5200,65 +5200,44 @@ impl crate::game::ServerGame<'_> {
                 p.position.z + w,
             ),
         );
-        Some(PlayerView {
-            position: p.position,
-            bounds,
-            eye: [
-                p.position.x,
-                p.position.y + f64::from(p.dimensions.eye_height),
-                p.position.z,
-            ],
-            alive: !p.health.dead_or_dying(),
-            invulnerable: p.invulnerable
-                || p.health.permanently_invulnerable
-                || p.health.invulnerable_time > 0,
-            // EntitySelector.NO_CREATIVE_OR_SPECTATOR.
-            creative: self.common.creative || self.common.spectator(),
-            sneaking: self.server_acting_sneak(),
-            swimming: p.swimming,
-            look: view_vector(self.common.yaw, self.common.pitch),
-            main_hand: self.common.held().map(|s| s.item.clone()),
-            off_hand: self.common.offhand.as_ref().map(|s| s.item.clone()),
-            head: self.common.armor[0].as_ref().map(|s| s.item.clone()),
-            chest: self.common.armor[1].as_ref().map(|s| s.item.clone()),
-            legs: self.common.armor[2].as_ref().map(|s| s.item.clone()),
-            feet: self.common.armor[3].as_ref().map(|s| s.item.clone()),
-            armor_cover: self.common.armor.iter().filter(|a| a.is_some()).count() as f32 / 4.0,
-            invisible: self.common.potions.effects.get("invisibility").is_some(),
-            spectator: self.common.spectator(),
-            gold_armor: self.wearing_gold(),
-            hurt_by: self.player_hurt_by(),
-            last_hurt: p.health.last_hurt_mob,
-            velocity: p.velocity,
-            yaw: self.common.yaw,
-            sprinting: p.sprinting,
-            riding: self.common.riding.is_some(),
-            hero: self
-                .common
-                .potions
-                .effects
-                .get("hero_of_the_village")
-                .is_some(),
-            effects: self
-                .common
-                .potions
-                .effects
-                .list
-                .iter()
-                .map(|e| e.id)
-                .collect(),
-            uuid: self.acting_uuid(),
-            allies: std::sync::Arc::new(self.player_allies()),
-            remote: false,
-            sleeping: self.common.sleeping.is_some(),
-            sleep_timer: self.common.sleep_timer,
-            passenger: self.common.riding.is_some(),
-            riding_vehicle: self.common.riding,
-            vehicle: self
-                .common
-                .riding
-                .and_then(|id| self.mob_player_vehicle(id)),
-        })
+        Some(
+            sunrise_gameplay::lan::mob_players::player_view_from_motion!(
+                p,
+                p.position,
+                bounds,
+                [
+                    p.position.x,
+                    p.position.y + f64::from(p.dimensions.eye_height),
+                    p.position.z,
+                ],
+                self.common.armor,
+                self.common.potions.effects,
+                creative: self.common.creative || self.common.spectator(),
+                sneaking: self.server_acting_sneak(),
+                look: view_vector(self.common.yaw, self.common.pitch),
+                main_hand: self.common.held().map(|s| s.item.clone()),
+                off_hand: self.common.offhand,
+                spectator: self.common.spectator(),
+                gold_armor: self.wearing_gold(),
+                hurt_by: self.player_hurt_by(),
+                velocity: p.velocity,
+                yaw: self.common.yaw,
+                sprinting: p.sprinting,
+                hero: self
+                    .common
+                    .potions
+                    .effects
+                    .get("hero_of_the_village")
+                    .is_some(),
+                uuid: self.acting_uuid(),
+                allies: std::sync::Arc::new(self.player_allies()),
+                remote: false,
+                sleeping: self.common.sleeping.is_some(),
+                sleep_timer: self.common.sleep_timer,
+                vehicle_id: self.common.riding,
+                vehicle_view: |id| self.mob_player_vehicle(id),
+            ),
+        )
     }
     #[expect(
         clippy::needless_arbitrary_self_type,
