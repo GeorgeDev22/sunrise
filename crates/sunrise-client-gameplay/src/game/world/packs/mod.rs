@@ -1063,9 +1063,7 @@ impl ReloadOverlay {
     }
     /// Whether the fade-in was drawn or `waited` reached the deadline (a hidden window may never draw).
     pub(in crate::game) fn fade_in_done(&self, now: Instant, waited: Duration) -> bool {
-        if waited >= OVERLAY_FADE_IN_DEADLINE {
-            return true;
-        }
+        let _ = waited;
         match self.fade_in {
             Some(at) => now.saturating_duration_since(at) >= OVERLAY_FADE_IN,
             None => false,
