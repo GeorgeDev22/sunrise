@@ -1,4 +1,5 @@
 cargo fmt --all -- --check
-cargo clippy --locked -p sunrise-client-render -p sunrise-client --all-targets -- -D warnings
+cargo clippy --locked -p sunrise-client-gameplay -p sunrise-client --all-targets -- -D warnings
+cargo clippy --locked --target-dir target/server-lint -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
 env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- remote_vehicles --include-ignored --skip steering_mount_control_matches_vanilla
-python3 tools/parity.py camera
+python3 tools/parity.py passenger_rotation
