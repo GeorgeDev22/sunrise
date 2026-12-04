@@ -421,8 +421,7 @@ pub struct Remote {
     pub(in crate::game) stepped: HashMap<i32, SteppedInterpolation>,
     /// `LivingEntity.lerpHeadTo`: the head yaw and the ticks left to reach it.
     pub(in crate::game) head_lerps: HashMap<i32, (f32, u32)>,
-    /// Other players' `RemotePlayer.lerpMotion`: the server's motion they
-    /// ease to.
+    /// Other players' `RemotePlayer.lerpMotion` targets.
     pub(in crate::game) player_motions: HashMap<i32, RemotePlayerMotion>,
     /// The happy ghast the player just got off, until the server's teleport
     /// puts the player on top of it (`place_ghast_under`).

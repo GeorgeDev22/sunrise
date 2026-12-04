@@ -8,13 +8,7 @@
 
 use std::collections::VecDeque;
 
-/// The start of `LivingEntity.aiStep` on a client for a mob it doesn't
-/// simulate (`canSimulateMovement` false), after this tick's `commonTick`
-/// step: while it isn't interpolating, its motion (the server's last
-/// `set_entity_motion`, which `Entity.lerpMotion` set as it came) keeps
-/// 0.98 of itself; then an x, y or z under 0.003 drops to zero. Another
-/// player runs `RemotePlayer.aiStep` instead, which has neither
-/// ([`RemotePlayerMotion`]).
+/// `LivingEntity.aiStep`'s motion for a mob this client doesn't simulate: 0.98 of itself unless interpolating, then an axis under 0.003 drops to zero.
 pub fn mob_motion(motion: [f64; 3], interpolating: bool) -> [f64; 3] {
     let motion = if interpolating {
         motion
@@ -24,9 +18,7 @@ pub fn mob_motion(motion: [f64; 3], interpolating: bool) -> [f64; 3] {
     motion.map(|v| if v.abs() < 0.003 { 0.0 } else { v })
 }
 
-/// `RemotePlayer`'s motion: `lerpMotion` keeps the server's motion as a
-/// target, which `aiStep` eases to over the player type's update interval
-/// and one tick more.
+/// `RemotePlayer`'s motion: `lerpMotion` sets a target `aiStep` eases to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RemotePlayerMotion {
     target: [f64; 3],
@@ -41,8 +33,7 @@ impl RemotePlayerMotion {
             steps: 3,
         };
     }
-    /// `RemotePlayer.aiStep`'s `addDeltaMovement`: the player's motion a
-    /// tick closer to the target, while steps are left.
+    /// `RemotePlayer.aiStep`'s `addDeltaMovement`: a tick closer to the target.
     pub fn step(&mut self, motion: [f64; 3]) -> [f64; 3] {
         if self.steps == 0 {
             return motion;
@@ -62,22 +53,18 @@ pub struct PosRot {
 }
 
 impl PosRot {
-    /// `Entity.setRot`, as `setPos`/`setRot` place an entity at a step: the
-    /// yaw kept within a turn (`yRot % 360.0F`), the pitch too, both through
-    /// `setYRot` and `setXRot`.
+    /// `Entity.setRot`: yaw and pitch within a turn, through `setYRot` and `setXRot`.
     pub fn set_rot(&mut self, yaw: f32, pitch: f32) {
         self.set_y_rot(yaw % 360.0);
         self.set_x_rot(pitch % 360.0);
     }
-    /// `Entity.setYRot` (`snapTo` calls it with the packet's yaw as it is):
-    /// a yaw that isn't finite is discarded, keeping the old one.
+    /// `Entity.setYRot`: a yaw that isn't finite is discarded.
     pub fn set_y_rot(&mut self, yaw: f32) {
         if yaw.is_finite() {
             self.yaw = yaw;
         }
     }
-    /// `Entity.setXRot`: the pitch within a turn and clamped to ±90; one that
-    /// isn't finite is discarded.
+    /// `Entity.setXRot`: the pitch within a turn and clamped to ±90; a non-finite one is discarded.
     pub fn set_x_rot(&mut self, pitch: f32) {
         if pitch.is_finite() {
             self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
@@ -246,37 +233,12 @@ impl SteppedInterpolation {
         self.remaining_ticks = 0.0;
         self.speed = 1.0;
     }
-    /// Advance the interpolation one client tick after [`Self::follow`]
-    /// applies any position or rotation changes since the last step. Returns
-    /// the next pose, or `None` if the handler has no interpolation to advance.
-    pub fn interpolate(&mut self) -> Option<PosRot> {
+    /// `AbstractInterpolationHandler.interpolate` for the entity now at `entity`: its own move and
+    /// turn since the last step carry the target along (the move only where `fits`), then the next pose.
+    pub fn step(&mut self, entity: PosRot, fits: impl FnOnce([f64; 3]) -> bool) -> Option<PosRot> {
         if !self.active() {
             self.cancel();
             return None;
-        }
-        // adjustInterpolationTargetFromDeltas' addRotation, with no turn of
-        // the entity's own left to apply: the +0.0 still makes a -0.0 angle
-        // 0.0, as vanilla's does.
-        self.add_rotation(0.0, 0.0);
-        // doInterpolate: getNewPositionAndRotation, then advance by the
-        // level's relative tick speed (1 at the normal tick rate).
-        let at = self.new_position();
-        self.advance(1.0);
-        // setLastPositionAndRotation: the rotation setRot applied (setXRot clamps the
-        // pitch, an angle that isn't finite is kept), so only the entity's own turns move
-        // the steps later.
-        self.placed.position = at.position;
-        self.placed.set_rot(at.yaw, at.pitch);
-        Some(at)
-    }
-    /// `adjustInterpolationTargetFromDeltas`, at the start of `interpolate`:
-    /// what the entity, now at `entity`, moved and turned by itself since the
-    /// handler last put it carries the target and its steps along, the move
-    /// only where `fits` says the entity fits at the moved target
-    /// (`adjustInterpolationPosition`'s `noCollision`).
-    pub fn follow(&mut self, entity: PosRot, fits: impl FnOnce([f64; 3]) -> bool) {
-        if !self.active() {
-            return;
         }
         let moved: [f64; 3] = [0, 1, 2].map(|i| entity.position[i] - self.placed.position[i]);
         if moved.iter().map(|d| d * d).sum::<f64>() > f64::from(1.0e-5_f32) {
@@ -289,7 +251,15 @@ impl SteppedInterpolation {
             entity.yaw - self.placed.yaw,
             entity.pitch - self.placed.pitch,
         );
-        self.placed = entity;
+        let at = self.new_position();
+        self.advance(1.0);
+        // setLastPositionAndRotation: as setRot left the entity, so only its own turns move the steps later.
+        self.placed = PosRot {
+            position: at.position,
+            ..entity
+        };
+        self.placed.set_rot(at.yaw, at.pitch);
+        Some(at)
     }
     /// `InterpolationData.addDelta`: the target, every step left and the
     /// step being walked from move by `delta`.
@@ -414,7 +384,7 @@ mod tests {
         let mut entity = at(0.0);
         h.interpolate_to(entity, Some(Path::Linear([0.3, 0.0, 0.0])), None);
         let mut seen = Vec::new();
-        while let Some(p) = h.interpolate() {
+        while let Some(p) = h.step(entity, |_| true) {
             entity = p;
             seen.push((p.position[0] * 1000.0).round() / 1000.0);
         }
@@ -431,11 +401,10 @@ mod tests {
         for (fits, target, second) in [(true, 3.5, 2.5), (false, 3.0, 2.0)] {
             let mut h = SteppedInterpolation::new(3);
             h.interpolate_to(at(0.0), Some(Path::Linear([3.0, 0.0, 0.0])), None);
-            let first = h.interpolate().unwrap();
+            let first = h.step(at(0.0), |_| true).unwrap();
             assert!((first.position[0] - 1.0).abs() < 1e-6);
-            h.follow(at(1.5), |_| fits);
+            let next = h.step(at(1.5), |_| fits).unwrap();
             assert!((h.heading(at(1.5)).position[0] - target).abs() < 1e-6);
-            let next = h.interpolate().unwrap();
             assert!((next.position[0] - second).abs() < 1e-6, "{fits}: {next:?}");
         }
     }
@@ -447,12 +416,12 @@ mod tests {
         let mut ticks = 0;
         for k in 1..=4 {
             h.interpolate_to(entity, Some(Path::Linear([f64::from(k), 0.0, 0.0])), None);
-            if let Some(p) = h.interpolate() {
+            if let Some(p) = h.step(entity, |_| true) {
                 entity = p;
             }
             ticks += 1;
         }
-        while let Some(p) = h.interpolate() {
+        while let Some(p) = h.step(entity, |_| true) {
             entity = p;
             ticks += 1;
         }

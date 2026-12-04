@@ -1080,8 +1080,6 @@ impl crate::game::ClientGame<'_> {
                     && self.client.remote.as_ref().is_some_and(|r| {
                         r.remote_player_info_game_mode(id as i32) == Some(SPECTATOR)
                     });
-            let r = self.client.remote.as_mut().unwrap();
-            let stepped = &mut r.stepped;
             let m = &mut self.common.entities.mobs[i];
             let section_from = m.core.position;
             if player {
@@ -1164,25 +1162,18 @@ impl crate::game::ClientGame<'_> {
             // LivingEntity.updateSwingTime.
             m.anim.attack_anim_o = m.anim.attack_anim;
             sunrise_sim::mobs::ai::tick_swing(m);
-            // Entity.tick: the SteppedInterpolationHandler's step, its target
-            // carried by the entity's own move and turn since the last step
-            // (`adjustInterpolationTargetFromDeltas`), where the entity fits.
-            {
-                let mut scene = sunrise_level::collisions::SceneCollisions {
-                    world: &self.common.world,
-                    binding: self.common.collision,
-                    subject: None,
-                };
-                let at = stepped.get_mut(&(m.core.id as i32)).and_then(|h| {
-                    h.follow(mob_pos_rot(m), |to| {
-                        let bounds = m.bounds_at(Vec3::new(to[0], to[1], to[2]));
-                        scene.unobstructed(bounds).unwrap_or(false)
-                    });
-                    h.interpolate()
-                });
-                if let Some(at) = at {
-                    place_interpolated(m, at);
-                }
+            // Entity.tick's SteppedInterpolationHandler step.
+            let interpolated = {
+                let pose = mob_pos_rot(m);
+                let stepped = &mut self.client.remote.as_mut().unwrap().stepped;
+                stepped.get_mut(&(id as i32)).map(|h| {
+                    let at = h.step(pose, |to| super::motion::mob_fits_at(&self.common, i, to));
+                    (at, h.active())
+                })
+            };
+            let interpolating = interpolated.is_some_and(|(_, active)| active);
+            if let Some((Some(at), _)) = interpolated {
+                place_interpolated(&mut self.common.entities.mobs[i], at);
             }
             // `ClientLevel.tickNonPassenger`'s `commonTick` interpolated the
             // entity before `Player.tick`, which `Pre` precedes.
@@ -1204,22 +1195,16 @@ impl crate::game::ClientGame<'_> {
                 m.head_yaw += wrap_degrees(*yaw - m.head_yaw) / *steps as f32;
                 *steps -= 1;
             }
-            // LivingEntity.aiStep for a mob this client does not simulate (a
-            // driven mount was skipped above); RemotePlayer.aiStep, which
-            // replaces it, for another player.
+            // LivingEntity.aiStep's motion for an observed mob, RemotePlayer.aiStep's for another player.
             {
                 let r = self.client.remote.as_mut().unwrap();
                 let motion = [m.core.velocity.x, m.core.velocity.y, m.core.velocity.z];
-                let stepped_active = r
-                    .stepped
-                    .get(&(m.core.id as i32))
-                    .is_some_and(|h| h.active());
                 let eased = if player {
                     r.player_motions
                         .get_mut(&(m.core.id as i32))
                         .map_or(motion, |ease| ease.step(motion))
                 } else {
-                    sunrise_world::stepped_interpolation::mob_motion(motion, stepped_active)
+                    sunrise_world::stepped_interpolation::mob_motion(motion, interpolating)
                 };
                 m.core.velocity = Vec3::new(eased[0], eased[1], eased[2]);
             }
@@ -1578,14 +1563,28 @@ impl crate::game::ClientGame<'_> {
         let Some(r) = self.client.remote.as_mut() else {
             return;
         };
+        let mut scene = sunrise_level::collisions::SceneCollisions {
+            world: &self.common.world,
+            binding: self.common.collision,
+            subject: None,
+        };
         for a in &mut self.common.entities.armor_stands {
             if !ticks(a.core.id) {
                 continue;
             }
-            let step = r
-                .stepped
-                .get_mut(&(a.core.id as i32))
-                .and_then(|h| h.interpolate());
+            let step = r.stepped.get_mut(&(a.core.id as i32)).and_then(|h| {
+                let pose = PosRot {
+                    position: a.core.position.components(),
+                    yaw: a.yaw,
+                    pitch: a.pitch,
+                };
+                h.step(pose, |to| {
+                    let shift = Vec3::new(to[0], to[1], to[2]).subtract(a.core.position);
+                    scene
+                        .unobstructed(a.bounds().move_by(shift))
+                        .unwrap_or(false)
+                })
+            });
             a.interpolate(step.map(|at| {
                 let p = at.position;
                 (Vec3::new(p[0], p[1], p[2]), at.yaw, at.pitch)

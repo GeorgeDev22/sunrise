@@ -15,11 +15,8 @@ pub enum MovePacket {
 
 /// A move `packet` to `to` for a living entity at `entity`, through its
 /// handler (`interpolateTo`): where it is put at once, if anywhere. A move
-/// too big to interpolate is a `snapTo`; vanilla leaves the handler running
-/// and its next step shifts what is left by the jump
-/// (`adjustInterpolationTargetFromDeltas`), which this handler doesn't port,
-/// so the steps are dropped instead. That is the same for an entity that
-/// wasn't moving, as a teleported one usually isn't.
+/// too big to interpolate is a `snapTo`, which leaves the handler running:
+/// its next step shifts what is left by the jump.
 pub fn stepped_move(
     handler: &mut SteppedInterpolation,
     packet: MovePacket,
@@ -29,7 +26,6 @@ pub fn stepped_move(
     rotation: Option<(f32, f32)>,
 ) -> Option<PosRot> {
     if packet.snaps(handler, entity, to) {
-        handler.cancel();
         let (yaw, pitch) = rotation.unwrap_or((entity.yaw, entity.pitch));
         return Some(PosRot {
             position: to,

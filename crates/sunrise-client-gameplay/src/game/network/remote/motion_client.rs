@@ -2,9 +2,7 @@ pub(in crate::game::client_side) use super::movement::stepped_move;
 use super::*;
 use sunrise_gameplay_common::game::entity::Entity;
 
-/// A mob's rotation set through `PosRot`'s setters: `Entity.setRot` keeps the
-/// yaw within a turn (a mount taken over next reports it), and every setter
-/// discards an angle that isn't finite.
+/// A mob's rotation through `PosRot`'s setters (`Entity.setRot`'s turn, no non-finite angle).
 fn rotate_mob(m: &mut Mob, set: impl FnOnce(&mut PosRot)) {
     let mut rotation = PosRot {
         position: [0.0; 3],
@@ -15,9 +13,14 @@ fn rotate_mob(m: &mut Mob, set: impl FnOnce(&mut PosRot)) {
     (m.yaw, m.head_pitch) = (rotation.yaw, rotation.pitch);
 }
 
-/// `Entity.snapTo`'s `setPosRaw`, `setYRot`, `setXRot` and `setOldPosAndRot`
-/// on a mob: the packet's angles as they are, no turn taken off, and no
-/// interpolation from the old pose.
+/// `Entity.setOldPosAndRot` on a mob.
+fn set_old_pose(m: &mut Mob, old: PosRot) {
+    m.previous = Vec3::new(old.position[0], old.position[1], old.position[2]);
+    m.previous_yaw = old.yaw;
+    m.previous_head_pitch = (old.pitch % 360.0).clamp(-90.0, 90.0);
+}
+
+/// `Entity.snapTo` on a mob: the packet's angles as they are, no interpolation from the old pose.
 fn snap_mob(m: &mut Mob, at: PosRot) {
     m.core.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
     rotate_mob(m, |r| {
@@ -27,6 +30,58 @@ fn snap_mob(m: &mut Mob, at: PosRot) {
     m.previous = m.core.position;
     m.previous_yaw = m.yaw;
     m.previous_head_pitch = m.head_pitch;
+}
+
+/// `adjustInterpolationPosition`'s `level.noCollision(mob, box)` for `mobs[i]` at `to`.
+pub(in crate::game::client_side) fn mob_fits_at(
+    game: &sunrise_gameplay_common::game::CommonGame<'_>,
+    i: usize,
+    to: [f64; 3],
+) -> bool {
+    use sunrise_core::geometry::COLLISION_EPSILON;
+    use sunrise_level::collisions::{EntityCollisions, SceneCollisions, no_collision_with_context};
+    use sunrise_sim::entity_solids::{Mover, Solids};
+    let mob = &game.entities.mobs[i];
+    let bounds = mob.bounds_at(Vec3::new(to[0], to[1], to[2]));
+    let tags = &game
+        .server_items
+        .as_deref()
+        .unwrap_or_else(|| game.res.items())
+        .entity_type_tags;
+    let (context, subject) = mob.support_collision(Some(tags));
+    let scene = SceneCollisions {
+        world: &game.world,
+        binding: game.collision,
+        subject: Some(subject),
+    };
+    let solids = Solids::new(
+        Mover::Mob {
+            id: mob.core.id,
+            happy_ghast: mob.species() == sunrise_sim::mobs::Species::HappyGhast,
+            mount: mob.extra.mount,
+        },
+        Some(bounds.inflate(Vec3::new(
+            COLLISION_EPSILON,
+            COLLISION_EPSILON,
+            COLLISION_EPSILON,
+        ))),
+    );
+    let boxes: Vec<_> = game
+        .entities
+        .mobs
+        .iter()
+        .filter(|other| solids.takes(other.solid_kind()))
+        .map(|other| other.solid_candidate())
+        .filter(|c| solids.accepts(c, || None))
+        .map(|c| c.bounds)
+        .collect();
+    let mut collisions = EntityCollisions::with_border(
+        scene,
+        game.border.geometry(),
+        [mob.core.position.x, mob.core.position.z],
+    );
+    collisions.entities = &boxes;
+    no_collision_with_context(&mut collisions, bounds, context)
 }
 
 #[cfg(feature = "client")]
@@ -63,25 +118,17 @@ impl crate::game::ClientGame<'_> {
         &mut self,
         i: usize,
     ) -> Option<(Vec3, f32, f32)> {
-        let id = self.common.entities.mobs[i].core.id as i32;
+        let m = &self.common.entities.mobs[i];
+        let id = m.core.id as i32;
+        let before = (m.core.position, m.yaw, m.head_pitch);
         let handler = self
             .client
             .remote
             .as_mut()
             .and_then(|r| r.stepped.get_mut(&id))?;
-        let m = &mut self.common.entities.mobs[i];
-        let mut scene = sunrise_level::collisions::SceneCollisions {
-            world: &self.common.world,
-            binding: self.common.collision,
-            subject: None,
-        };
-        handler.follow(mob_pos_rot(m), |to| {
-            let bounds = m.bounds_at(Vec3::new(to[0], to[1], to[2]));
-            scene.unobstructed(bounds).unwrap_or(false)
-        });
-        let before = (m.core.position, m.yaw, m.head_pitch);
-        let at = handler.interpolate()?;
-        place_interpolated(m, at);
+        let at = handler.step(mob_pos_rot(m), |to| mob_fits_at(&self.common, i, to))?;
+        place_interpolated(&mut self.common.entities.mobs[i], at);
+        let m = &self.common.entities.mobs[i];
         // A step that crosses a section is filed where it happens.
         let to = m.core.position;
         if to != before.0 {
@@ -111,14 +158,11 @@ impl crate::game::ClientGame<'_> {
             Some(Path::Linear(at.position)),
             Some((at.yaw, at.pitch)),
         ) {
-            // The handler's steps are 0, so `interpolateTo` calls `snapTo`:
-            // setPosRaw, setYRot, setXRot and setOldPosAndRot keep the
-            // packet's angles and drop the old pose.
+            // Zero steps: `interpolateTo` calls `snapTo`, keeping the packet's angles and dropping the old pose.
             snap_mob(m, to);
         }
     }
-    /// Force an interpolation handler of `steps` ticks for a fixture: a
-    /// zero-step handler is what makes `interpolate_driven_mount_to` snap.
+    /// A handler of `steps` ticks for a fixture (zero makes `interpolate_driven_mount_to` snap).
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_stepped_steps_for_test(&mut self, id: u32, steps: i32) {
         self.client
@@ -331,14 +375,27 @@ impl crate::game::ClientGame<'_> {
                     .map(|m| [m.core.position.x, m.core.position.y, m.core.position.z])
             })
             .unwrap_or([0.0; 3]);
-        // `tooBigToInterpolate` as the packet's handler measures it: a
-        // position sync more than 64 blocks away is a `snapTo`.
-        let snap = matches!(packet, MovePacket::PositionSyncSnap)
-            || (matches!(packet, MovePacket::Teleport | MovePacket::PositionSync)
-                && tracked.is_some_and(|t| {
-                    let d = [0, 1, 2].map(|i| position[i] - t[i]);
-                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 4096.0
-                }));
+        // `tooBigToInterpolate`: a mob measures it from its own pose, any other entity from its tracked position.
+        let snap = match mob.as_deref() {
+            Some(m) => {
+                let idle = SteppedInterpolation::new(0);
+                let handler = self
+                    .client
+                    .remote
+                    .as_ref()
+                    .and_then(|r| r.stepped.get(&id))
+                    .unwrap_or(&idle);
+                packet.snaps(handler, mob_pos_rot(m), position)
+            }
+            None => {
+                matches!(packet, MovePacket::PositionSyncSnap)
+                    || (matches!(packet, MovePacket::Teleport | MovePacket::PositionSync)
+                        && tracked.is_some_and(|t| {
+                            let d = [0, 1, 2].map(|i| position[i] - t[i]);
+                            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 4096.0
+                        }))
+            }
+        };
         if self.client.remote.is_some() {
             if let Some(r) = self.client.remote.as_mut() {
                 if let Some(t) = r.entities.get_mut(&id) {
@@ -384,28 +441,42 @@ impl crate::game::ClientGame<'_> {
                     if m.species() == sunrise_sim::mobs::Species::Shulker {
                         r.stepped.remove(&id);
                         if snap {
-                            // snapTo stores the raw pose, then reapplyPosition runs setPos.
                             let (yaw, pitch) = rotation.unwrap_or((m.yaw, m.head_pitch));
-                            snap_mob(
-                                m,
-                                PosRot {
-                                    position,
-                                    yaw,
-                                    pitch,
-                                },
-                            );
-                            if let Some(old) = snap_old {
-                                m.previous =
-                                    Vec3::new(old.position[0], old.position[1], old.position[2]);
-                                m.previous_yaw = old.yaw;
-                                m.previous_head_pitch = (old.pitch % 360.0).clamp(-90.0, 90.0);
+                            if matches!(packet, MovePacket::Teleport) {
+                                // `setValuesFromPositionPacket`: `setPos` first, so `Shulker.setPos` sees the block it leaves.
+                                sunrise_sim::mobs::shulker::client_set_pos(
+                                    m,
+                                    position[0],
+                                    position[1],
+                                    position[2],
+                                );
+                                rotate_mob(m, |r| {
+                                    r.set_y_rot(yaw);
+                                    r.set_x_rot(pitch);
+                                });
+                                if let Some(old) = snap_old {
+                                    set_old_pose(m, old);
+                                }
+                            } else {
+                                // `snapTo` stores the raw pose, then `reapplyPosition` runs `setPos`.
+                                snap_mob(
+                                    m,
+                                    PosRot {
+                                        position,
+                                        yaw,
+                                        pitch,
+                                    },
+                                );
+                                if let Some(old) = snap_old {
+                                    set_old_pose(m, old);
+                                }
+                                sunrise_sim::mobs::shulker::client_set_pos(
+                                    m,
+                                    position[0],
+                                    position[1],
+                                    position[2],
+                                );
                             }
-                            sunrise_sim::mobs::shulker::client_set_pos(
-                                m,
-                                position[0],
-                                position[1],
-                                position[2],
-                            );
                         } else {
                             if path.is_some() {
                                 sunrise_sim::mobs::shulker::client_set_pos(
