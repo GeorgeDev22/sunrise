@@ -741,10 +741,12 @@ impl crate::game::ClientGame<'_> {
         &mut self,
         opening: RemoteOpening,
     ) -> Result<()> {
+        // handleTransfer reconnects with the same `ServerData`, so its type carries over.
+        let (lan, realm) = (self.client.lan_session, self.client.realm_session);
         self.connection_left(sunrise_hooks::connection::Left::Transferred);
         self.leave_server(None)?;
-        self.connection_starts(&opening.session.address, &opening.session.name, false);
-        self.install_remote_session(opening, false, false)
+        self.connection_starts(&opening.session.address, &opening.session.name, lan);
+        self.install_remote_session(opening, lan, realm)
     }
     /// `ClientCommonPacketListenerImpl.createDisconnectionInfo` (and `onPacketError`): a
     /// configuration or play connection that failed with `fault` keeps its report and the
