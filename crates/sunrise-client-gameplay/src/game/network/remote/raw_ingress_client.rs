@@ -407,6 +407,7 @@ impl crate::game::ClientGame<'_> {
             Event::Brand(brand) => {
                 if let Some(remote) = &mut self.client.remote {
                     remote.brand = brand;
+                    remote.brand_received = true;
                 }
             }
             Event::QuietCommands => {

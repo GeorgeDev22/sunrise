@@ -211,6 +211,9 @@ pub struct Remote {
     /// Display-only address computed at connection setup. Never holds the raw friend invite.
     pub(in crate::game) display_address: Option<String>,
     pub brand: String,
+    /// Whether the server sent its brand: `fillListenerSpecificCrashDetails` reports a missing one
+    /// as null, apart from a received `unknown` or empty brand.
+    pub(in crate::game) brand_received: bool,
     /// `ClientPacketListener.random` draws packet spread, not provider RNG.
     pub(in crate::game) particle_packet_random: sunrise_core::random::LegacyRandom,
     pub recipe_viewer: crate::game::client_side::recipe_book::ViewerChannels,

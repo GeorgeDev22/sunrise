@@ -101,14 +101,21 @@ packet!(
     ServerLinks { links: Vec<ServerLink> => List<ServerLink> }
 );
 /// `ClientboundCustomReportDetailsPacket.details`' codec: `ByteBufCodecs.map(HashMap::new,
-/// stringUtf8(128), stringUtf8(4096), 32)`, in the order the server wrote them.
+/// stringUtf8(128), stringUtf8(4096), 32)`: each key once, in the order the server first wrote it,
+/// with the last value written (`Map.put`).
 pub struct ReportDetailMap;
 impl Codec<Vec<(String, String)>> for ReportDetailMap {
     fn read(r: &mut Reader) -> Result<Vec<(String, String)>> {
         let n = r.count(32)?;
-        (0..n)
-            .map(|_| Ok((r.string(128)?, r.string(4096)?)))
-            .collect()
+        let mut details: Vec<(String, String)> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (key, value) = (r.string(128)?, r.string(4096)?);
+            match details.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = value,
+                None => details.push((key, value)),
+            }
+        }
+        Ok(details)
     }
     fn write(v: &Vec<(String, String)>, w: &mut Writer) {
         VarInt::write(&(v.len() as i32), w);
@@ -320,6 +327,24 @@ impl crate::retained::OwnedHeap for ClientInformation {
 mod tests {
     use super::*;
     use crate::packets::round_trip;
+
+    #[test]
+    fn report_details_keep_the_last_value_of_a_repeated_key() {
+        let mut w = Writer::new();
+        VarInt::write(&3, &mut w);
+        for (key, value) in [("a", "1"), ("b", "2"), ("a", "3")] {
+            w.string(key);
+            w.string(value);
+        }
+        let details = ReportDetailMap::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(
+            details,
+            [
+                ("a".to_owned(), "3".to_owned()),
+                ("b".to_owned(), "2".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn configuration_round_trips() {

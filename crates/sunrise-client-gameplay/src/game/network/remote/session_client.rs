@@ -770,10 +770,10 @@ impl crate::game::ClientGame<'_> {
                 } else {
                     "OTHER"
                 };
-                let brand = if r.brand.is_empty() {
-                    "~~NULL~~"
-                } else {
+                let brand = if r.brand_received {
                     r.brand.as_str()
+                } else {
+                    "~~NULL~~"
                 };
                 let mut connection = r.session.crash_details();
                 connection.push(("Server type".into(), server_type.into()));
@@ -1030,6 +1030,7 @@ impl crate::game::ClientGame<'_> {
             display_address: Remote::display_address_for(&init.session.address),
             session: init.session,
             brand: init.brand,
+            brand_received: false,
             datapack_vanilla_values: None,
             particle_packet_random: sunrise_level::random_source::create(),
             recipe_viewer: Default::default(),
