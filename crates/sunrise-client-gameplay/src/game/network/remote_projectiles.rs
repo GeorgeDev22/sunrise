@@ -645,7 +645,7 @@ impl crate::game::ClientGame<'_> {
         self.tick_remote_clouds();
     }
 
-    pub(in crate::game) fn remove_remote_projectile(&mut self, id: u32) {
+    pub fn remove_remote_projectile(&mut self, id: u32) {
         self.common.entities.tnts.retain(|t| t.core.id != id);
         self.common.entities.falling.retain(|f| f.core.id != id);
         self.common.entities.crystals.retain(|c| c.id != id);
