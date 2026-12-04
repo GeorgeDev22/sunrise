@@ -307,7 +307,7 @@ impl ClientGame<'_> {
             && mob_equippable_in_slot(
                 m,
                 slot,
-                &stack.map_or("", |s| &*s.item),
+                stack.map_or("", |s| &*s.item),
                 equippable.allows(m.kind.id.as_str()),
             )
             && mob_slot_item(m, slot).is_none()
