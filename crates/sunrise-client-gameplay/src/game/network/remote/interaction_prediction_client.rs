@@ -952,10 +952,10 @@ impl crate::game::ClientGame<'_> {
                 return true;
             }
             item if sunrise_gameplay_common::game::minecarts::CartKind::from_id(item).is_some() => {
-                // MinecartItem.useOn: SUCCESS where the cart spawns (the server spawns it), this
-                // hand swings; FAIL off a rail or, with minecart_improvements, onto another
-                // cart: no swing. Either ends the click, so no UseItem and no other hand.
+                // MinecartItem.useOn: SUCCESS shrinks the stack and swings (the server spawns the
+                // cart); FAIL is no swing. Either ends the click.
                 if self.minecart_spawn_at(hit.pos).is_some() {
+                    self.with_hand(hand, |g| g.consume_placed(stack));
                     self.with_hand(hand, PresentationSideGameExt::swing_arm);
                 }
                 return true;
