@@ -457,6 +457,11 @@ impl crate::game::ClientGame<'_> {
         if let Some((_, p, _)) = self.common.end.eyes_tracked().find(|eye| eye.0 == uid) {
             return Some(p);
         }
+        // The knot's packet carries its fence block; the client copy sits recentred on it.
+        if let Some(&fence) = self.client.remote_knots.get(&uid) {
+            let p = sunrise_sim::mobs::leash::knot_state(fence).position;
+            return Some([p.x, p.y, p.z]);
+        }
         let p = self
             .client
             .remote_hooks

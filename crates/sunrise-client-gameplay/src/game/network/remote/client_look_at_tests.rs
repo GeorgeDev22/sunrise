@@ -234,6 +234,12 @@ fn look_at_aims_at_the_clients_live_copy_and_snaps_every_old_angle() {
             f64::from(1.445_f32).to_bits()
         );
 
+        // LeashFenceKnotEntity's packet carries the fence block; its copy sits recentred on it.
+        add(game, 48, "minecraft:leash_knot", [4.0, 64.0, 0.0], 0);
+        assert_eq!(game.look_at_anchor(48, false).unwrap(), [4.5, 64.375, 0.5]);
+        let knot_feet = look_at(game, [4.5, 64.375, 0.5], None);
+        assert_eq!(look_at(game, packet_point, Some((48, FEET))), knot_feet);
+
         // A scaled stand: LivingEntity.getDimensions doubles its 1.7775F eye height.
         add(game, 47, "minecraft:armor_stand", [3.0, 64.0, 2.0], 0);
         let scale = game
