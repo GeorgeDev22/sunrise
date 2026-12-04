@@ -64,7 +64,7 @@ jobs:
             n=$((n+1))
             bash -c "python3 tools/ci/with_xvfb.py $line" > "reports/cmd-$n.log" 2>&1; code=$?
             echo "exit $code: $line" | tee -a reports/summary.txt; [ "$code" = 0 ] || status=1
-            case "$line" in cargo*|env*cargo*) [ "$code" = 0 ] || grep -E -A8 '^(error|warning|thread|failures:|---- )' "reports/cmd-$n.log" | head -200 ;; esac
+            case "$line" in cargo*|env*cargo*) [ "$code" = 0 ] || sed 's/\x1b\[[0-9;]*m//g' "reports/cmd-$n.log" | grep -E -A8 '^(error|warning|thread|failures:|---- )' | head -250 ;; esac
           done < tools/ci/verify-pr.txt
           cp "$RUNNER_TEMP"/*.log reports/ 2>/dev/null || true
           exit $status
