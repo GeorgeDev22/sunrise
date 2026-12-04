@@ -125,6 +125,8 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
         game.world.set(0, 63, 8, stone).unwrap();
         game.world.set(0, 63, 10, lodestone).unwrap();
         game.world.set(2, 64, 6, rail).unwrap();
+        game.world.set(4, 64, 6, rail).unwrap();
+        game.world.set(6, 64, 6, rail).unwrap();
         game.offhand = Some(ItemStack::new("minecraft:torch", 8));
         game.selected = 0;
         while peer.recv().is_ok() {}
@@ -176,6 +178,11 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             "on a rail"
         );
         assert_eq!(
+            game.inventory[0].as_ref().map(|s| s.count),
+            Some(3),
+            "MinecartItem.useOn shrinks the stack on this client too"
+        );
+        assert_eq!(
             click(game, "minecraft:minecart", [0, 63, 8]),
             (false, vec!["use_item_on"]),
             "off a rail"
@@ -195,6 +202,22 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             (false, vec!["use_item_on"]),
             "onto another cart"
         );
+        // AbstractMinecart.createMinecart snaps the new cart 0.1 up before the box is tested:
+        // a cart under that box's floor is no obstacle, one in the snapped box's top is.
+        for (y, x, swings) in [(63.38, 4, true), (64.78, 6, false)] {
+            game.entities
+                .carts
+                .push(sunrise_gameplay_common::game::minecarts::Minecart::new(
+                    901 + x as u32,
+                    sunrise_gameplay_common::game::minecarts::CartKind::Rideable,
+                    Vec3::new(f64::from(x) + 0.5, y, 6.5),
+                ));
+            assert_eq!(
+                click(game, "minecraft:minecart", [x, 64, 6]),
+                (swings, vec!["use_item_on"]),
+                "a cart at y={y} against the snapped box"
+            );
+        }
         // Looking straight down at the filled frame underfoot: the eye's useOn and its use
         // both PASS, so the off hand's torch is tried.
         (game.yaw, game.pitch) = (0.0, 90.0);
