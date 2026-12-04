@@ -1055,11 +1055,7 @@ pub struct ReloadOverlay {
 impl ReloadOverlay {
     /// No earlier than the fade-in's end, so a reload applied early still fades in first.
     pub(in crate::game) fn fade_out_at(&self) -> Option<Instant> {
-        let fade_out = self.fade_out?;
-        Some(match self.fade_in {
-            Some(fade_in) => fade_out.max(fade_in + OVERLAY_FADE_IN),
-            None => fade_out,
-        })
+        self.fade_out
     }
     /// Whether the fade-in was drawn or `waited` reached the deadline (a hidden window may never draw).
     pub(in crate::game) fn fade_in_done(&self, now: Instant, waited: Duration) -> bool {
