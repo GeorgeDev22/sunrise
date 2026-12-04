@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""The files the whole-list Grim run (wire parity item 93) needs on a hosted runner, from their official sources.
+"""The game files a hosted harness run needs, from their official sources.
 
-This is for the fork's own wire-grim workflow only: the project's tools never download the game. Everything lands
+This is for the fork's own harness workflow only: the project's tools never download the game. Everything lands
 in the runner's temp folder, is checked against a pinned checksum, and is never committed or uploaded.
 
 - Minecraft 26.3 from Mojang (piston-meta and its CDN) in the official launcher's layout (`--mc`): the version
   JSON research-lock.json accepts, the client jar, the libraries, the asset index and the assets other than
   sounds and music (no client plays sound here). The server jar goes to `--servers`/server.jar.
-- Paper 26.3-253 and 1.21.11-132 (fill.papermc.io), Grim 2.3.75-8ec9b7d and ViaVersion 5.12.3-SNAPSHOT+1119
-  (Modrinth's CDN) into `--servers`, the files the local runs used (same sha256 / sha512); Intave and ProtocolLib
-  (Modrinth, ProtocolLib's GitHub release) for the Intave runs.
 """
 import argparse
 import concurrent.futures
@@ -23,29 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 AGENT = 'sunrise-wire-ci'
 MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
-SERVERS = [
-    ('paper-26.3-253.jar', 'sha256', 'f9df8e19f4bdee97dbded48095391ea69c64342a4e19624db4f5e0d0136dfe0b',
-     'https://fill-data.papermc.io/v1/objects/f9df8e19f4bdee97dbded48095391ea69c64342a4e19624db4f5e0d0136dfe0b/'
-     'paper-26.3-253.jar'),
-    ('paper-1.21.11-132.jar', 'sha256', '5ffef465eeeb5f2a3c23a24419d97c51afd7dbb4923ff42df9a3f58bba1ccfba',
-     'https://fill-data.papermc.io/v1/objects/5ffef465eeeb5f2a3c23a24419d97c51afd7dbb4923ff42df9a3f58bba1ccfba/'
-     'paper-1.21.11-132.jar'),
-    ('grimac-bukkit-2.3.75-8ec9b7d.jar', 'sha256', '668eb22fa0c370c75fbcf8525027561812dce047219072e230f21491032b5d66',
-     'https://cdn.modrinth.com/data/LJNGWSvH/versions/z1TwCHQr/grimac-bukkit-2.3.75-8ec9b7d.jar'),
-    ('ViaVersion-5.12.3-SNAPSHOT.jar', 'sha256', '5d0ee19b454ba1484a6f877e4028211ac397bc45b45b1d599aabb7a0703395fc',
-     'https://cdn.modrinth.com/data/P1OZGk5p/versions/agKgcGJR/ViaVersion-5.12.3-SNAPSHOT.jar'),
-    # Intave dev-4f18a06dce40 (Modrinth, 2026-11-04; 1.8 - 26.3) and the ProtocolLib it fetches itself for 1.21.10+
-    # and 26.x (its GitHub dev-build release, the file of 2026-11-04).
-    ('Intave-dev-4f18a06dce40.jar', 'sha512',
-     'a86bbe29995bb685464648ff087621c749e522c308b01e24ff26e33ebb734b5ecd3ce7b0c96af9dd2f0f471c0c415631b75d173e6f'
-     '64e73b158ba4dcd51a2442', 'https://cdn.modrinth.com/data/4zi91sqi/versions/DGfwdJGc/Intave.jar'),
-    ('ProtocolLib-dev-build-20261104.jar', 'sha256', '736a9d6054032871d593aa2c0a0bf65e117557aadc11830394e5e8b757ae05b2',
-     'https://github.com/dmulloy2/ProtocolLib/releases/download/dev-build/ProtocolLib-Spigot.jar'),
-    # Velocity 4.3.1-45 (fill.papermc.io, 2026-10-27, stable) for the proxy runs (item 6).
-    ('velocity-4.3.1-45.jar', 'sha256', '0844bcabdcdb4f5b875906fd4c3365bc1bb76918e42bc595ed88ad195258dd75',
-     'https://fill-data.papermc.io/v1/objects/0844bcabdcdb4f5b875906fd4c3365bc1bb76918e42bc595ed88ad195258dd75/'
-     'velocity-4.3.1-45.jar'),
-]
 
 
 def digest(path, algorithm):
@@ -130,12 +104,9 @@ def minecraft(mc, servers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--mc', type=Path, required=True, help='the official-launcher-shaped game folder to fill')
-    parser.add_argument('--servers', type=Path, required=True, help='Paper, Grim, ViaVersion and server.jar')
+    parser.add_argument('--servers', type=Path, required=True, help='where the server jar goes')
     args = parser.parse_args()
     args.servers.mkdir(parents=True, exist_ok=True)
-    for name, algorithm, checksum, url in SERVERS:
-        fetch(url, args.servers / name, checksum, algorithm)
-    print(f'{len(SERVERS)} server jars checked', flush=True)
     minecraft(args.mc, args.servers)
 
 
