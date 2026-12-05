@@ -276,6 +276,8 @@ paths = [
   "crates/sunrise-world/src/stepped_interpolation.rs", "crates/sunrise-world/examples/probe/stepped_interpolation_fixture.rs",
   "mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaSteppedInterpolationOracle.java", "tools/test_stepped_interpolation_parity.py",
   "crates/sunrise-gameplay-common/src/game/network/remote/movement.rs", "crates/sunrise-client-gameplay/src/game/network/remote/motion_client.rs",
+  "crates/sunrise-client-gameplay/src/game/network/remote/interpolation_client.rs", "crates/sunrise-client-gameplay/src/game/network/remote/tick_client.rs",
+  "crates/sunrise-client-gameplay/src/game/network/remote/packets_object_client.rs",
   "crates/sunrise-client/src/cut_layout/game/network/remote/mob_interpolation_tests.rs", "crates/sunrise-client/src/cut_layout/game/network/remote/movement_snap_tests.rs",
   "crates/sunrise-client-gameplay/src/game/interface/pointer_capture.rs",
   "crates/sunrise-client-gameplay/src/game/interface/fov_camera_tests.rs",

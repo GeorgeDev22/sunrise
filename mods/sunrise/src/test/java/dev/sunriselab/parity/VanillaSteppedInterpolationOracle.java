@@ -35,14 +35,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
-/**
- * A real pig (or shulker, or {@code RemotePlayer}) in a test level with its real handler, driven by
- * {@code moveOrInterpolateTo}, {@code snapTo}, {@code lerpMotion} and each tick's {@code interpolate}
- * and {@code aiStep} motion.
- * Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [shulker|P]}, {@code motion X Y Z},
- * {@code move L X Y Z | S N (X Y Z TICKS)xN | N} then {@code R YAW PITCH | -}, {@code sync X Y Z YAW PITCH}
- * and {@code tick}. Output (args[1]): position, rotation, previous pose and motion after every event.
- */
+/** A real pig, shulker or {@code RemotePlayer} with its real handler, replaying the probe's events (stepped_interpolation_fixture.rs reads the same format) and writing its pose and motion after each. */
 public final class VanillaSteppedInterpolationOracle {
     /** Set when the handler starts walking to a packet ({@code onInterpolationStart}). */
     static boolean started;
@@ -210,16 +203,14 @@ public final class VanillaSteppedInterpolationOracle {
                         what = "m";
                     }
                     case "sync" -> {
-                        // ClientPacketListener.handleEntityPositionSync on a distant or non-ticking
-                        // entity: snapTo keeps the packet's angles and resets the previous pose.
+                        // handleEntityPositionSync on a distant or non-ticking entity: snapTo keeps the packet's angles and resets the previous pose.
                         entity.snapTo(new Vec3(Double.parseDouble(f[1]), Double.parseDouble(f[2]), Double.parseDouble(f[3])),
                                 Float.parseFloat(f[4]), Float.parseFloat(f[5]));
                         what = "y";
                     }
                     case "tick" -> {
                         what = entity.isInterpolating() ? "t" : "n";
-                        // Entity.commonTick: setOldPosAndRot, then the step; then
-                        // LivingEntity.tick runs aiStep's motion.
+                        // Entity.commonTick: setOldPosAndRot, then the step; then LivingEntity.tick runs aiStep's motion.
                         entity.setOldPosAndRot();
                         entity.getInterpolation().interpolate();
                         try {
