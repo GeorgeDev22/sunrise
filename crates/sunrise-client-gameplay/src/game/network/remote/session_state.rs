@@ -849,4 +849,11 @@ impl Remote {
     pub fn has_player_motion_for_test(&self, id: i32) -> bool {
         self.player_motions.contains_key(&id)
     }
+    /// Whether entity `id`'s stepped handler still has steps queued, for a fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn interpolating_for_test(&self, id: i32) -> bool {
+        self.stepped
+            .get(&id)
+            .is_some_and(SteppedInterpolation::active)
+    }
 }

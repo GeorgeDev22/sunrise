@@ -528,10 +528,10 @@ fn entity_interpolate_to_steps_observed_boat_and_refuses_simulated_bodies() {
     });
 }
 
-/// An interpolated step's yaw stays within a turn (`Entity.setRot`), a far sync's `snapTo` keeps the raw angle.
+/// An interpolated step turns the mob as `Entity.setRot` does (its yaw kept continuous), a far sync's `snapTo` keeps the raw angle.
 #[test]
 #[ignore = "daily"]
-fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
+fn an_interpolated_mob_turns_as_set_rot_and_a_snapped_one_keeps_the_raw_angle() {
     use crate::game::native_entity_refs::tests::with_game_role_client;
     use sunrise_core::geometry::Vec3;
     use sunrise_gameplay_common::game::execution_role::ExecutionRole;
@@ -614,7 +614,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .iter()
             .find(|m| m.core.id == 60)
             .unwrap();
-        assert_eq!(mob.yaw.to_bits(), 210.0f32.to_bits());
+        assert_eq!(mob.yaw.rem_euclid(360.0), 210.0);
 
         // A shulker's NO_OP handler: a near sync is setRot, a far one snapTo.
         game.spawn_entity(61, "minecraft:shulker", [10.0, 64.0, 5.0], [0.0; 3]);
@@ -633,7 +633,7 @@ fn an_interpolated_mob_wraps_its_yaw_and_a_snapped_one_keeps_it() {
             .iter()
             .find(|m| m.core.id == 61)
             .unwrap();
-        assert_eq!(shulker.yaw.to_bits(), 210.0f32.to_bits());
+        assert_eq!(shulker.yaw.rem_euclid(360.0), 210.0);
         game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
             id: 61,
             path: play::PositionPath::Linear([120.0, 64.0, 5.0]),
