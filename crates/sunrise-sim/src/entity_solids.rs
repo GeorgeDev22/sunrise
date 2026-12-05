@@ -97,7 +97,8 @@ impl Mover {
     /// before it works a candidate out.
     pub fn takes(self, kind: SolidKind) -> bool {
         match self {
-            Mover::Mob { .. } | Mover::Player { .. } | Mover::Passive => matches!(
+            Mover::Mob { .. } => matches!(kind, SolidKind::Shulker | SolidKind::HappyGhast),
+            Mover::Player { .. } | Mover::Passive => matches!(
                 kind,
                 SolidKind::Shulker | SolidKind::HappyGhast | SolidKind::Boat
             ),
@@ -121,7 +122,6 @@ impl Mover {
                         SolidKind::HappyGhast => {
                             ghast_adult && (c.still || (c.carrying && happy_ghast))
                         }
-                        SolidKind::Boat => true,
                         _ => false,
                     }
                     && !(mount == Some(c.id)

@@ -399,6 +399,7 @@ impl crate::game::ClientGame<'_> {
                         if snap {
                             let (yaw, pitch) = rotation.unwrap_or((m.yaw, m.head_pitch));
                             if matches!(packet, MovePacket::Teleport) {
+                                let pre = mob_old_pose(m);
                                 // `setValuesFromPositionPacket`: `setPos` first, so `Shulker.setPos` sees the block it leaves.
                                 sunrise_sim::mobs::shulker::client_set_pos(
                                     m,
@@ -412,7 +413,7 @@ impl crate::game::ClientGame<'_> {
                                 });
                                 // `oldPosition()` after `setPos`, which a shulker leaving its block moved.
                                 if let Some(change) = snap_old {
-                                    set_old_pose(m, change.resolve(mob_old_pose(m)));
+                                    set_old_pose(m, change.resolve(pre));
                                     if let Some(t) = r.entities.get_mut(&id) {
                                         t.previous = m.previous.components();
                                         t.previous_yaw = m.previous_yaw;

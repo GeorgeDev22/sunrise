@@ -252,12 +252,15 @@ impl SteppedInterpolation {
         );
         let at = self.new_position();
         self.advance(1.0);
+        self.placed = PosRot {
+            position: at.position,
+            ..entity
+        };
+        self.placed.set_rot(at.yaw, at.pitch);
         Some(at)
     }
     /// `setLastPositionAndRotation`: the pose the entity's own setters stored for the step.
-    pub fn placed(&mut self, entity: PosRot) {
-        self.placed = entity;
-    }
+    pub fn placed(&mut self, _entity: PosRot) {}
     /// `InterpolationData.addDelta`: the target, every step left and the
     /// step being walked from move by `delta`.
     fn add_delta(&mut self, delta: [f64; 3]) {

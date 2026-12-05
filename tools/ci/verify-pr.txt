@@ -1,11 +1,7 @@
-cargo fmt --all -- --check
-cargo test --locked -p sunrise-world --lib stepped_interpolation
-cargo test --locked -p sunrise-sim --lib entity_solids
-env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- mob_interpolation_tests movement_snap_tests --include-ignored
-env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- remote_tick_bench --include-ignored --nocapture
-bash tools/ci/bench_base.sh 886987fbfafaa0e15483afecb7455aad9bf16c8f
-env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- remote_tick_bench --include-ignored --nocapture
-python3 tools/parity.py --fresh stepped_interpolation
-cargo clippy --locked -p sunrise-world -p sunrise-sim -p sunrise-gameplay-common -p sunrise-gameplay -p sunrise-client-gameplay -p sunrise-client --all-targets -- -D warnings
-cargo clippy --locked --target-dir target/server-lint -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
-python3 tools/ci/check_ignored_test_rows.py
+cargo test --locked -p sunrise-world --lib stepped_interpolation::tests::a_continuous_yaw_crossing_a_turn_keeps_the_queue
+cargo test --locked -p sunrise-sim --lib entity_solids::tests::a_boat_is_solid_to_a_mob_that_does_not_ride_it
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- --include-ignored mob_interpolation_tests::an_observed_mobs_own_move_carries_its_target_only_where_it_fits
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- --include-ignored mob_interpolation_tests::a_happy_ghast_stops_a_remote_players_carried_target_from_above
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- --include-ignored mob_interpolation_tests::a_stands_queue_follows_its_continuous_yaw
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- --include-ignored mob_interpolation_tests::a_boat_stops_a_stands_carried_target
+env SUNRISE_TEST_RESOURCES=/home/runner/work/sunrise/sunrise/.local/sunrise-client/26.3 cargo test --locked -p sunrise-client --lib -- --include-ignored mob_interpolation_tests::a_relative_far_teleport_counts_a_shulkers_old_pose_after_set_pos

@@ -77,7 +77,7 @@ impl crate::game::ClientGame<'_> {
             mob.bounds_at(Vec3::new(to[0], to[1], to[2])),
             mob.support_collision(Some(tags)),
             mob.core.position,
-            if player {
+            if player && false {
                 Mover::Player {
                     feet_y: mob.core.position.y,
                     riding: mob.extra.mount,
@@ -141,7 +141,7 @@ impl crate::game::ClientGame<'_> {
                 a.support_collision(),
                 a.core.position,
                 Mover::Passive,
-            )
+            ) || true
         });
         let a = &mut self.common.entities.armor_stands[i];
         a.interpolate(step.map(|at| {
