@@ -13,10 +13,46 @@ pub enum MovePacket {
     Teleport,
 }
 
-/// A move `packet` to `to` for a living entity at `entity`, through its
-/// handler (`interpolateTo`): where it is put at once, if anywhere. A move
-/// too big to interpolate is a `snapTo`, which leaves the handler running:
-/// its next step shifts what is left by the jump.
+/// A teleport's change (`ClientboundTeleportEntityPacket.change`) and the `Relative` bits that
+/// count its position and rotation from an entity's own.
+#[derive(Clone, Copy, Debug)]
+pub struct PositionChange {
+    pub change: PosRot,
+    pub relatives: i32,
+}
+
+impl PositionChange {
+    /// `PositionMoveRotation.calculateAbsolute`'s position and rotation counted from `origin`.
+    pub fn resolve(&self, origin: PosRot) -> PosRot {
+        use sunrise_protocol::packets::play::relative;
+        let from = |bit: i32, origin: f64, change: f64| {
+            if self.relatives & bit != 0 {
+                origin + change
+            } else {
+                change
+            }
+        };
+        let turn = |bit: i32, origin: f32, change: f32| {
+            if self.relatives & bit != 0 {
+                origin + change
+            } else {
+                change
+            }
+        };
+        let (o, c) = (origin.position, self.change.position);
+        PosRot {
+            position: [
+                from(relative::X, o[0], c[0]),
+                from(relative::Y, o[1], c[1]),
+                from(relative::Z, o[2], c[2]),
+            ],
+            yaw: turn(relative::Y_ROT, origin.yaw, self.change.yaw),
+            pitch: turn(relative::X_ROT, origin.pitch, self.change.pitch).clamp(-90.0, 90.0),
+        }
+    }
+}
+
+/// A move `packet` to `to` for a living entity at `entity` through its handler (`interpolateTo`): where a snap puts it, which leaves the handler running.
 pub fn stepped_move(
     handler: &mut SteppedInterpolation,
     packet: MovePacket,
@@ -40,10 +76,7 @@ pub fn stepped_move(
 }
 
 impl MovePacket {
-    /// `tooBigToInterpolate`: a move to `to` of more than 64 blocks snaps.
-    /// A position sync measures it from where the entity is, a teleport from
-    /// where it is headed (`PositionMoveRotation.of`'s
-    /// `getClientPositionAndRotation`).
+    /// `tooBigToInterpolate`: over 64 blocks snaps, measured from the entity for a sync and from where it is headed for a teleport.
     pub fn snaps(self, handler: &SteppedInterpolation, entity: PosRot, to: [f64; 3]) -> bool {
         let from = match self {
             MovePacket::Move => return false,

@@ -20,6 +20,15 @@ fn set_old_pose(m: &mut Mob, old: PosRot) {
     m.previous_head_pitch = (old.pitch % 360.0).clamp(-90.0, 90.0);
 }
 
+/// A mob's `oldPosition()`, `yRotO` and `xRotO`.
+fn mob_old_pose(m: &Mob) -> PosRot {
+    PosRot {
+        position: m.previous.components(),
+        yaw: m.previous_yaw,
+        pitch: m.previous_head_pitch,
+    }
+}
+
 /// `Entity.snapTo` on a mob: the packet's angles as they are, no interpolation from the old pose.
 fn snap_mob(m: &mut Mob, at: PosRot) {
     m.core.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
@@ -341,7 +350,7 @@ impl crate::game::ClientGame<'_> {
         rotation: Option<(f32, f32)>,
         on_ground: bool,
         packet: MovePacket,
-        snap_old: Option<PosRot>,
+        snap_old: Option<PositionChange>,
     ) {
         // The dragon is drawn from its own state (game/mobs/dragon.rs), which
         // tick_remote_dragon eases to the server's moves through `lerps`. Its
@@ -411,7 +420,12 @@ impl crate::game::ClientGame<'_> {
                         }
                     }
                     if snap {
-                        if let Some(old) = snap_old {
+                        let old = PosRot {
+                            position: t.previous,
+                            yaw: t.previous_yaw,
+                            pitch: t.previous_pitch,
+                        };
+                        if let Some(old) = snap_old.map(|change| change.resolve(old)) {
                             t.previous = old.position;
                             t.previous_yaw = if old.yaw.is_finite() { old.yaw } else { t.yaw };
                             t.previous_pitch = if old.pitch.is_finite() {
@@ -454,8 +468,14 @@ impl crate::game::ClientGame<'_> {
                                     r.set_y_rot(yaw);
                                     r.set_x_rot(pitch);
                                 });
-                                if let Some(old) = snap_old {
-                                    set_old_pose(m, old);
+                                // `oldPosition()` after `setPos`, which a shulker leaving its block moved.
+                                if let Some(change) = snap_old {
+                                    set_old_pose(m, change.resolve(mob_old_pose(m)));
+                                    if let Some(t) = r.entities.get_mut(&id) {
+                                        t.previous = m.previous.components();
+                                        t.previous_yaw = m.previous_yaw;
+                                        t.previous_pitch = m.previous_head_pitch;
+                                    }
                                 }
                             } else {
                                 // `snapTo` stores the raw pose, then `reapplyPosition` runs `setPos`.
@@ -467,9 +487,6 @@ impl crate::game::ClientGame<'_> {
                                         pitch,
                                     },
                                 );
-                                if let Some(old) = snap_old {
-                                    set_old_pose(m, old);
-                                }
                                 sunrise_sim::mobs::shulker::client_set_pos(
                                     m,
                                     position[0],
@@ -512,16 +529,10 @@ impl crate::game::ClientGame<'_> {
                     if let Some(at) =
                         stepped_move(handler, packet, entity, position, path, rotation)
                     {
+                        let old = mob_old_pose(m);
                         snap_mob(m, at);
-                        if let Some(old) = snap_old {
-                            m.previous =
-                                Vec3::new(old.position[0], old.position[1], old.position[2]);
-                            m.previous_yaw = old.yaw;
-                            m.previous_head_pitch = (old.pitch % 360.0).clamp(-90.0, 90.0);
-                        } else {
-                            m.previous = m.core.position;
-                            m.previous_yaw = m.yaw;
-                            m.previous_head_pitch = m.head_pitch;
+                        if let Some(change) = snap_old {
+                            set_old_pose(m, change.resolve(old));
                         }
                     }
                     // ClientPacketListener sets onGround after moving or queuing interpolation.
@@ -555,12 +566,17 @@ impl crate::game::ClientGame<'_> {
                     if let Some(at) =
                         stepped_move(handler, packet, entity, position, path, rotation)
                     {
+                        let old = PosRot {
+                            position: a.previous.components(),
+                            yaw: a.previous_yaw,
+                            pitch: a.previous_pitch,
+                        };
                         a.snap(
                             Vec3::new(at.position[0], at.position[1], at.position[2]),
                             at.yaw,
                             at.pitch,
                         );
-                        if let Some(old) = snap_old {
+                        if let Some(old) = snap_old.map(|change| change.resolve(old)) {
                             a.previous =
                                 Vec3::new(old.position[0], old.position[1], old.position[2]);
                             a.previous_yaw = old.yaw;
