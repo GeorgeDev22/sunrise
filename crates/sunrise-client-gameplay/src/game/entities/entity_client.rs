@@ -421,10 +421,7 @@ impl ClientGame<'_> {
                     }
                 }
             }
-            Mover::Player
-            | Mover::PlayerAt { .. }
-            | Mover::Passive
-            | Mover::Interpolated { .. } => {}
+            Mover::Player | Mover::PlayerAt { .. } | Mover::Passive => {}
         }
     }
 }

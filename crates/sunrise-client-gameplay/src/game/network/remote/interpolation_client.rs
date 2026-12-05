@@ -1,21 +1,25 @@
 //! A living entity's `SteppedInterpolationHandler` step on this client, and its `adjustInterpolationPosition` fit.
 use super::*;
 use sunrise_core::geometry::{Aabb, COLLISION_EPSILON};
-use sunrise_gameplay_common::game::collision_source::{CollisionSourceGameExt1 as _, Mover};
+use sunrise_gameplay_common::game::collision_source::boat;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+use sunrise_gameplay_common::game::pick_entity_common::PickKind;
 use sunrise_level::collisions::{
     EntityCollisions, PowderSnowSubject, SceneCollisions, no_collision_with_context,
 };
+use sunrise_sim::entity_solids::{Mover, Side, SolidKind, Solids};
+use sunrise_sim::join_seq::residency::table::SectionSearch;
 use sunrise_world::collision_context::CollisionContext;
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    /// `CollisionGetter.noCollision(entity, bounds)` for an entity at `at`: blocks and border first, then `mover`'s entities.
+    /// `CollisionGetter.noCollision(entity, bounds)` for an entity at `at`: blocks and border first, then the entities `rule` takes in the sections around `bounds`.
     pub(in crate::game::client_side) fn interpolation_fits(
         &self,
         bounds: Aabb,
         (context, subject): (CollisionContext<'_>, PowderSnowSubject<'_>),
         at: Vec3,
-        mover: Mover<'_>,
+        rule: Mover,
     ) -> bool {
         let scene = SceneCollisions {
             world: &self.common.world,
@@ -36,9 +40,28 @@ impl crate::game::ClientGame<'_> {
             COLLISION_EPSILON,
             COLLISION_EPSILON,
         ));
-        let mut blocked = false;
-        self.each_solid(mover, |c, _| blocked |= c.bounds.intersects(area));
-        !blocked
+        let solids = Solids::new(rule, None);
+        let entities = &self.common.entities;
+        for member in self.client_section_candidates(SectionSearch::new(area)) {
+            let candidate = match member.kind {
+                PickKind::Mob => self
+                    .common
+                    .mob_index
+                    .get_ref(&entities.mobs, member.id)
+                    .filter(|m| solids.takes(m.solid_kind()))
+                    .map(|m| m.solid_candidate()),
+                PickKind::Boat if solids.takes(SolidKind::Boat) => entities
+                    .boats
+                    .iter()
+                    .find(|b| b.core.id == member.id)
+                    .map(|b| boat(|id, p, b| self.client_copy_box(id, p, b), b)),
+                _ => None,
+            };
+            if candidate.is_some_and(|c| c.bounds.intersects(area) && solids.accepts(&c, || None)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`Self::interpolation_fits`] for `mobs[i]` moved to `to`; `player` for another player.
@@ -54,7 +77,19 @@ impl crate::game::ClientGame<'_> {
             mob.bounds_at(Vec3::new(to[0], to[1], to[2])),
             mob.support_collision(Some(tags)),
             mob.core.position,
-            Mover::Interpolated { mob, player },
+            if player {
+                Mover::Player {
+                    feet_y: mob.core.position.y,
+                    riding: mob.extra.mount,
+                    side: Side::Client,
+                }
+            } else {
+                Mover::Mob {
+                    id: mob.core.id,
+                    happy_ghast: mob.species() == sunrise_sim::mobs::Species::HappyGhast,
+                    mount: mob.extra.mount,
+                }
+            },
         )
     }
 

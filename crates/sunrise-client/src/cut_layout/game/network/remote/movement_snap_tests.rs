@@ -340,6 +340,7 @@ fn a_living_entitys_move_snaps_or_steps() {
     let mut entity = at(100.0, 90.0);
     let steps: Vec<_> = std::iter::from_fn(|| {
         let at = handler.step(entity, |_| true)?;
+        handler.placed(at);
         entity = at;
         Some(at)
     })

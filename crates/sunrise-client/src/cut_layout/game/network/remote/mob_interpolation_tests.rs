@@ -97,9 +97,9 @@ fn an_observed_mobs_own_move_carries_its_target_only_where_it_fits() {
         add(game, 60, "minecraft:pig", [10.0, 64.0, 5.0]);
         add(game, 61, "minecraft:pig", [10.0, 64.0, 12.5]);
         add(game, 62, "minecraft:shulker", [13.5, 64.0, 12.5]);
-        add(game, 63, "minecraft:pig", [10.0, 64.0, 20.0]);
-        add(game, 64, "minecraft:oak_boat", [13.5, 64.0, 20.0]);
-        for (id, z) in [(60, 5.0), (61, 12.5), (63, 20.0)] {
+        add(game, 63, "minecraft:pig", [10.0, 64.0, 1.5]);
+        add(game, 64, "minecraft:oak_boat", [13.5, 64.0, 1.5]);
+        for (id, z) in [(60, 5.0), (61, 12.5), (63, 1.5)] {
             sync(game, id, [11.0, 64.0, z], 0.0);
             let m = game
                 .common
