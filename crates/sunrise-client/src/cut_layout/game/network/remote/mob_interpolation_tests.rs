@@ -180,7 +180,7 @@ fn a_happy_ghast_stops_a_remote_players_carried_target_from_above() {
     });
 }
 
-fn stand(game: &mut ClientGame<'_>, id: u32) -> &mut sunrise_sim::entities::ArmorStand {
+fn stand<'a>(game: &'a mut ClientGame<'_>, id: u32) -> &'a mut sunrise_sim::entities::ArmorStand {
     game.common
         .entities
         .armor_stands

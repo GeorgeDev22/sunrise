@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(entity.position[0], 4.0);
     }
 
-    /// A continuous yaw crossing 360 adds no turn to the queue, so a repeated packet stays the same target.
+    /// A continuous yaw crossing 360 adds no turn at the next step, so a packet repeated after it is the same target.
     #[test]
     fn a_continuous_yaw_crossing_a_turn_keeps_the_queue() {
         let mut h = SteppedInterpolation::new(3);
@@ -447,7 +447,7 @@ mod tests {
             entity.yaw += wrap_degrees(p.yaw - entity.yaw);
             h.placed(entity);
             yaws.push(entity.yaw.round());
-            if yaws.len() == 1 {
+            if yaws.len() == 2 {
                 assert_eq!(
                     h.interpolate_to(entity, packet.0.clone(), packet.1),
                     Start::Unchanged
