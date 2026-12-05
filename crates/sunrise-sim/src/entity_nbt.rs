@@ -2402,6 +2402,7 @@ mod tests {
                 life: 9,
                 shake: 3,
                 dealt_damage: true,
+                critical: true,
                 pickup: Pickup::CreativeOnly,
                 left_owner: true,
                 has_been_shot: true,
@@ -2426,6 +2427,9 @@ mod tests {
         assert_eq!(tag.get("OnGround"), Some(&Tag::Byte(1)));
         assert_eq!((t.in_ground, t.life, t.shake), (true, 9, 3));
         assert_eq!((t.dealt_damage, t.pickup), (true, Pickup::CreativeOnly));
+        // `AbstractArrow.addAdditionalSaveData`: `crit` is `isCritArrow()`.
+        assert!(t.critical);
+        assert_eq!(tag.get("crit"), Some(&Tag::Byte(1)));
         assert!(t.left_owner && t.has_been_shot);
         assert_eq!(t.owner, Some([5, 6, 7, 8]));
         assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
@@ -3641,6 +3645,7 @@ mod tests {
                 life: 0,
                 shake: 0,
                 dealt_damage: false,
+                critical: loaded.critical,
                 pickup: loaded.pickup,
                 left_owner: loaded.left_owner,
                 has_been_shot: loaded.has_been_shot,
@@ -3659,6 +3664,46 @@ mod tests {
         assert!(tag.get("LeftOwner").is_none());
         assert_eq!(tag.get("HasBeenShot"), Some(&Tag::Byte(0)));
         assert_eq!(tag.get("pickup"), Some(&Tag::Byte(0)));
+    }
+    /// `AbstractArrow` NBT save/load round-trips `crit` for both false and true.
+    #[test]
+    fn a_trident_round_trips_its_crit_flag() {
+        let item = ItemStack::new("minecraft:trident", 1);
+        for crit in [false, true] {
+            let tag = trident_to_nbt(
+                &TridentSave {
+                    position: Vec3::new(7.5, 0.0, 7.5),
+                    motion: Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    in_ground: false,
+                    life: 0,
+                    shake: 0,
+                    dealt_damage: false,
+                    critical: crit,
+                    pickup: Pickup::Disallowed,
+                    left_owner: false,
+                    has_been_shot: false,
+                    owner: None,
+                    no_gravity: false,
+                    on_ground: false,
+                    fire_ticks: 0,
+                    fall_distance: 0.0,
+                    sound_event: TRIDENT_HIT_GROUND,
+                    item: &item,
+                },
+                [0; 4],
+                None,
+                &Default::default(),
+            );
+            assert_eq!(tag.get("crit"), Some(&Tag::Byte(i8::from(crit))));
+            assert_eq!(trident_from_nbt(&tag).unwrap().critical, crit);
+        }
+        // An absent `crit` is false, a nonzero one true (getBooleanOr).
+        let absent = Tag::compound([("Pos", doubles(&[0.0, 0.0, 0.0]))]);
+        assert!(!trident_from_nbt(&absent).unwrap().critical);
+        let sentinel = Tag::compound([("Pos", doubles(&[0.0, 0.0, 0.0])), ("crit", Tag::Byte(2))]);
+        assert!(trident_from_nbt(&sentinel).unwrap().critical);
     }
     #[test]
     fn orbs_keep_their_count() {

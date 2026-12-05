@@ -487,7 +487,7 @@ impl crate::game::ClientGame<'_> {
                                 );
                             }
                             if let Some((yaw, pitch)) = rotation {
-                                rotate_mob(m, |r| r.set_rot(yaw, pitch));
+                                set_mob_rotation(m, yaw, pitch);
                             }
                         }
                         let _ = m.update_retained_ground(

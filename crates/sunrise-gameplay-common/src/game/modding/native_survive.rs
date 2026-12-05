@@ -131,6 +131,9 @@ impl<'g, G: crate::game::SideGame<'g>> LevelHost for SurvivalReadLevel<'_, 'g, G
     fn dimension(&self) -> Option<mod_api::DimensionKey> {
         LevelHost::dimension(&self.read)
     }
+    fn game_time(&self) -> Option<i64> {
+        LevelHost::game_time(&self.read)
+    }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         LevelHost::enabled_features(&self.read)
     }

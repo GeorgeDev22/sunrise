@@ -91,6 +91,7 @@ pub enum PlaceOutcome {
 #[derive(Debug)]
 pub struct AppliedPlacement {
     pub context: PlacementContext,
+    pub initial_state: BlockStateId,
     pub state: BlockStateId,
     /// Whether the block after the write belongs to the selected placement state.
     pub matches_candidate: bool,
@@ -2032,7 +2033,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.set_block(pos, primary, 11) {
             return None;
         }
-        let mut state = self.state(pos);
+        let initial_state = self.state(pos);
+        let mut state = initial_state;
         let matches_candidate = self.b.block(state) == self.b.block(primary);
         if matches_candidate {
             let adjusted = if state == primary {
@@ -2047,6 +2049,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         Some(AppliedPlacement {
             context,
+            initial_state,
             state,
             matches_candidate,
         })
@@ -2524,6 +2527,7 @@ mod placement_sound_tests {
                     item: "test:block_item".into(),
                     replace_clicked: true,
                 },
+                initial_state: state,
                 state,
                 matches_candidate: true,
             },

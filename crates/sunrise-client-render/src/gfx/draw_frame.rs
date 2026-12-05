@@ -1076,8 +1076,7 @@ impl Renderer {
                 core.upload(&mut self.uploads, &mut encoder, &data);
             }
         }
-        // A pack's core/sky and core/stars: the disc with the sky colour, the stars with their
-        // brightness, both turned with the camera only (SkyRenderer's model view).
+        // A pack's core/sky and core/stars use SkyRenderer's camera-relative model views.
         if let Some(core) = &self.core_sky
             && !frame.title
         {
@@ -1087,20 +1086,33 @@ impl Renderer {
             let fov = (2.0 * view.tan_half_fov.atan()).to_degrees();
             let projection = jitter * world_projection(fov, view.aspect, 2048.0) * pose;
             let [r, g, b, ..] = frame.sky.sky_color;
-            let sky =
-                core_sky::uniforms(block, projection, view.view, [r, g, b, 1.0], fog_color, fog);
-            let stars = frame.stars.map(|(rotation, brightness)| {
-                let b = brightness.clamp(0.0, 1.0);
-                core_sky::uniforms(
-                    block,
-                    projection,
-                    view.view * rotation,
-                    [b; 4],
-                    fog_color,
-                    fog,
-                )
+            let sky = core.draws_disc().then(|| {
+                core_sky::uniforms(block, projection, view.view, [r, g, b, 1.0], fog_color, fog)
             });
-            core.prepare(&mut self.uploads, &mut encoder, &sky, stars.as_deref());
+            let dark = (core.draws_disc() && frame.dark_disc).then(|| {
+                core_sky::dark_disc_uniforms(block, projection, view.view, fog_color, fog)
+            });
+            let stars = frame
+                .stars
+                .filter(|_| core.draws_stars())
+                .map(|(rotation, brightness)| {
+                    let b = brightness.clamp(0.0, 1.0);
+                    core_sky::uniforms(
+                        block,
+                        projection,
+                        view.view * rotation,
+                        [b; 4],
+                        fog_color,
+                        fog,
+                    )
+                });
+            core.prepare(
+                &mut self.uploads,
+                &mut encoder,
+                sky.as_deref(),
+                dark.as_deref(),
+                stars.as_deref(),
+            );
         }
         let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.output.frame.format),

@@ -597,6 +597,9 @@ pub use server_side::shoulders;
 #[allow(unused_imports)]
 pub use server_side::slot_changes;
 #[cfg(test)]
+#[path = "game/modding/level_host_game_time_tests.rs"]
+pub mod level_host_game_time_tests;
+#[cfg(test)]
 #[path = "game/modding/slot_rules_tests.rs"]
 pub mod slot_rules_tests;
 #[allow(unused_imports)]

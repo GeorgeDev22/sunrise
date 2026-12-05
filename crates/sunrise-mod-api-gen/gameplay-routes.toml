@@ -49,11 +49,6 @@ borrow = "shared"
 kind = "shared_trait"
 owner = "::sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1<'_>"
 
-[host.client."BlockEntitiesBackend::block_entity_level"]
-borrow = "shared"
-kind = "shared_trait"
-owner = "::sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1<'_>"
-
 [host.client."BlockEntitiesBackend::block_entity_lock"]
 borrow = "shared"
 kind = "shared_trait"
@@ -1245,11 +1240,6 @@ kind = "shared_trait"
 owner = "::sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1<'_>"
 
 [host.server."BlockEntitiesBackend::block_entity_kind"]
-borrow = "shared"
-kind = "shared_trait"
-owner = "::sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1<'_>"
-
-[host.server."BlockEntitiesBackend::block_entity_level"]
 borrow = "shared"
 kind = "shared_trait"
 owner = "::sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1<'_>"

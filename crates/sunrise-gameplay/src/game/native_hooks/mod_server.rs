@@ -633,7 +633,7 @@ impl crate::game::ServerGame<'_> {
         if placed.matches_candidate {
             let pos = placed.context.pos;
             let target = [pos.x, pos.y, pos.z];
-            self.apply_block_item_data(target, placed.state, stack, game_master);
+            self.apply_block_item_data(target, placed.initial_state, stack, game_master);
             self.with_level(|b, level, ticks| b.placement_set_placed_by(level, ticks, &placed));
             let placer = by_player.then(|| self.native_acting_player()).flatten();
             self.set_placed_by(target, placer, Some(stack))?;

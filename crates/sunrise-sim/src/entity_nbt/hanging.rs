@@ -104,7 +104,7 @@ pub fn item_frame_to_nbt(
         on_ground: raw.is_some_and(|raw| flag(raw, "OnGround")),
         fall_distance: raw.map_or(0.0, |raw| ground_from_nbt(raw).1),
     };
-    let mut tag = base.tag(raw);
+    let mut tag = base.non_mob_tag(raw);
     // `Entity.saveWithoutId`: `CustomName` before the frame's own fields.
     if let Some(name) = &f.custom_name {
         put(&mut tag, "CustomName", name.clone());

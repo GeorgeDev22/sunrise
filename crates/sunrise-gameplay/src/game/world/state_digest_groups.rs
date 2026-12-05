@@ -168,6 +168,7 @@ shared_parts!(Boat, Boat, |e, _game| Shared {
     ..Shared::default()
 });
 shared_parts!(Minecart, Cart, |e, _game| Shared {
+    fire: Some(e.fire_ticks),
     ticks_frozen: Some(e.ticks_frozen),
     ..Shared::default()
 });
