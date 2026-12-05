@@ -200,6 +200,9 @@ pub(crate) mod tests {
     pub(crate) mod movement_snap_tests {
         include!("movement_snap_tests.rs");
     }
+    pub(crate) mod remote_tick_bench {
+        include!("remote_tick_bench.rs");
+    }
     #[cfg(test)]
     pub(crate) mod object_interactions_tests {
         include!("object_interactions_tests.rs");
