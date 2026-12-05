@@ -1163,18 +1163,7 @@ impl crate::game::ClientGame<'_> {
             m.anim.attack_anim_o = m.anim.attack_anim;
             sunrise_sim::mobs::ai::tick_swing(m);
             // Entity.tick's SteppedInterpolationHandler step.
-            let interpolated = {
-                let pose = mob_pos_rot(m);
-                let stepped = &mut self.client.remote.as_mut().unwrap().stepped;
-                stepped.get_mut(&(id as i32)).map(|h| {
-                    let at = h.step(pose, |to| super::motion::mob_fits_at(&self.common, i, to));
-                    (at, h.active())
-                })
-            };
-            let interpolating = interpolated.is_some_and(|(_, active)| active);
-            if let Some((Some(at), _)) = interpolated {
-                place_interpolated(&mut self.common.entities.mobs[i], at);
-            }
+            let interpolating = self.step_mob_interpolation(i, player) == Some(true);
             // `ClientLevel.tickNonPassenger`'s `commonTick` interpolated the
             // entity before `Player.tick`, which `Pre` precedes.
             if let Some(player) = player_ref {
@@ -1560,35 +1549,15 @@ impl crate::game::ClientGame<'_> {
     /// SteppedInterpolationHandler's step, as the mobs', `LivingEntity.baseTick`'s
     /// tickEffects, and the pick index's move.
     fn tick_remote_armor_stands(&mut self, ticks: impl Fn(u32) -> bool) {
-        let Some(r) = self.client.remote.as_mut() else {
+        if self.client.remote.is_none() {
             return;
-        };
-        let mut scene = sunrise_level::collisions::SceneCollisions {
-            world: &self.common.world,
-            binding: self.common.collision,
-            subject: None,
-        };
-        for a in &mut self.common.entities.armor_stands {
-            if !ticks(a.core.id) {
+        }
+        for i in 0..self.common.entities.armor_stands.len() {
+            if !ticks(self.common.entities.armor_stands[i].core.id) {
                 continue;
             }
-            let step = r.stepped.get_mut(&(a.core.id as i32)).and_then(|h| {
-                let pose = PosRot {
-                    position: a.core.position.components(),
-                    yaw: a.yaw,
-                    pitch: a.pitch,
-                };
-                h.step(pose, |to| {
-                    let shift = Vec3::new(to[0], to[1], to[2]).subtract(a.core.position);
-                    scene
-                        .unobstructed(a.bounds().move_by(shift))
-                        .unwrap_or(false)
-                })
-            });
-            a.interpolate(step.map(|at| {
-                let p = at.position;
-                (Vec3::new(p[0], p[1], p[2]), at.yaw, at.pitch)
-            }));
+            self.step_stand_interpolation(i);
+            let a = &mut self.common.entities.armor_stands[i];
             // LivingEntity.baseTick's tickEffects.
             super::super::potions::client_tick_effects(
                 &mut a.client_effects,

@@ -3,7 +3,10 @@
 //! `sunrise_client::entity_solids` (which a mob's own move reads too).
 use super::{boats_common::Boat, commands_common::Target, minecarts::Minecart};
 use sunrise_core::geometry::{Aabb, Vec3};
-use sunrise_sim::entity_solids::{Candidate, Mover as Rule, Side, SolidKind, Solids};
+use sunrise_sim::{
+    entity_solids::{Candidate, Mover as Rule, Side, SolidKind, Solids},
+    mobs::Mob,
+};
 
 /// The mover asking, as the game's callers name it.
 #[derive(Clone, Copy)]
@@ -19,6 +22,9 @@ pub enum Mover<'a> {
     Cart(&'a Minecart),
     /// Boat `id` within `area`.
     Boat { id: u32, area: Aabb },
+    /// A mob a client interpolates (`AbstractInterpolationHandler.adjustInterpolationPosition`);
+    /// another player keeps the player's rule, with the client's happy ghast landing.
+    Interpolated { mob: &'a Mob, player: bool },
 }
 
 /// A boat as a solid, in the box a client's copy takes from its `entity_size` answer.
@@ -81,6 +87,22 @@ pub trait CollisionSourceGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 None,
             ),
             Mover::Passive => (Rule::Passive, None),
+            Mover::Interpolated { mob, player } => (
+                if player {
+                    Rule::Player {
+                        feet_y: mob.core.position.y,
+                        riding: mob.extra.mount,
+                        side: Side::Client,
+                    }
+                } else {
+                    Rule::Mob {
+                        id: mob.core.id,
+                        happy_ghast: mob.species() == sunrise_sim::mobs::Species::HappyGhast,
+                        mount: mob.extra.mount,
+                    }
+                },
+                None,
+            ),
             Mover::Cart(c) => (Rule::Cart { id: c.core.id }, Some(cart_reach(c))),
             Mover::Boat { id, area } => (
                 Rule::Boat {
@@ -92,7 +114,10 @@ pub trait CollisionSourceGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         };
         let solids = Solids::new(rule, area);
         match mover {
-            Mover::Player | Mover::PlayerAt { .. } | Mover::Passive => {
+            Mover::Player
+            | Mover::PlayerAt { .. }
+            | Mover::Passive
+            | Mover::Interpolated { .. } => {
                 for (j, m) in self.entities.mobs.iter().enumerate() {
                     if solids.takes(m.solid_kind()) {
                         let c = m.solid_candidate();

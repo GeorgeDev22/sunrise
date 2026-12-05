@@ -159,7 +159,10 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
             }
-            Mover::Player | Mover::PlayerAt { .. } | Mover::Passive => {}
+            Mover::Player
+            | Mover::PlayerAt { .. }
+            | Mover::Passive
+            | Mover::Interpolated { .. } => {}
         }
     }
 }

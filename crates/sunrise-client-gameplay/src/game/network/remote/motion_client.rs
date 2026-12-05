@@ -41,58 +41,6 @@ fn snap_mob(m: &mut Mob, at: PosRot) {
     m.previous_head_pitch = m.head_pitch;
 }
 
-/// `adjustInterpolationPosition`'s `level.noCollision(mob, box)` for `mobs[i]` at `to`.
-pub(in crate::game::client_side) fn mob_fits_at(
-    game: &sunrise_gameplay_common::game::CommonGame<'_>,
-    i: usize,
-    to: [f64; 3],
-) -> bool {
-    use sunrise_core::geometry::COLLISION_EPSILON;
-    use sunrise_level::collisions::{EntityCollisions, SceneCollisions, no_collision_with_context};
-    use sunrise_sim::entity_solids::{Mover, Solids};
-    let mob = &game.entities.mobs[i];
-    let bounds = mob.bounds_at(Vec3::new(to[0], to[1], to[2]));
-    let tags = &game
-        .server_items
-        .as_deref()
-        .unwrap_or_else(|| game.res.items())
-        .entity_type_tags;
-    let (context, subject) = mob.support_collision(Some(tags));
-    let scene = SceneCollisions {
-        world: &game.world,
-        binding: game.collision,
-        subject: Some(subject),
-    };
-    let solids = Solids::new(
-        Mover::Mob {
-            id: mob.core.id,
-            happy_ghast: mob.species() == sunrise_sim::mobs::Species::HappyGhast,
-            mount: mob.extra.mount,
-        },
-        Some(bounds.inflate(Vec3::new(
-            COLLISION_EPSILON,
-            COLLISION_EPSILON,
-            COLLISION_EPSILON,
-        ))),
-    );
-    let boxes: Vec<_> = game
-        .entities
-        .mobs
-        .iter()
-        .filter(|other| solids.takes(other.solid_kind()))
-        .map(|other| other.solid_candidate())
-        .filter(|c| solids.accepts(c, || None))
-        .map(|c| c.bounds)
-        .collect();
-    let mut collisions = EntityCollisions::with_border(
-        scene,
-        game.border.geometry(),
-        [mob.core.position.x, mob.core.position.z],
-    );
-    collisions.entities = &boxes;
-    no_collision_with_context(&mut collisions, bounds, context)
-}
-
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// `handleMoveVehicle`'s `getInterpolation().cancel()` for the mount this
@@ -130,13 +78,7 @@ impl crate::game::ClientGame<'_> {
         let m = &self.common.entities.mobs[i];
         let id = m.core.id as i32;
         let before = (m.core.position, m.yaw, m.head_pitch);
-        let handler = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.stepped.get_mut(&id))?;
-        let at = handler.step(mob_pos_rot(m), |to| mob_fits_at(&self.common, i, to))?;
-        place_interpolated(&mut self.common.entities.mobs[i], at);
+        self.step_mob_interpolation(i, false)?;
         let m = &self.common.entities.mobs[i];
         // A step that crosses a section is filed where it happens.
         let to = m.core.position;

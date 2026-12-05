@@ -233,8 +233,7 @@ impl SteppedInterpolation {
         self.remaining_ticks = 0.0;
         self.speed = 1.0;
     }
-    /// `AbstractInterpolationHandler.interpolate` for the entity now at `entity`: its own move and
-    /// turn since the last step carry the target along (the move only where `fits`), then the next pose.
+    /// `AbstractInterpolationHandler.interpolate` at `entity`: its own move (where `fits`) and turn carry the target, then the next pose to apply and hand to [`Self::placed`].
     pub fn step(&mut self, entity: PosRot, fits: impl FnOnce([f64; 3]) -> bool) -> Option<PosRot> {
         if !self.active() {
             self.cancel();
@@ -253,13 +252,11 @@ impl SteppedInterpolation {
         );
         let at = self.new_position();
         self.advance(1.0);
-        // setLastPositionAndRotation: as setRot left the entity, so only its own turns move the steps later.
-        self.placed = PosRot {
-            position: at.position,
-            ..entity
-        };
-        self.placed.set_rot(at.yaw, at.pitch);
         Some(at)
+    }
+    /// `setLastPositionAndRotation`: the pose the entity's own setters stored for the step.
+    pub fn placed(&mut self, entity: PosRot) {
+        self.placed = entity;
     }
     /// `InterpolationData.addDelta`: the target, every step left and the
     /// step being walked from move by `delta`.
@@ -385,6 +382,7 @@ mod tests {
         h.interpolate_to(entity, Some(Path::Linear([0.3, 0.0, 0.0])), None);
         let mut seen = Vec::new();
         while let Some(p) = h.step(entity, |_| true) {
+            h.placed(p);
             entity = p;
             seen.push((p.position[0] * 1000.0).round() / 1000.0);
         }
@@ -402,6 +400,7 @@ mod tests {
             let mut h = SteppedInterpolation::new(3);
             h.interpolate_to(at(0.0), Some(Path::Linear([3.0, 0.0, 0.0])), None);
             let first = h.step(at(0.0), |_| true).unwrap();
+            h.placed(first);
             assert!((first.position[0] - 1.0).abs() < 1e-6);
             let next = h.step(at(1.5), |_| fits).unwrap();
             assert!((h.heading(at(1.5)).position[0] - target).abs() < 1e-6);
@@ -417,17 +416,45 @@ mod tests {
         for k in 1..=4 {
             h.interpolate_to(entity, Some(Path::Linear([f64::from(k), 0.0, 0.0])), None);
             if let Some(p) = h.step(entity, |_| true) {
+                h.placed(p);
                 entity = p;
             }
             ticks += 1;
         }
         while let Some(p) = h.step(entity, |_| true) {
+            h.placed(p);
             entity = p;
             ticks += 1;
         }
         // Four packets a tick apart: 12 ticks of steps, walked in fewer.
         assert!(ticks < 12, "{ticks}");
         assert_eq!(entity.position[0], 4.0);
+    }
+
+    /// A continuous yaw crossing 360 adds no turn to the queue, so a repeated packet stays the same target.
+    #[test]
+    fn a_continuous_yaw_crossing_a_turn_keeps_the_queue() {
+        let mut h = SteppedInterpolation::new(3);
+        let mut entity = PosRot {
+            yaw: 359.0,
+            ..at(0.0)
+        };
+        let packet = (Some(Path::Linear([0.3, 0.0, 0.0])), Some((365.0, 0.0)));
+        h.interpolate_to(entity, packet.0.clone(), packet.1);
+        let mut yaws = Vec::new();
+        while let Some(p) = h.step(entity, |_| true) {
+            entity.position = p.position;
+            entity.yaw += wrap_degrees(p.yaw - entity.yaw);
+            h.placed(entity);
+            yaws.push(entity.yaw.round());
+            if yaws.len() == 1 {
+                assert_eq!(
+                    h.interpolate_to(entity, packet.0.clone(), packet.1),
+                    Start::Unchanged
+                );
+            }
+        }
+        assert_eq!(yaws, [361.0, 363.0, 365.0]);
     }
 
     #[test]

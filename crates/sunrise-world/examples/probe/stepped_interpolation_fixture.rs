@@ -127,6 +127,7 @@ pub fn main() {
                     Some(at) => {
                         entity.position = at.position;
                         entity.set_rot(at.yaw, at.pitch);
+                        handler.placed(entity);
                         "t"
                     }
                     None => "n",

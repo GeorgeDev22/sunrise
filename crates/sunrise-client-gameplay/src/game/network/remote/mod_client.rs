@@ -182,6 +182,9 @@ pub(in crate::game) mod inventory;
 #[path = "item_use_client.rs"]
 pub(in crate::game) mod item_use;
 
+#[path = "interpolation_client.rs"]
+pub(in crate::game) mod interpolation;
+
 #[path = "kept_columns_client.rs"]
 pub(in crate::game) mod kept_columns;
 
