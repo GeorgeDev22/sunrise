@@ -36,7 +36,7 @@ impl crate::game::ServerGame<'_> {
             .world_root
             .join("generated")
             .join(ns)
-            .join("structures")
+            .join("structure")
             .join(format!("{path}.nbt"));
         let resource = template_resource(&self.server.fns.0.data, ns, path);
         read_template_data(&saved, resource)

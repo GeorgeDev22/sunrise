@@ -394,6 +394,18 @@ pub trait LevelBlocksBackendMut {
     /// 1505 when something grew. True when something grew; false for a refused write, a stale or
     /// parked handle, a client, and a block that did not grow.
     fn level_bone_meal(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server. One brush stroke (`BrushableBlockEntity.brush`): latches the first hit `face` (until reset), extends the reset deadline even on cooldown, and returns `true` only on the 10th stroke (false on cooldown, refusal, or unavailable host).
+    #[read_stack]
+    #[decline_unavailable]
+    fn level_brush_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        face: Direction,
+        player: Option<PlayerRef>,
+        tool: Option<&ItemStack>,
+    ) -> bool;
+
     /// Side: server.
     /// Set or clear the mod-published connection group at `pos` (any `u64`, including `0`; `None`
     /// clears). Connected-texture rules with `"connect_group": true` join two neighbours only when

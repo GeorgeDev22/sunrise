@@ -940,9 +940,8 @@ impl crate::game::ServerGame<'_> {
                         cart.spawner = Some(Box::new(Spawner::load(&empty)));
                     }
                     let id = cart.core.id;
-                    let uuid = sunrise_sim::save::insecure_uuid(
-                        &mut sunrise_level::random_source::entity(),
-                    );
+                    // `Entity.<init>` draws the UUID from the cart's own random.
+                    let uuid = sunrise_sim::save::insecure_uuid(&mut cart.random);
                     self.common.persist.uuids.insert(id, uuid);
                     self.common.entities.carts.push(cart);
                     if !self.native_joins_flush(false, id) {

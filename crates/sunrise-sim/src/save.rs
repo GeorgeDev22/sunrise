@@ -183,8 +183,9 @@ pub fn dimension_dir(world: &Path, dimension: &str) -> PathBuf {
 }
 mod session;
 pub use session::{
-    SessionLock, downgraded_from, incompatible_version, migrate_legacy, needs_file_fixes,
-    upgrade_older_world, upgrade_older_world_with,
+    SessionLock, downgraded_from, incompatible_version, migrate_legacy,
+    migrate_sunrise_generated_structures, needs_file_fixes, upgrade_older_world,
+    upgrade_older_world_with,
 };
 
 /// `LevelStorageAccess.checkForLowDiskSpace`: under 64 MiB usable.

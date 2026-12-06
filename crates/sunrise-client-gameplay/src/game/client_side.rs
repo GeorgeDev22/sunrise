@@ -8,6 +8,9 @@ use {crate::game::*, sunrise_gameplay_common::game::*};
 #[cfg(feature = "client")]
 #[path = "runtime/activity.rs"]
 pub mod activity;
+#[cfg(all(test, feature = "client"))]
+#[path = "network/remote/add_entity_replace_tests.rs"]
+mod add_entity_replace_tests;
 #[cfg(feature = "client")]
 #[path = "interface/advancements/mod_client.rs"]
 pub(in crate::game) mod advancements_client;
@@ -350,6 +353,9 @@ pub(in crate::game) mod native_audio_streams;
 #[path = "modding/native_block_entity_draw.rs"]
 pub mod native_block_entity_draw;
 #[cfg(feature = "client")]
+#[path = "modding/native_block_model_properties.rs"]
+pub(in crate::game) mod native_block_model_properties;
+#[cfg(feature = "client")]
 #[path = "modding/native_block_sprites.rs"]
 pub(in crate::game) mod native_block_sprites;
 #[cfg(all(test, feature = "client"))]
@@ -453,6 +459,9 @@ pub(in crate::game) mod pack_layers;
 #[cfg(feature = "client")]
 #[path = "mobs/part_shearing_client.rs"]
 pub(in crate::game) mod part_shearing_client;
+#[cfg(feature = "client")]
+#[path = "entities/passenger_rotation_fixture.rs"]
+pub(in crate::game) mod passenger_rotation_fixture;
 #[cfg(feature = "client")]
 #[cfg(test)]
 #[path = "interface/shader_options_device_tests.rs"]
@@ -1571,6 +1580,8 @@ pub struct ClientState {
     /// Whether the main and off hand's slots were set to a new stack that
     /// the hand doesn't show yet (`Game::hand_stack_replaced`).
     pub(in crate::game::client_side) hands_replaced: [bool; 2],
+    /// Selected hotbar slot at the previous nonempty main-hand re-equip check (`ClientHooks.slotMainHand`).
+    pub(in crate::game::client_side) reequip_main_slot: usize,
     pub hand_strength: sunrise_sim::attack_strength::AttackStrength,
     /// Video options a mod set for this session only (`set_session_vsync`, `set_session_clouds`): never in `settings`, so never saved.
     pub(in crate::game) session_video: SessionVideo,
@@ -2198,6 +2209,7 @@ impl ClientState {
             sway: Default::default(),
             visible_hands: [(0, None), (0, None)],
             hands_replaced: [false; 2],
+            reequip_main_slot: 0,
             hand_strength: Default::default(),
             session_video: SessionVideo::default(),
             look: Default::default(),

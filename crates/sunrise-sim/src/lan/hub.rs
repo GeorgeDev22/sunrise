@@ -2857,6 +2857,8 @@ impl Hub {
                 Value::Byte(info.model_customisation as i8),
             ));
         }
+        // Avatar.DATA_PLAYER_MODE_CUSTOMISATION defaults to 0 so clearing all parts still sends.
+        defaults.push((16, serializer::BYTE, Value::Byte(0)));
         meta.extend(effect_meta);
         EntityState {
             id,
@@ -3216,6 +3218,15 @@ impl Hub {
                 g.send(&C::SetEntityData(play::SetEntityData {
                     id: g.entity_id,
                     values: vec![(0, serializer::BYTE, Value::Byte(shared))],
+                }));
+            }
+            // ServerEntity.sendDirtyEntityData sends skin layers to the player itself as well as trackers.
+            let bits = g.info.model_customisation;
+            if bits != g.sent_model_customisation {
+                g.sent_model_customisation = bits;
+                g.send(&C::SetEntityData(play::SetEntityData {
+                    id: g.entity_id,
+                    values: vec![(16, serializer::BYTE, Value::Byte(bits as i8))],
                 }));
             }
             let pose = g.pose();
@@ -3894,6 +3905,7 @@ pub(super) mod tests {
     mod pending_move_bound_tests;
     mod pending_move_scope_tests;
     mod pending_move_tests;
+    mod skin_parts_tests;
     mod sound_tests;
     use super::*;
 

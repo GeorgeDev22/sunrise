@@ -22,16 +22,17 @@ use core::ops::ControlFlow;
 #[allow(unused_imports)]
 use mod_api::{
     BlockFace, BlockShapeKind, BlockUpdateFlags, ClipBlock, ClipFluid, ClipHit, DimensionKey,
-    EntityRayHit, EntityRef, LevelReadError, LevelRef, LevelWriteError, NeighbourUpdate,
+    EntityRayHit, EntityRef, LevelReadError, LevelRef, LevelWriteError, NeighbourUpdate, PlayerRef,
 };
 #[allow(unused_imports)]
-use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_core::geometry::{Aabb, Direction, Vec3};
 use sunrise_gameplay_common::game::commands_common::target_id;
 #[allow(unused_imports)]
 use sunrise_gameplay_common::game::transactions::After;
 #[allow(unused_imports)]
 use sunrise_items::items::ItemStack;
 use sunrise_level::chunk::{CellAppearance, CellEdit};
+use sunrise_level::containers::BlockEntity;
 #[allow(unused_imports)]
 use sunrise_sim::join_seq::{
     JoinList, JoinSeq, Joined,
@@ -865,6 +866,49 @@ impl crate::game::ServerGame<'_> {
         }
         let _ = self.server_process_level_events();
         grown
+    }
+    /// One brush stroke on `pos` (`BrushableBlockEntity.brush`), refusing non-brushable, stale, parked, foreign-player, or in-transaction calls.
+    pub fn level_brush_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        face: Direction,
+        player: Option<PlayerRef>,
+        tool: Option<&ItemStack>,
+    ) -> bool {
+        if !self.native_level_write_allowed(level, pos)
+            || self.common.dim.key() != level.dimension()
+        {
+            return false;
+        }
+        // Stroke counters, dust, and completion writes are not journalled; refuse while a level transaction is open.
+        if self.has_level_transaction() {
+            return false;
+        }
+        let key = (pos[0], pos[1], pos[2]);
+        if !matches!(
+            self.common.world.block_entities.get(&key),
+            Some(BlockEntity::Brushable(_))
+        ) {
+            return false;
+        }
+        let face = face.normal();
+        let tool = super::brush_server::BrushTool::Explicit(tool);
+        match player {
+            Some(player) => {
+                if !self.native_entity_here(player.entity()) {
+                    return false;
+                }
+                let mut completed = false;
+                if !self.native_as_player_handle(player, |game| {
+                    completed = game.brush_block(pos, face, tool, true);
+                }) {
+                    return false;
+                }
+                completed
+            }
+            None => self.brush_block(pos, face, tool, false),
+        }
     }
     /// Set the biome of the cell holding `pos` to `biome` (`/fillbiome` for one cell). False for a
     /// refused write, a stale or parked handle, a client, an unknown biome and an unchanged cell.

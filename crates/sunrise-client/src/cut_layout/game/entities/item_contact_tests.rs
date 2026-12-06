@@ -478,7 +478,8 @@ fn tnt_cart_fall_dispatches_restitution_only_if_the_cart_survives() {
                                             assert_eq!(
                                                 game.move_cart(
                                                     &mut cart,
-                                                    Vec3::new(0.0, -0.5, 0.0)
+                                                    Vec3::new(0.0, -0.5, 0.0),
+                                                    None
                                                 ),
                                                 survives
                                             );

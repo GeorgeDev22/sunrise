@@ -429,11 +429,24 @@ impl ServerGame<'_> {
         self.server.combat.0.melee_mob = None;
     }
 
-    /// The guests' boxes for the blocks entities trigger (pressure plates,
-    /// tripwires, detector rails): `Entity.checkInsideBlocks` and
-    /// `Level.getEntities` see every player in the level, but not spectators
-    /// (`Entity.isIgnoringBlockTriggers`).
+    /// Guest boxes for placement obstruction and spatial trigger counts (includes corpses through death tick 19).
     pub(in crate::game) fn lan_block_trigger_boxes(&self) -> Vec<([f64; 3], [f64; 3])> {
+        let Some(host) = self.server.lan.as_ref() else {
+            return Vec::new();
+        };
+        host.hub
+            .guests
+            .simulation_iter()
+            .filter(|g| host.hub.here(g) && g.loaded && g.blocks_building())
+            .map(|g| {
+                let b = g.bounds();
+                let (lo, hi) = (b.min_position(), b.max_position());
+                ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
+            })
+            .collect()
+    }
+    /// Alive, non-spectator guest boxes for `Entity.checkInsideBlocks` contact callbacks (`isAlive`).
+    pub(in crate::game) fn lan_alive_block_contact_boxes(&self) -> Vec<([f64; 3], [f64; 3])> {
         let Some(host) = self.server.lan.as_ref() else {
             return Vec::new();
         };
