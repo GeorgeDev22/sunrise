@@ -384,3 +384,271 @@ fn a_dropper_fills_a_container_when_no_mod_refuses() {
 fn a_mod_can_refuse_a_dropper_filling_a_container() {
     dropper_moves(true);
 }
+
+/// A player looks at the frame from two blocks away, as the frame tests do.
+fn look_at_frame(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+    let feet = sunrise_core::geometry::Vec3::new(0.5, 64.5 - 1.62, -1.0);
+    game.player = Some(sunrise_sim::motion::PlayerMotion::new(game.motion, feet));
+    game.yaw = 0.0;
+    game.pitch = 0.0;
+}
+
+/// The acting player hits a frame holding a stick (`remove_item`) or an empty one (`break`).
+fn hit_frame(refuse: bool, holding: bool) {
+    let refuse = Refuse {
+        frame: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        let mut hit = frame();
+        hit.item = holding.then(|| ItemStack::new("minecraft:stick", 1));
+        game.entities.item_frames.push(hit);
+        game.server.lan_acting_uuid = Some(7);
+        game.server.lan_acting_name = Some("Alex".into());
+        look_at_frame(game);
+        game.start_audio_capture();
+        game.server.pending_sounds.clear();
+
+        assert!(game.attack_frame(), "the frame is in reach");
+
+        let action = if holding { "remove_item" } else { "break" };
+        let item = if holding { " minecraft:stick" } else { " " };
+        assert_eq!(*heard.lock().unwrap(), [format!("frame {action}{item}")]);
+        let kept = if holding {
+            game.entities
+                .item_frames
+                .first()
+                .is_some_and(|f| f.item.is_some())
+        } else {
+            !game.entities.item_frames.is_empty()
+        };
+        assert_eq!(kept, refuse.frame);
+        if refuse.frame {
+            assert!(game.server.pending_sounds.is_empty());
+            assert!(
+                game.entities.dropped.is_empty(),
+                "a refused hit drops nothing"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_hit_takes_the_item_out_of_a_frame_when_no_mod_refuses() {
+    hit_frame(false, true);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_a_hit_taking_the_item_out_of_a_frame() {
+    hit_frame(true, true);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_hit_breaks_an_empty_frame_when_no_mod_refuses() {
+    hit_frame(false, false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_a_hit_breaking_an_empty_frame() {
+    hit_frame(true, false);
+}
+
+/// Listeners that return `Continue` but change the world while the game is inside the hook: the
+/// game finds the frame, the composter and the hand again and spends the click.
+mod listener_changes {
+    use super::*;
+    use crate::game::server_side::hook_meddler_tests::with_meddler;
+
+    const COMPOSTER_AT: [i32; 3] = [8, 64, 8];
+
+    fn acting(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+        game.server.lan_acting_uuid = Some(7);
+        game.server.lan_acting_name = Some("Alex".into());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_the_listener_removed_during_a_put_takes_nothing() {
+        with_meddler(
+            |host| {
+                assert!(
+                    host.commands()
+                        .run_command("kill @e[type=minecraft:item_frame]")
+                );
+            },
+            |game, gate| {
+                game.entities.item_frames.extend([frame(), {
+                    let mut other = frame();
+                    other.id = 2;
+                    other.pos = [4, 64, 1];
+                    other
+                }]);
+                acting(game);
+                *game.held_mut() = Some(ItemStack::new("minecraft:stick", 3));
+                gate.arm();
+                assert!(game.interact_frame(click()));
+                assert!(gate.fired());
+                assert!(game.entities.item_frames.is_empty());
+                assert_eq!(game.held().map(|s| s.count), Some(3), "the hand keeps it");
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_the_listener_filled_during_a_put_keeps_its_item() {
+        with_meddler(
+            |host| {
+                assert!(host.commands().run_command(
+                    "item replace entity @e[type=minecraft:item_frame,limit=1] container.0 with minecraft:diamond"
+                ));
+            },
+            |game, gate| {
+                game.entities.item_frames.push(frame());
+                acting(game);
+                *game.held_mut() = Some(ItemStack::new("minecraft:stick", 3));
+                gate.arm();
+                assert!(game.interact_frame(click()));
+                assert!(gate.fired());
+                let framed = game.entities.item_frames[0].item.as_ref();
+                assert_eq!(framed.map(|s| &*s.item), Some("minecraft:diamond"));
+                assert_eq!(
+                    game.held().map(|s| s.count),
+                    Some(3),
+                    "the stick stays in the hand"
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_the_listener_removed_during_a_turn_is_not_turned() {
+        with_meddler(
+            |host| {
+                assert!(
+                    host.commands()
+                        .run_command("kill @e[type=minecraft:item_frame]")
+                );
+            },
+            |game, gate| {
+                let mut held = frame();
+                held.item = Some(ItemStack::new("minecraft:stick", 1));
+                game.entities.item_frames.push(held);
+                acting(game);
+                gate.arm();
+                assert!(game.interact_frame(click()));
+                assert!(gate.fired());
+                assert!(game.entities.item_frames.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_the_listener_removed_during_a_hit_drops_nothing() {
+        with_meddler(
+            |host| {
+                assert!(
+                    host.commands()
+                        .run_command("kill @e[type=minecraft:item_frame]")
+                );
+            },
+            |game, gate| {
+                let mut hit = frame();
+                hit.item = Some(ItemStack::new("minecraft:stick", 1));
+                game.entities.item_frames.push(hit);
+                acting(game);
+                look_at_frame(game);
+                let dropped = game.entities.dropped.len();
+                gate.arm();
+                assert!(game.attack_frame());
+                assert!(gate.fired());
+                assert!(game.entities.item_frames.is_empty());
+                assert_eq!(game.entities.dropped.len(), dropped, "nothing dropped");
+            },
+        );
+    }
+
+    fn pie_on_composter(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> ItemStack {
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        block(game, (8, 64, 8), "minecraft:composter", "0");
+        let pie = ItemStack::new(PIE, 2);
+        *game.held_mut() = Some(pie.clone());
+        pie
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_composter_the_listener_broke_during_a_player_use_composts_nothing() {
+        with_meddler(
+            |host| {
+                assert!(host.commands().run_command("setblock 8 64 8 minecraft:air"));
+            },
+            |game, gate| {
+                let pie = pie_on_composter(game);
+                gate.arm();
+                assert!(
+                    game.use_composter(COMPOSTER_AT, Some(&pie)),
+                    "the click is spent"
+                );
+                assert!(gate.fired());
+                let air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap();
+                assert_eq!(
+                    game.world.block(8, 64, 8),
+                    air,
+                    "no layer is added to the air"
+                );
+                assert_eq!(
+                    game.held().map(|s| s.count),
+                    Some(2),
+                    "the stack is not used"
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_composter_the_listener_broke_during_a_hoppers_move_keeps_the_item_in_the_hopper() {
+        with_meddler(
+            |host| {
+                assert!(host.commands().run_command("setblock 8 64 8 minecraft:air"));
+            },
+            |game, gate| {
+                pie_on_composter(game);
+                let hopper = (8, 65, 8);
+                block(game, hopper, "minecraft:hopper", "");
+                let mut slots = vec![None; HOPPER_SLOTS];
+                slots[0] = Some(ItemStack::new(PIE, 1));
+                game.world
+                    .block_entities
+                    .insert(hopper, BlockEntity::Chest(slots));
+                gate.arm();
+                game.hopper_try_move_items(hopper);
+                assert!(gate.fired());
+                let air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap();
+                assert_eq!(game.world.block(8, 64, 8), air);
+                let containers = game.containers();
+                let held = containers.get(&containers.view(hopper, false).unwrap(), 0);
+                assert_eq!(held.map(|s| s.count), Some(1), "the hopper keeps the item");
+            },
+        );
+    }
+}

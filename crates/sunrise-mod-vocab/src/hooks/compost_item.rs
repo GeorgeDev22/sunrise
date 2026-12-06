@@ -6,7 +6,10 @@ pub trait Hooks {
     /// (`ComposterBlock.InputContainer`), before the layer, the sound, the particles or the item's
     /// removal. Set `cancel` and the composter takes nothing: its level stays, the player's stack
     /// is not used and a hopper keeps the item in its slot. A player's click on a composter
-    /// that cannot take the item (level 7 or full) is not told. Server-side.
+    /// that cannot take the item (level 7 or full) is not told. The listener has the game in its
+    /// hands: straight after it returns without cancelling, the game checks that the composter is
+    /// still there at the same level and, for a player, that the held stack is unchanged; if not,
+    /// the click is spent (a hopper keeps the item) and nothing is composted. Server-side.
     #[hook(
         target = "sunrise_gameplay::game::native_hooks::base::ServerGame<'_>::native_compost_item",
         dispatch = "flat",

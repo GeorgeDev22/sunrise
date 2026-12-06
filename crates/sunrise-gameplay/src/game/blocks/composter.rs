@@ -90,15 +90,25 @@ impl crate::game::ServerGame<'_> {
         let _ = self.server_process_level_events();
         after != before
     }
-    /// Asks the mods whether `item` may go into the composter at `pos` (`native_compost_item`):
-    /// true when one cancelled it. Nothing is looked up with no mod listening.
-    fn compost_cancelled(&mut self, pos: [i32; 3], item: &str) -> bool {
+    /// Asks the mods whether `item` may go into the composter at `pos` (`native_compost_item`)
+    /// at `level`: true when one cancelled it, or when the listener, which had the game in its
+    /// hands, left the composter at another level or gone, or changed the player's hand from
+    /// `held`. Nothing is looked up with no mod listening.
+    fn compost_stopped(
+        &mut self,
+        pos: [i32; 3],
+        item: &str,
+        level: i32,
+        held: Option<&ItemStack>,
+    ) -> bool {
         if !mod_api::__private::listened(mod_api::HookId::CompostItem) {
             return false;
         }
         let mut cancel = false;
         self.native_compost_item(pos, item, &mut cancel);
         cancel
+            || self.composter_level(pos) != Some(level)
+            || held.is_some_and(|held| self.common.held() != Some(held))
     }
     /// `ComposterBlock.useItemOn` with the main-hand stack: true when it
     /// consumed the action (SUCCESS; a full composter falls through to
@@ -118,7 +128,7 @@ impl crate::game::ServerGame<'_> {
         }
         if level < 7 {
             // A refused item changes nothing: the click is spent, no trigger or stat follows.
-            if self.compost_cancelled(pos, &stack.item) {
+            if self.compost_stopped(pos, &stack.item, level, Some(stack)) {
                 return true;
             }
             self.composter_add(pos, &layers, Some(Target::Player));
@@ -147,7 +157,7 @@ impl crate::game::ServerGame<'_> {
             return Some(stack);
         };
         // A refused item stays in the hopper's or dropper's slot, as a full composter's would.
-        if self.compost_cancelled(pos, &stack.item) {
+        if self.compost_stopped(pos, &stack.item, level, None) {
             return Some(stack);
         }
         // InputContainer.getMaxStackSize is 1: one item goes in, and its

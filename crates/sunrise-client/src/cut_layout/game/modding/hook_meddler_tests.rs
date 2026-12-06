@@ -3,8 +3,8 @@
 //! first of the hooks it listens to, and does not cancel.
 use super::native_entity_refs::tests::with_game;
 use mod_api::{
-    ArmorStandManipulateEvent, EntityMountEvent, Flow, HangingBreakEvent, Hooks,
-    PlayerShearEntityEvent, ServerHost,
+    ArmorStandManipulateEvent, CompostItemEvent, EntityMountEvent, Flow, HangingBreakEvent, Hooks,
+    PlayerItemFrameChangeEvent, PlayerShearEntityEvent, ServerHost,
 };
 use std::sync::{
     Arc,
@@ -58,6 +58,16 @@ impl Hooks for Meddler {
         self.meddle(host)
     }
     fn hanging_break(&self, host: &mut dyn ServerHost, _: &mut HangingBreakEvent<'_>) -> Flow {
+        self.meddle(host)
+    }
+    fn player_item_frame_change(
+        &self,
+        host: &mut dyn ServerHost,
+        _: &mut PlayerItemFrameChangeEvent<'_>,
+    ) -> Flow {
+        self.meddle(host)
+    }
+    fn compost_item(&self, host: &mut dyn ServerHost, _: &mut CompostItemEvent<'_>) -> Flow {
         self.meddle(host)
     }
     fn entity_mount(&self, host: &mut dyn ServerHost, _: &mut EntityMountEvent<'_>) -> Flow {
