@@ -90,6 +90,16 @@ impl crate::game::ServerGame<'_> {
         let _ = self.server_process_level_events();
         after != before
     }
+    /// Asks the mods whether `item` may go into the composter at `pos` (`native_compost_item`):
+    /// true when one cancelled it. Nothing is looked up with no mod listening.
+    fn compost_cancelled(&mut self, pos: [i32; 3], item: &str) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::CompostItem) {
+            return false;
+        }
+        let mut cancel = false;
+        self.native_compost_item(pos, item, &mut cancel);
+        cancel
+    }
     /// `ComposterBlock.useItemOn` with the main-hand stack: true when it
     /// consumed the action (SUCCESS; a full composter falls through to
     /// `useWithoutItem`, which empties it).
@@ -107,8 +117,11 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         if level < 7 {
+            // A refused item changes nothing: the click is spent, no trigger or stat follows.
+            if self.compost_cancelled(pos, &stack.item) {
+                return true;
+            }
             self.composter_add(pos, &layers, Some(Target::Player));
-            self.native_compost_item(pos, &stack.item);
             self.award_stat("used", &stack.item, 1);
             self.consume_held();
         }
@@ -133,6 +146,10 @@ impl crate::game::ServerGame<'_> {
         let Some(layers) = self.compostable(&stack) else {
             return Some(stack);
         };
+        // A refused item stays in the hopper's or dropper's slot, as a full composter's would.
+        if self.compost_cancelled(pos, &stack.item) {
+            return Some(stack);
+        }
         // InputContainer.getMaxStackSize is 1: one item goes in, and its
         // setChanged composts it at once.
         stack.count -= 1;

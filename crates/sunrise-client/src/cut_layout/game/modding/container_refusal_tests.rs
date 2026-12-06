@@ -1,0 +1,386 @@
+//! A mod can refuse an item on each route into a container that is not a menu click: an item
+//! frame, a composter (a player's click, a hopper) and a dropper. A refused move changes nothing:
+//! no placement, no sound, no stack change and no composter level; an allowed one is vanilla.
+use mod_api::{
+    CompostItemEvent, Flow, Hooks, InventoryMoveItemEvent, PlayerItemFrameChangeEvent, ServerHost,
+};
+use std::sync::{Arc, Mutex};
+use sunrise_core::position::BlockPos;
+use sunrise_gameplay::game::native_entity_refs::tests::with_game;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+use sunrise_gameplay_common::hoppers::Pos;
+use sunrise_items::items::ItemStack;
+use sunrise_level::{
+    chunk::Chunk,
+    containers::{BlockEntity, HOPPER_SLOTS},
+};
+use sunrise_sim::entities::ItemFrame;
+
+const PIE: &str = "minecraft:pumpkin_pie";
+
+/// Which routes the test mod refuses, and what it heard.
+#[derive(Clone, Copy, Default)]
+struct Refuse {
+    frame: bool,
+    compost: bool,
+    moved: bool,
+}
+
+struct Refuser {
+    refuse: Refuse,
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+#[mod_api::__subscriptions]
+impl Hooks for Refuser {
+    fn player_item_frame_change(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut PlayerItemFrameChangeEvent<'_>,
+    ) -> Flow {
+        self.heard
+            .lock()
+            .unwrap()
+            .push(format!("frame {} {}", event.action, event.item));
+        event.cancelled = self.refuse.frame;
+        Flow::Continue
+    }
+    fn compost_item(&self, _: &mut dyn ServerHost, event: &mut CompostItemEvent<'_>) -> Flow {
+        self.heard
+            .lock()
+            .unwrap()
+            .push(format!("compost {}", event.item));
+        event.cancelled = self.refuse.compost;
+        Flow::Continue
+    }
+    fn inventory_move_item(
+        &self,
+        _: &dyn mod_api::Host,
+        event: &mut InventoryMoveItemEvent<'_>,
+    ) -> Flow {
+        self.heard.lock().unwrap().push(format!(
+            "move {:?} {:?} {}",
+            event.source, event.destination, event.item
+        ));
+        event.cancelled = self.refuse.moved;
+        Flow::Continue
+    }
+}
+
+/// A server game with the refusing mod loaded and an empty column; `test` gets what the mod heard.
+fn with_refuser(
+    refuse: Refuse,
+    test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Mutex<Vec<String>>),
+) {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "refuser",
+        Box::new(Refuser {
+            refuse,
+            heard: heard.clone(),
+        }),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            // A server hears these hooks.
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = Chunk::empty(0, 0);
+                    chunk.lit = true;
+                    chunk
+                }),
+            );
+            game.block_ticks
+                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            test(game, &heard);
+        })
+    });
+}
+
+fn block(game: &mut sunrise_gameplay::game::ServerGame<'_>, at: Pos, name: &str, level: &str) {
+    let state = sunrise_world::chunk::BlockState {
+        name: name.into(),
+        properties: if level.is_empty() {
+            Default::default()
+        } else {
+            [("level".into(), level.to_owned())].into_iter().collect()
+        },
+    };
+    let state = game.pack.assets.registry.resolve(&state).unwrap();
+    game.world.set(at.0, at.1, at.2, state).unwrap();
+}
+
+fn frame() -> ItemFrame {
+    ItemFrame {
+        attachment_lifetime: Default::default(),
+        join: Default::default(),
+        id: 1,
+        pos: [0, 64, 1],
+        facing: 3,
+        glow: false,
+        item: None,
+        rotation: 0,
+        drop_chance: 1.0,
+        fixed: false,
+        invisible: false,
+        check_interval: 0,
+        ticks: 0,
+        custom_name: None,
+        random: sunrise_core::random::LegacyRandom::new(0),
+    }
+}
+
+fn click() -> Option<sunrise_gameplay_common::game::InteractTarget> {
+    Some(sunrise_gameplay_common::game::InteractTarget {
+        id: 1,
+        location: [0.0; 3],
+    })
+}
+
+/// A player (the acting guest) holds three sticks and clicks an empty frame.
+fn put_in_frame(refuse: bool) {
+    let refuse = Refuse {
+        frame: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        game.entities.item_frames.push(frame());
+        game.server.lan_acting_uuid = Some(7);
+        game.server.lan_acting_name = Some("Alex".into());
+        *game.held_mut() = Some(ItemStack::new("minecraft:stick", 3));
+        game.start_audio_capture();
+        game.server.pending_sounds.clear();
+
+        assert!(game.interact_frame(click()));
+
+        assert_eq!(*heard.lock().unwrap(), ["frame put minecraft:stick"]);
+        let framed = game.entities.item_frames[0].item.as_ref();
+        let sounded = !game.server.pending_sounds.is_empty();
+        if refuse.frame {
+            assert!(framed.is_none(), "a refused item is not framed");
+            assert_eq!(game.held().map(|s| s.count), Some(3), "the hand keeps it");
+            assert!(!sounded, "a refused put makes no sound");
+        } else {
+            assert_eq!(framed.map(|s| &*s.item), Some("minecraft:stick"));
+            assert_eq!(game.held().map(|s| s.count), Some(2));
+            assert!(sounded);
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_item_frame_takes_the_item_when_no_mod_refuses() {
+    put_in_frame(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_an_item_going_into_a_frame() {
+    put_in_frame(true);
+}
+
+/// A frame already holding a stick is turned by the acting guest.
+fn rotate_frame(refuse: bool) {
+    let refuse = Refuse {
+        frame: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        let mut held = frame();
+        held.item = Some(ItemStack::new("minecraft:stick", 1));
+        game.entities.item_frames.push(held);
+        game.server.lan_acting_uuid = Some(7);
+        game.server.lan_acting_name = Some("Alex".into());
+        game.start_audio_capture();
+        game.server.pending_sounds.clear();
+
+        assert!(game.interact_frame(click()));
+
+        assert_eq!(*heard.lock().unwrap(), ["frame rotate minecraft:stick"]);
+        let turned = game.entities.item_frames[0].rotation;
+        let sounded = !game.server.pending_sounds.is_empty();
+        assert_eq!(
+            (turned, sounded),
+            if refuse.frame { (0, false) } else { (1, true) }
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_item_frame_turns_when_no_mod_refuses() {
+    rotate_frame(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_turning_a_frame() {
+    rotate_frame(true);
+}
+
+const COMPOSTER: Pos = (8, 64, 8);
+
+/// A player uses a pumpkin pie (a sure layer) on an empty composter.
+fn player_composts(refuse: bool) {
+    let refuse = Refuse {
+        compost: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        block(game, COMPOSTER, "minecraft:composter", "0");
+        let before = game.world.block(COMPOSTER.0, COMPOSTER.1, COMPOSTER.2);
+        let pie = ItemStack::new(PIE, 2);
+        *game.held_mut() = Some(pie.clone());
+        game.start_audio_capture();
+        game.server.pending_sounds.clear();
+
+        let at = [COMPOSTER.0, COMPOSTER.1, COMPOSTER.2];
+        assert!(game.use_composter(at, Some(&pie)), "the click is spent");
+
+        assert_eq!(*heard.lock().unwrap(), [format!("compost {PIE}")]);
+        let after = game.world.block(COMPOSTER.0, COMPOSTER.1, COMPOSTER.2);
+        if refuse.compost {
+            assert_eq!(after, before, "a refused item adds no layer");
+            assert_eq!(
+                game.held().map(|s| s.count),
+                Some(2),
+                "the stack is not used"
+            );
+            assert!(game.server.pending_sounds.is_empty());
+        } else {
+            assert_ne!(after, before);
+            assert_eq!(game.held().map(|s| s.count), Some(1));
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_composter_takes_a_players_item_when_no_mod_refuses() {
+    player_composts(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_a_players_item_going_into_a_composter() {
+    player_composts(true);
+}
+
+/// A hopper above the composter holds a pumpkin pie and moves it on.
+fn hopper_composts(refuse: bool) {
+    let refuse = Refuse {
+        compost: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        let hopper = (COMPOSTER.0, COMPOSTER.1 + 1, COMPOSTER.2);
+        block(game, COMPOSTER, "minecraft:composter", "0");
+        block(game, hopper, "minecraft:hopper", "");
+        let mut slots = vec![None; HOPPER_SLOTS];
+        slots[0] = Some(ItemStack::new(PIE, 1));
+        game.world
+            .block_entities
+            .insert(hopper, BlockEntity::Chest(slots));
+        let before = game.world.block(COMPOSTER.0, COMPOSTER.1, COMPOSTER.2);
+
+        game.hopper_try_move_items(hopper);
+
+        assert!(
+            heard.lock().unwrap().contains(&format!("compost {PIE}")),
+            "the composter hook hears the hopper"
+        );
+        let after = game.world.block(COMPOSTER.0, COMPOSTER.1, COMPOSTER.2);
+        let containers = game.containers();
+        let held = containers.get(&containers.view(hopper, false).unwrap(), 0);
+        if refuse.compost {
+            assert_eq!(after, before, "a refused item adds no layer");
+            assert_eq!(held.map(|s| s.count), Some(1), "the hopper keeps it");
+        } else {
+            assert_ne!(after, before);
+            assert!(held.is_none());
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_composter_takes_a_hoppers_item_when_no_mod_refuses() {
+    hopper_composts(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_a_hoppers_item_going_into_a_composter() {
+    hopper_composts(true);
+}
+
+/// A dropper facing west holds two sticks and a chest sits in front of it.
+fn dropper_moves(refuse: bool) {
+    let refuse = Refuse {
+        moved: refuse,
+        ..Default::default()
+    };
+    with_refuser(refuse, |game, heard| {
+        let level = game.level("minecraft:overworld").unwrap();
+        let dropper = game
+            .pack
+            .assets
+            .registry
+            .resolve(&sunrise_world::chunk::BlockState {
+                name: "minecraft:dropper".into(),
+                properties: [("facing".into(), "west".into())].into_iter().collect(),
+            })
+            .unwrap();
+        assert_eq!(
+            game.level_set_block(
+                level,
+                [2, 64, 8],
+                dropper,
+                mod_api::BlockUpdateFlags::NEIGHBORS
+            ),
+            Ok(true)
+        );
+        block(game, (1, 64, 8), "minecraft:chest", "");
+        game.world
+            .block_entities
+            .insert((1, 64, 8), BlockEntity::Chest(vec![None; 27]));
+        if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(2, 64, 8)) {
+            items[0] = Some(ItemStack::new("minecraft:stick", 2));
+        }
+
+        game.dispense_from(BlockPos::new(2, 64, 8), dropper)
+            .unwrap();
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            ["move [2, 64, 8] [1, 64, 8] minecraft:stick"]
+        );
+        let count = |at| match game.world.block_entities.get(&at) {
+            Some(BlockEntity::Chest(items)) => items.iter().flatten().map(|s| s.count).sum::<u32>(),
+            _ => panic!("no container at {at:?}"),
+        };
+        let counts = (count((2, 64, 8)), count((1, 64, 8)));
+        assert_eq!(counts, if refuse.moved { (2, 0) } else { (1, 1) });
+        assert!(
+            game.entities.dropped.is_empty(),
+            "a container in front never gets a dropped item"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_dropper_fills_a_container_when_no_mod_refuses() {
+    dropper_moves(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mod_can_refuse_a_dropper_filling_a_container() {
+    dropper_moves(true);
+}

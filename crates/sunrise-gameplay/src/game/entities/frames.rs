@@ -200,6 +200,37 @@ impl crate::game::ServerGame<'_> {
         self.award_stat("used", &stack.item, 1);
         true
     }
+    /// Asks the mods whether the acting player may change the frame `entity_id` by `action`
+    /// (`native_player_item_frame_change`): true when one cancelled it. Nothing is looked up
+    /// or allocated with no mod listening.
+    pub(in crate::game) fn frame_change_cancelled(
+        &mut self,
+        entity_id: u32,
+        action: &str,
+        item: &str,
+        rotation: i32,
+    ) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::PlayerItemFrameChange) {
+            return false;
+        }
+        let (Some(player), Some(name)) = (
+            self.server.lan_acting_uuid,
+            self.server.lan_acting_name.clone(),
+        ) else {
+            return false;
+        };
+        let mut cancel = false;
+        self.native_player_item_frame_change(
+            player,
+            &name,
+            entity_id,
+            action,
+            item,
+            rotation.rem_euclid(8) as u8,
+            &mut cancel,
+        );
+        cancel
+    }
     /// `ItemFrame.interact` for the frame under the crosshair, or the one a
     /// guest's interact packet named.
     pub fn interact_frame(&mut self, target: Option<InteractTarget>) -> bool {
@@ -222,6 +253,7 @@ impl crate::game::ServerGame<'_> {
         let at = center(&self.common.entities.item_frames[i]);
         let entity_id = self.common.entities.item_frames[i].id;
         let action;
+        let rotation = i32::from(self.common.entities.item_frames[i].rotation);
         if self.common.entities.item_frames[i].item.is_none() {
             let Some(held) = self.common.held().cloned() else {
                 return false;
@@ -233,6 +265,9 @@ impl crate::game::ServerGame<'_> {
             {
                 return true;
             }
+            if self.frame_change_cancelled(entity_id, "put", &held.item, rotation) {
+                return true;
+            }
             self.common.entities.item_frames[i].set_item(Some(held));
             action = "put";
             self.server_play_sound(
@@ -242,6 +277,13 @@ impl crate::game::ServerGame<'_> {
                 1.0,
             );
         } else {
+            let framed = self.common.entities.item_frames[i]
+                .item
+                .as_ref()
+                .map_or_else(String::new, |s| s.item.to_string());
+            if self.frame_change_cancelled(entity_id, "rotate", &framed, (rotation + 1) % 8) {
+                return true;
+            }
             let s = sound(&self.common.entities.item_frames[i], "rotate_item");
             self.server_play_sound(&s, at, 1.0, 1.0);
             let f = &mut self.common.entities.item_frames[i];
@@ -257,29 +299,6 @@ impl crate::game::ServerGame<'_> {
         self.post_game_event("minecraft:block_change", at, ctx);
         if action == "put" && !self.common.creative {
             self.consume_held();
-        }
-        if let (Some(player), Some(name)) = (
-            self.server.lan_acting_uuid,
-            self.server.lan_acting_name.clone(),
-        ) {
-            let frame = self
-                .common
-                .entities
-                .item_frames
-                .iter()
-                .find(|f| f.id == entity_id);
-            let item = frame
-                .and_then(|f| f.item.as_ref())
-                .map_or_else(String::new, |s| s.item.to_string());
-            let rotation = frame.map_or(0, |f| f.rotation);
-            self.native_player_item_frame_change(
-                player,
-                &name,
-                entity_id,
-                action,
-                &item,
-                rotation.rem_euclid(8) as u8,
-            );
         }
         self.swing_arm();
         true
@@ -405,6 +424,16 @@ impl crate::game::ServerGame<'_> {
             .map_or("", |s| &*s.item)
             .to_owned();
         let rotation = self.common.entities.item_frames[i].rotation;
+        if by_player
+            && self.frame_change_cancelled(
+                entity_id,
+                if with_frame { "break" } else { "remove_item" },
+                if with_frame { "" } else { &old_item },
+                i32::from(rotation),
+            )
+        {
+            return;
+        }
         let at = center(&self.common.entities.item_frames[i]);
         let mut f = if with_frame {
             self.common.entities.item_frames.remove(i)
@@ -466,21 +495,6 @@ impl crate::game::ServerGame<'_> {
             .world
             .modified
             .insert((f.pos[0] >> 4, f.pos[2] >> 4));
-        if by_player
-            && let (Some(player), Some(name)) = (
-                self.server.lan_acting_uuid,
-                self.server.lan_acting_name.clone(),
-            )
-        {
-            self.native_player_item_frame_change(
-                player,
-                &name,
-                entity_id,
-                if with_frame { "break" } else { "remove_item" },
-                if with_frame { "" } else { &old_item },
-                rotation.rem_euclid(8) as u8,
-            );
-        }
     }
     /// `ItemFrame.setItem` / `setRotation`: `updateNeighbourForOutputSignal`, so
     /// the comparators reading the frame take its new signal.

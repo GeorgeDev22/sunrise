@@ -1,0 +1,11 @@
+# #8282: a mod refuses an item going into an item frame, a composter or a dropper target (prepared resources)
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_composter_takes_a_hoppers_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_composter_takes_a_players_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_dropper_fills_a_container_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_dropper_filling_a_container lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_hoppers_item_going_into_a_composter lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_players_item_going_into_a_composter lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_an_item_going_into_a_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_turning_a_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::an_item_frame_takes_the_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::an_item_frame_turns_when_no_mod_refuses lib daily resources
