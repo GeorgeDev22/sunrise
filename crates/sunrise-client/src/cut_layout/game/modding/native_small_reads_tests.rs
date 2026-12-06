@@ -911,3 +911,161 @@ use sunrise_gameplay_common::game::native_menu_refs_common::NativeMenuRefsCommon
 use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
 
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+
+/// `EntityRef::pose` as a mod reads it on the server.
+fn pose_of(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    entity: mod_api::EntityRef,
+) -> Option<&'static str> {
+    entity.pose(game as &dyn mod_api::ServerHost)
+}
+
+/// `EntityRef::set_pose` lays a mob down: the pose reads back, its box and eye height follow
+/// `getDimensions(pose)` (the fixed 0.2 box of a sleeping living entity, the type's box
+/// standing), the synched `DATA_POSE` the others are sent carries it and goes back to the
+/// default with standing, and a client that takes it up has the pose too. A warden, which
+/// reads its pose from its own state, a stale handle and an entity with no pose are refused.
+#[test]
+#[ignore = "daily"]
+fn set_pose_lays_a_mob_down_and_the_clients_are_sent_it() {
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::lan_mob_metadata::mob_meta;
+    use sunrise_level::chunk::Chunk;
+    use sunrise_protocol::entity_data::Value;
+    use sunrise_sim::mobs::{Mob, sync};
+    with_guests(|game| {
+        for (i, kind) in ["minecraft:cow", "minecraft:warden"].iter().enumerate() {
+            let kind = game.res.mob_types().get(*kind).unwrap().clone();
+            game.entities
+                .mobs
+                .push(Mob::new(50 + i as u32, kind, Vec3::ZERO, 0.0));
+        }
+        game.server.next_entity = game.server.next_entity.max(51);
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        let cow = game.entity(50).unwrap();
+        let size = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+            let [min, max] = game.entity_bounding_box(cow).unwrap();
+            (
+                max[0] - min[0],
+                max[1] - min[1],
+                game.entity_eye_height(cow).unwrap(),
+            )
+        };
+        let sent = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+            let (mut meta, mut defaults) = (Vec::new(), Vec::new());
+            let hub = &game.server.lan.as_ref().unwrap().hub;
+            let m = game.entities.mobs.iter().find(|m| m.core.id == 50).unwrap();
+            mob_meta(m, hub, None, 0, &mut meta, &mut defaults);
+            meta.into_iter()
+                .find_map(|(index, _, value)| match (index, value) {
+                    (6, Value::Id(pose)) => Some(pose),
+                    _ => None,
+                })
+        };
+        // EntityType.COW: 0.9 by 1.4, eyes at 1.3.
+        assert_eq!(pose_of(game, cow), Some("standing"));
+        let (width, height, eyes) = size(game);
+        assert_eq!((width as f32, height as f32, eyes as f32), (0.9, 1.4, 1.3));
+        assert_eq!(sent(game), None);
+
+        assert!(game.entity_set_pose(cow, mod_api::Pose::Sleeping, false));
+        assert_eq!(pose_of(game, cow), Some("sleeping"));
+        let (width, height, eyes) = size(game);
+        assert_eq!(
+            (width as f32, height as f32, eyes as f32),
+            (0.2, 0.2, 0.2),
+            "LivingEntity.SLEEPING_DIMENSIONS"
+        );
+        // The pose goes out as Entity.DATA_POSE (index 6), and a client that takes it up
+        // (`Entity.onSyncedDataUpdated`) has the pose and its box.
+        assert_eq!(sent(game), Some(2));
+        let mut client = game.entities.mobs[0].clone();
+        sync::set_pose(&mut client, 0);
+        sync::set_pose(&mut client, sent(game).unwrap() as u8);
+        assert_eq!(client.pose(), mod_api::Pose::Sleeping);
+        assert_eq!(
+            client.dims(),
+            (0.2_f32.into(), 0.2_f32.into(), 0.2_f32.into())
+        );
+
+        assert!(game.entity_set_pose(cow, mod_api::Pose::Standing, false));
+        assert_eq!(pose_of(game, cow), Some("standing"));
+        assert_eq!(sent(game), None);
+        let (width, height, _) = size(game);
+        assert_eq!((width as f32, height as f32), (0.9, 1.4));
+
+        // A warden's pose is its own state's; the entity is untouched.
+        let warden = game.entity(51).unwrap();
+        assert!(!game.entity_set_pose(warden, mod_api::Pose::Sleeping, false));
+        assert_eq!(pose_of(game, warden), Some("standing"));
+        let stale =
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(cow.epoch().get() + 1), cow.id());
+        assert!(!game.entity_set_pose(stale, mod_api::Pose::Sleeping, false));
+    });
+}
+
+/// `EntityRef::set_pose` on a player sets the body's pose and so its box (`Avatar.POSES`) at
+/// once, and the pose the others are shown (`Guest::pose`), on a parked guest and inside its
+/// turn; `hold` is kept on the body across turns and shown ahead of the flags the body is
+/// built from; a pose a player cannot take is refused.
+#[test]
+#[ignore = "daily"]
+fn set_pose_sets_a_players_pose_and_box_and_hold_survives_a_turn() {
+    use sunrise_sim::pose::Pose;
+    with_guests(|game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+        let entity = game.player(13).unwrap().entity();
+        // A guest has no body until its first turn.
+        assert!(game.as_guest(13, |_| ()).is_some());
+        let height = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+            let [min, max] = game.entity_bounding_box(entity).unwrap();
+            (max[1] - min[1]) as f32
+        };
+        let shown = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+            let lan = game.server.lan.as_mut().unwrap();
+            lan.hub.update_guest(13, |g| g.pose()).unwrap()
+        };
+        assert_eq!(pose_of(game, entity), Some("standing"));
+        assert_eq!(height(game), 1.8);
+
+        assert!(game.entity_set_pose(entity, mod_api::Pose::Swimming, false));
+        assert_eq!(pose_of(game, entity), Some("swimming"));
+        assert_eq!(height(game), 0.6, "Avatar.POSES: crawling is 0.6 tall");
+        assert_eq!(shown(game), Pose::Swimming);
+
+        // Roaring is not a pose a player takes: refused, nothing changes.
+        assert!(!game.entity_set_pose(entity, mod_api::Pose::Roaring, true));
+        assert_eq!(pose_of(game, entity), Some("swimming"));
+
+        // Held: kept on the body through the turn boundary, and inside the turn.
+        assert!(game.entity_set_pose(entity, mod_api::Pose::Sleeping, true));
+        let held = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+            let lan = game.server.lan.as_mut().unwrap();
+            lan.hub.guests.motion_mut(13).unwrap().held_pose
+        };
+        assert_eq!(held(game), Some(Pose::Sleeping));
+        assert_eq!(height(game), 0.2);
+        let mut in_turn = None;
+        game.as_guest(13, |game| {
+            in_turn = Some((
+                pose_of(game, entity),
+                game.entity_set_pose(entity, mod_api::Pose::Crouching, true),
+            ));
+        });
+        assert_eq!(in_turn, Some((Some("sleeping"), true)));
+        assert_eq!(held(game), Some(Pose::Crouching));
+        assert_eq!(shown(game), Pose::Crouching);
+        assert_eq!(height(game), 1.5);
+
+        // Released: the next pose update takes the desired pose again.
+        assert!(game.entity_set_pose(entity, mod_api::Pose::Standing, false));
+        assert_eq!(held(game), None);
+        assert_eq!(pose_of(game, entity), Some("standing"));
+        let stale = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(entity.epoch().get() + 1),
+            entity.id(),
+        );
+        assert!(!game.entity_set_pose(stale, mod_api::Pose::Swimming, false));
+    });
+}
