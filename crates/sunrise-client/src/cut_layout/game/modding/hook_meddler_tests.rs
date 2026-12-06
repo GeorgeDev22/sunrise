@@ -1,7 +1,7 @@
 //! A test mod whose listeners change the world while the game is inside a hook, for the tests of
 //! the game's check after a hook that can change the world: once armed, it runs one action at the
 //! first of the hooks it listens to, and does not cancel.
-use super::native_entity_refs::tests::with_game;
+use super::native_entity_refs::tests::{with_game, with_game_at};
 use mod_api::{
     ArmorStandManipulateEvent, CompostItemEvent, EntityMountEvent, Flow, HangingBreakEvent, Hooks,
     PlayerItemFrameChangeEvent, PlayerShearEntityEvent, ServerHost,
@@ -75,12 +75,10 @@ impl Hooks for Meddler {
     }
 }
 
-/// Runs `test` on a server game with the meddling mod, which does `act` the first time a hook it
-/// listens to fires once the gate is armed.
-pub(crate) fn with_meddler(
+/// The meddling mod, which does `act` the first time a hook it listens to fires once armed.
+fn meddling(
     act: impl Fn(&mut dyn ServerHost) + Send + Sync + 'static,
-    test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Gate),
-) {
+) -> (mod_api::Mods, Arc<Gate>) {
     let gate = Arc::new(Gate::default());
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
         "meddler",
@@ -90,44 +88,74 @@ pub(crate) fn with_meddler(
         }),
     )]
     .into();
+    (mods, gate)
+}
+
+/// Opens `game` as a server that hears the hooks and takes the scene-building commands.
+fn open_for_meddling(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+    // A server hears these hooks.
+    game.options.dedicated = Some(Vec::new());
+    // The command service requires an open server, not just dedicated options.
+    game.lan_host(
+        sunrise_gameplay::game::lan::LanSettings {
+            port: 0,
+            guest_commands: false,
+            force_game_mode: false,
+        },
+        sunrise_sim::lan::NetConfig {
+            listen: false,
+            announce: false,
+            ..sunrise_sim::lan::NetConfig::lan(0, String::new(), 2)
+        },
+        sunrise_sim::lan::hub::HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 2,
+            simulation_distance: 2,
+            dimension: game.dim.id().to_owned(),
+            allow_flight: true,
+            seed: 0,
+            max_players: 2,
+            integrated: true,
+            levels: game.server.level_shapes.clone(),
+            level_seeds: game.server.levels.0.runtime.seeds(),
+        },
+    )
+    .unwrap();
+    // Scene-building commands need an operator source: dedicated options do not
+    // grant permission, and this fixture has not opened a world with Allow Commands.
+    game.set_allow_commands(true);
+    game.build_registries();
+}
+
+/// Runs `test` on a server game with the meddling mod, which does `act` the first time a hook it
+/// listens to fires once the gate is armed.
+pub(crate) fn with_meddler(
+    act: impl Fn(&mut dyn ServerHost) + Send + Sync + 'static,
+    test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Gate),
+) {
+    let (mods, gate) = meddling(act);
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            // A server hears these hooks.
-            game.options.dedicated = Some(Vec::new());
-            // The command service requires an open server, not just dedicated options.
-            game.lan_host(
-                sunrise_gameplay::game::lan::LanSettings {
-                    port: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                },
-                sunrise_sim::lan::NetConfig {
-                    listen: false,
-                    announce: false,
-                    ..sunrise_sim::lan::NetConfig::lan(0, String::new(), 2)
-                },
-                sunrise_sim::lan::hub::HubConfig {
-                    default_game_mode: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                    hardcore: false,
-                    view_distance: 2,
-                    simulation_distance: 2,
-                    dimension: game.dim.id().to_owned(),
-                    allow_flight: true,
-                    seed: 0,
-                    max_players: 2,
-                    integrated: true,
-                    levels: game.server.level_shapes.clone(),
-                    level_seeds: game.server.levels.0.runtime.seeds(),
-                },
-            )
-            .unwrap();
-            // Scene-building commands need an operator source: dedicated options do not
-            // grant permission, and this fixture has not opened a world with Allow Commands.
-            game.set_allow_commands(true);
-            game.build_registries();
+            open_for_meddling(game);
             test(game, &gate);
+        })
+    });
+}
+
+/// [`with_meddler`] on the prepared data at `root`.
+pub(crate) fn with_meddler_at(
+    root: std::path::PathBuf,
+    act: impl Fn(&mut dyn ServerHost) + Send + Sync + 'static,
+    test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Gate),
+) {
+    let (mods, gate) = meddling(act);
+    mod_platform::testing::with_mods(mods, || {
+        with_game_at(root, |server| {
+            open_for_meddling(server);
+            test(server, &gate);
         })
     });
 }

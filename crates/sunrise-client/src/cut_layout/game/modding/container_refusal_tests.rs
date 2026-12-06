@@ -6,7 +6,7 @@ use mod_api::{
 };
 use std::sync::{Arc, Mutex};
 use sunrise_core::position::BlockPos;
-use sunrise_gameplay::game::native_entity_refs::tests::with_game;
+use sunrise_gameplay::game::native_entity_refs::tests::with_game_at;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_gameplay_common::hoppers::Pos;
 use sunrise_items::items::ItemStack;
@@ -17,6 +17,11 @@ use sunrise_level::{
 use sunrise_sim::entities::ItemFrame;
 
 const PIE: &str = "minecraft:pumpkin_pie";
+
+/// The prepared data the server games of these tests load.
+fn root() -> std::path::PathBuf {
+    crate::prepared_test_root::prepared_root(&[sunrise_core::prepared_test_support::SERVER_INPUTS])
+}
 
 /// Which routes the test mod refuses, and what it heard.
 #[derive(Clone, Copy, Default)]
@@ -82,7 +87,7 @@ fn with_refuser(
     )]
     .into();
     mod_platform::testing::with_mods(mods, || {
-        with_game(|game| {
+        with_game_at(root(), |game| {
             // A server hears these hooks.
             game.options.dedicated = Some(Vec::new());
             game.world.chunks.insert(
@@ -461,7 +466,7 @@ fn a_mod_can_refuse_a_hit_breaking_an_empty_frame() {
 /// game finds the frame, the composter and the hand again and spends the click.
 mod listener_changes {
     use super::*;
-    use crate::game::server_side::hook_meddler_tests::with_meddler;
+    use crate::game::server_side::hook_meddler_tests::with_meddler_at;
 
     const COMPOSTER_AT: [i32; 3] = [8, 64, 8];
 
@@ -473,7 +478,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_frame_the_listener_removed_during_a_put_takes_nothing() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(
                     host.commands()
@@ -501,7 +507,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_frame_the_listener_filled_during_a_put_keeps_its_item() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(host.commands().run_command(
                     "item replace entity @e[type=minecraft:item_frame,limit=1] container.0 with minecraft:diamond"
@@ -528,7 +535,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_frame_the_listener_removed_during_a_turn_is_not_turned() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(
                     host.commands()
@@ -551,7 +559,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_frame_the_listener_removed_during_a_hit_drops_nothing() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(
                     host.commands()
@@ -587,7 +596,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_composter_the_listener_broke_during_a_player_use_composts_nothing() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(host.commands().run_command("setblock 8 64 8 minecraft:air"));
             },
@@ -622,7 +632,8 @@ mod listener_changes {
     #[test]
     #[ignore = "daily"]
     fn a_composter_the_listener_broke_during_a_hoppers_move_keeps_the_item_in_the_hopper() {
-        with_meddler(
+        with_meddler_at(
+            root(),
             |host| {
                 assert!(host.commands().run_command("setblock 8 64 8 minecraft:air"));
             },
