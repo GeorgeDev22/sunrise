@@ -5,8 +5,20 @@
 use super::commands::{Target, compute::ComputeContext};
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::composter_data::{Effects, is_composter};
+use sunrise_gameplay_common::game::machine_containers::View;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::villager;
+/// What a player's use of an item on a composter came to (`ComposterBlock.useItemOn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposterUse {
+    /// Not the composter's: the use goes on to the next handler.
+    Pass,
+    /// The composter took the action: the arm swings.
+    Used,
+    /// A mod refused it, or changed what it was decided on: the click is spent with no swing.
+    Refused,
+}
+
 /// Temporarily lends the provider the composter's random owner. Even unwinding restores
 /// Level.random before the transaction guard rolls the local owner back.
 struct ScopedRandom<'a, 'w> {
@@ -110,26 +122,26 @@ impl crate::game::ServerGame<'_> {
             || self.composter_level(pos) != Some(level)
             || held.is_some_and(|held| self.common.held() != Some(held))
     }
-    /// `ComposterBlock.useItemOn` with the main-hand stack: true when it
+    /// `ComposterBlock.useItemOn` with the main-hand stack: `Used` when it
     /// consumed the action (SUCCESS; a full composter falls through to
     /// `useWithoutItem`, which empties it).
-    pub fn use_composter(&mut self, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
+    pub fn use_composter(&mut self, pos: [i32; 3], held: Option<&ItemStack>) -> ComposterUse {
         let Some(level) = self.composter_level(pos) else {
-            return false;
+            return ComposterUse::Pass;
         };
         let Some(stack) = held else {
-            return false;
+            return ComposterUse::Pass;
         };
         let Some(layers) = self.compostable(stack) else {
-            return false;
+            return ComposterUse::Pass;
         };
         if level >= 8 {
-            return false;
+            return ComposterUse::Pass;
         }
         if level < 7 {
             // A refused item changes nothing: the click is spent, no trigger or stat follows.
             if self.compost_stopped(pos, &stack.item, level, Some(stack)) {
-                return true;
+                return ComposterUse::Refused;
             }
             self.composter_add(pos, &layers, Some(Target::Player));
             self.award_stat("used", &stack.item, 1);
@@ -137,6 +149,48 @@ impl crate::game::ServerGame<'_> {
         }
         // ServerPlayerGameMode.useItemOn: the action was consumed.
         self.trigger_block("minecraft:item_used_on_block", pos, stack);
+        ComposterUse::Used
+    }
+    /// The layers one of `stack` adds through the `InputContainer` (levels 0 to 6,
+    /// compostable, from above) and the composter's level, or `None` when it takes none.
+    fn composter_input(
+        &mut self,
+        pos: [i32; 3],
+        stack: &ItemStack,
+        from_above: bool,
+    ) -> Option<(i32, serde_json::Value)> {
+        let level = self.composter_level(pos)?;
+        if !from_above || level >= 7 {
+            return None;
+        }
+        Some((level, self.compostable(stack)?))
+    }
+    /// Moves one item from `slot` of `source` into the composter's `InputContainer`, asking
+    /// the mods before the item leaves its slot: whether it went. A refusal, or a listener
+    /// that changed the composter, the slot or its holder, leaves the source as the listener
+    /// left it, with nothing to put back.
+    pub(in crate::game) fn composter_move_from(
+        &mut self,
+        source: &View,
+        slot: usize,
+        pos: [i32; 3],
+        from_above: bool,
+    ) -> bool {
+        let Some(stack) = self.containers().get(source, slot).cloned() else {
+            return false;
+        };
+        let Some((level, layers)) = self.composter_input(pos, &stack, from_above) else {
+            return false;
+        };
+        let holder = self.common.world.block_entities.identity(source.first.0);
+        if self.compost_stopped(pos, &stack.item, level, None)
+            || self.common.world.block_entities.identity(source.first.0) != holder
+            || self.containers().get(source, slot) != Some(&stack)
+            || self.take_one(source, slot).is_none()
+        {
+            return false;
+        }
+        self.composter_add(pos, &layers, None);
         true
     }
     /// `HopperBlockEntity.addItem` into the composter's `InputContainer`
@@ -147,16 +201,10 @@ impl crate::game::ServerGame<'_> {
         mut stack: ItemStack,
         from_above: bool,
     ) -> Option<ItemStack> {
-        let Some(level) = self.composter_level(pos) else {
+        let Some((level, layers)) = self.composter_input(pos, &stack, from_above) else {
             return Some(stack);
         };
-        if !from_above || level >= 7 {
-            return Some(stack);
-        }
-        let Some(layers) = self.compostable(&stack) else {
-            return Some(stack);
-        };
-        // A refused item stays in the hopper's or dropper's slot, as a full composter's would.
+        // A refused item stays with the caller, as a full composter's would.
         if self.compost_stopped(pos, &stack.item, level, None) {
             return Some(stack);
         }

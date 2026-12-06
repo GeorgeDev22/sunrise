@@ -12,7 +12,8 @@ pub trait Hooks {
     /// not swing, and the click or hit is spent. The listener has the game in its hands: straight
     /// after it returns without cancelling, the game finds the frame again by `entity_id` and
     /// checks that it still has the state the action was decided on (empty for `put`, the same
-    /// item and step for `rotate`, the same item for `remove_item`, no item for `break`) and, for
+    /// item and step for `rotate`, the same item for `remove_item`, no item for `break`), that it has
+    /// not become fixed and, for
     /// `put`, that the held stack is unchanged; if not, the click or hit is spent and nothing
     /// moves. Server-side.
     #[hook(

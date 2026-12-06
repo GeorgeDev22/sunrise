@@ -279,9 +279,9 @@ impl crate::game::ServerGame<'_> {
                 return true;
             }
             // A listener that cancels, or changes the frame or the hand, spends the click.
-            let Some(now) =
-                self.frame_change_allowed(i, "put", &held.item, rotation, |f| f.item.is_none())
-            else {
+            let Some(now) = self.frame_change_allowed(i, "put", &held.item, rotation, |f| {
+                !f.fixed && f.item.is_none()
+            }) else {
                 return true;
             };
             if self.common.held() != Some(&held) {
@@ -304,7 +304,8 @@ impl crate::game::ServerGame<'_> {
                 .map_or_else(String::new, |s| s.item.to_string());
             let Some(now) =
                 self.frame_change_allowed(i, "rotate", &framed, (rotation + 1) % 8, |f| {
-                    i32::from(f.rotation) == rotation
+                    !f.fixed
+                        && i32::from(f.rotation) == rotation
                         && f.item.as_ref().is_some_and(|s| *s.item == *framed)
                 })
             else {
@@ -460,11 +461,13 @@ impl crate::game::ServerGame<'_> {
                 if with_frame { "" } else { &old_item },
                 i32::from(rotation),
                 |f| {
-                    if with_frame {
-                        force_break || f.item.is_none()
-                    } else {
-                        f.item.as_ref().is_some_and(|s| *s.item == *old_item)
-                    }
+                    // Only a forced break reaches a fixed frame.
+                    (force_break || !f.fixed)
+                        && if with_frame {
+                            force_break || f.item.is_none()
+                        } else {
+                            f.item.as_ref().is_some_and(|s| *s.item == *old_item)
+                        }
                 },
             ) else {
                 return;

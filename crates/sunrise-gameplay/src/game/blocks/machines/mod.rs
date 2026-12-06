@@ -969,6 +969,14 @@ impl ServerGame<'_> {
         self.native_inventory_move_item(source, destination, item, &mut cancel);
         cancel
     }
+    /// Whether the container a dropper faces is full on `side`, by the checks a hopper makes
+    /// before it asks about a move.
+    fn container_target_is_full(&mut self, into: &ContainerTarget<'_>, side: Direction) -> bool {
+        match into {
+            ContainerTarget::View(view) => self.inventory_is_full(view, side),
+            ContainerTarget::Part(part) => mod_api::resource_util::is_full(self, part),
+        }
+    }
     /// `InventoryMoveItemEvent` for the item a dropper at `source` is about to move into the
     /// container at `destination`: whether a mod canceled the move.
     pub(in crate::game::server_side) fn dropper_move_canceled(
@@ -1187,6 +1195,18 @@ impl ServerGame<'_> {
         }
         for slot in 0..hopper.len() {
             if self.hopper_move_canceled(hopper, slot, hopper, target) {
+                continue;
+            }
+            // A compost listener has the game in its hands: it is asked before the item leaves
+            // its slot, so a refusal has nothing to put back over whatever the slot holds now.
+            if matches!(target.kind, Kind::Composter(_))
+                && mod_api::__private::listened(mod_api::HookId::CompostItem)
+            {
+                let (x, y, z) = target.first.0;
+                if self.composter_move_from(hopper, slot, [x, y, z], face == Direction::Up) {
+                    self.view_changed(target);
+                    return true;
+                }
                 continue;
             }
             let Some(one) = self.take_one(hopper, slot) else {
@@ -1768,12 +1788,27 @@ impl ServerGame<'_> {
             let side = facing.opposite();
             let inserted = self.with_container_at(target, side, |game, into| {
                 // `InventoryMoveItemEvent`: a refused move is a container that took nothing, so
-                // nothing is dropped in its place and the item stays in the dropper.
+                // nothing is dropped in its place and the item stays in the dropper. As for a
+                // hopper, a full target is not asked about.
                 let canceled = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
+                    && !game.container_target_is_full(&into, side)
                     && game.dropper_move_canceled(key, target, &stack.item);
                 match into {
                     ContainerTarget::View(_) if canceled => ControlFlow::Continue(false),
                     ContainerTarget::Part(_) if canceled => ControlFlow::Break(()),
+                    // The compost listener is asked before the slot is read for the write
+                    // below, which would otherwise restore the stack the listener changed.
+                    ContainerTarget::View(into)
+                        if matches!(into.kind, Kind::Composter(_))
+                            && mod_api::__private::listened(mod_api::HookId::CompostItem) =>
+                    {
+                        let (x, y, z) = into.first.0;
+                        game.journal_block_entity_slot(key, slot);
+                        if game.composter_move_from(&view, slot, [x, y, z], side == Direction::Up) {
+                            game.view_changed(into);
+                        }
+                        ControlFlow::Break(())
+                    }
                     ContainerTarget::View(into) => {
                         let one = ItemStack {
                             count: 1,

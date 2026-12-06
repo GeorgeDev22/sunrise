@@ -19,10 +19,16 @@ type Action = Box<dyn Fn(&mut dyn ServerHost) + Send + Sync>;
 pub(crate) struct Gate {
     armed: AtomicBool,
     fired: AtomicBool,
+    cancel: AtomicBool,
 }
 impl Gate {
     pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
+    }
+    /// Arms the meddler to refuse the composting it acts on as well.
+    pub(crate) fn arm_to_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.arm();
     }
     pub(crate) fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
@@ -67,7 +73,8 @@ impl Hooks for Meddler {
     ) -> Flow {
         self.meddle(host)
     }
-    fn compost_item(&self, host: &mut dyn ServerHost, _: &mut CompostItemEvent<'_>) -> Flow {
+    fn compost_item(&self, host: &mut dyn ServerHost, event: &mut CompostItemEvent<'_>) -> Flow {
+        event.cancelled = self.gate.cancel.load(Ordering::SeqCst);
         self.meddle(host)
     }
     fn entity_mount(&self, host: &mut dyn ServerHost, _: &mut EntityMountEvent<'_>) -> Flow {
