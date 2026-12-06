@@ -12,10 +12,12 @@ mod component_validation;
 mod fill;
 pub mod global_modifiers;
 mod location;
+mod luck;
 pub use location::{
     LootLocation, block_entity_matches, components_match, location_offset, location_offset_tag,
     reads_block_entity,
 };
+pub use luck::{MAX_BONUS_ROLLS, MAX_LUCK, bounded_luck, entry_weight, pool_rolls, weight_draw};
 pub mod number;
 pub mod query;
 use component_validation::{refuse, refused_entries};
@@ -1383,14 +1385,6 @@ fn weighted_enchantment(
 
 // Preserve vanilla's int draw. Oversized pack totals use one unsigned long
 // modulo the total, a bounded, slightly biased fallback.
-fn weight_draw(random: &mut impl RandomSource, total: i64) -> i64 {
-    if total <= i64::from(i32::MAX) {
-        i64::from(random.next_int_bound(total as i32).unwrap_or(0))
-    } else {
-        ((random.next_long() as u64) % total as u64) as i64
-    }
-}
-
 /// Mth.nextInt.
 fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
     if min >= max {
@@ -2390,7 +2384,7 @@ impl<R: RandomSource> Context<'_, R> {
             } else {
                 self.float(&pool["bonus_rolls"])
             };
-            let rolls = rolls + (bonus * self.luck).floor() as i32;
+            let rolls = pool_rolls(rolls, bonus, self.luck);
             for _ in 0..rolls {
                 self.add_random_item(pool, &mut |c, stack| {
                     let stack = c.modify(&pool["modifier"], stack);
@@ -2411,12 +2405,13 @@ impl<R: RandomSource> Context<'_, R> {
         let luck = self.luck;
         let weight = |c: &Choice<'_>| {
             let e = c.entry;
-            let w = int_value(&e["weight"]).unwrap_or(1) as f32
-                + int_value(&e["quality"]).unwrap_or(0) as f32 * luck;
-            w.floor().max(0.0) as i32
+            let weight = int_value(&e["weight"]).unwrap_or(1);
+            entry_weight(weight, int_value(&e["quality"]).unwrap_or(0), luck)
         };
+        // LootPool.addRandomItem keeps only positive weights, and takes a lone one without a draw.
+        valid.retain(|e| weight(e) > 0);
         let total: i64 = valid.iter().map(|e| i64::from(weight(e))).sum();
-        if total == 0 || valid.is_empty() {
+        if valid.is_empty() {
             return;
         }
         let chosen = if valid.len() == 1 {

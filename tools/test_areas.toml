@@ -512,6 +512,7 @@ cargo = [
   { package = "sunrise-client", target = "lib", filter = "game::client_side::gui_entity::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::gui_entity::" },
   { package = "sunrise-client", target = "lib", filter = "game::host::" },
   { package = "sunrise-mod-package", target = "lib", filter = "manifest::tests::" },
+  { package = "sunrise-items", target = "lib", filter = "loot_query::tests::" },
   { package = "sunrise-client", target = "lib", filter = "game::api_values::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::api_values::" }, { package = "sunrise-gameplay", target = "lib", filter = "game::api_values::" }, { package = "sunrise-gameplay-common", target = "lib", filter = "game::api_values::" },
   { package = "sunrise-client", target = "lib", filter = "game::load_conditions::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::load_conditions::" },
   { package = "sunrise-client", target = "lib", filter = "game::creatures::pending_birth_matrix_tests" },

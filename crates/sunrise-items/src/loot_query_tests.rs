@@ -1,5 +1,6 @@
 thread_local! {
     static OBSERVED_CONTEXT: std::cell::RefCell<Option<(String, Option<sunrise_world::loot::LootStack>)>> = const { std::cell::RefCell::new(None) };
+    static OBSERVED_LUCK: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     static OBSERVED_ABILITY: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
 }
 use super::*;
@@ -19,6 +20,7 @@ impl sunrise_world::loot::types::BoundCondition for QueryCondition {
         OBSERVED_CONTEXT.with(|value| {
             *value.borrow_mut() = Some((ctx.table_id().to_owned(), ctx.queried_stack.cloned()))
         });
+        OBSERVED_LUCK.with(|value| value.borrow_mut().push(ctx.luck));
         Ok(true)
     }
 }
@@ -96,7 +98,7 @@ fn every_root_splits_after_outer_functions_with_one_random_draw() {
         let drops = query::with_query(query.clone(), || match adapter {
             0 => data.loot_table(id, false, None, &mut random),
             1 => data
-                .roll_loot_table(id, None, None, None, &mut random)
+                .roll_loot_table(id, None, None, None, 0.0, &mut random)
                 .unwrap(),
             2 => data.inline_loot_table(&root, &mut random),
             3 => data.entity_drops("zombie", false, None, &mut random),
@@ -501,6 +503,7 @@ fn queried_ability_tags_use_prepared_item_sets() {
         extra: None,
     };
     let context = LootContext {
+        luck: 0.0,
         query: query::current_query(),
         place: sunrise_world::loot::current_native_loot_place(),
         items: &items,
@@ -642,7 +645,14 @@ fn root_modifiers_chain_before_unsigned_caller_consumption() {
         let drops = match adapter {
             0 => items.loot_table("minecraft:entities/zombie", false, None, &mut random),
             1 => items
-                .roll_loot_table("minecraft:entities/zombie", None, None, None, &mut random)
+                .roll_loot_table(
+                    "minecraft:entities/zombie",
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    &mut random,
+                )
                 .unwrap(),
             2 => items.inline_loot_table(&root, &mut random),
             3 => items.entity_drops("zombie", false, None, &mut random),
@@ -832,6 +842,7 @@ fn roll_as_caller(
                 held.as_ref(),
                 entity.as_ref().map(|e| (e, matcher)),
                 None,
+                0.0,
                 &mut LegacyRandom::new(5),
             )
             .unwrap()
@@ -1342,4 +1353,256 @@ fn interact_loot_exposes_block_origin_block_entity_level_interacting_entity_and_
             Some("minecraft:shears".to_owned()),
         ))
     );
+}
+
+/// Rolls `test:luck` with `luck` from a fixed seed; the stacks' item ids and the random's state.
+fn roll_with_luck(table: &Value, luck: f32, seed: i64) -> (Vec<String>, (u64, Option<f64>)) {
+    let items = data(vec![("test:luck", table.clone())]);
+    let mut random = LegacyRandom::new(seed);
+    let stacks = items
+        .roll_loot_table("test:luck", None, None, None, luck, &mut random)
+        .unwrap();
+    (
+        stacks.iter().map(|s| s.item.to_string()).collect(),
+        <(u64, Option<f64>)>::from(&random),
+    )
+}
+fn state_after_draws(seed: i64, draws: &[i32]) -> (u64, Option<f64>) {
+    let mut random = LegacyRandom::new(seed);
+    for bound in draws {
+        random.next_int_bound(*bound).unwrap();
+    }
+    <(u64, Option<f64>)>::from(&random)
+}
+
+/// `LootPool.addRandomItems`: `rolls + Mth.floor(bonusRolls * luck)` rolls, so 1 + 1.5 * luck.
+#[test]
+fn bonus_rolls_scale_with_luck_as_vanilla() {
+    let table = json!({"pools":[{"rolls":1,"bonus_rolls":1.5,
+        "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+    // (luck, 1 + floor(1.5 * luck)): the bonus floors, and bad luck takes rolls away to none.
+    for (luck, rolls) in [
+        (0.0, 1),
+        (1.0, 2),
+        (2.0, 4),
+        (0.5, 1),
+        (1.4, 3),
+        (-1.0, 0),
+        (-0.5, 0),
+    ] {
+        for seed in [0, 1, 7] {
+            let (got, _) = roll_with_luck(&table, luck, seed);
+            assert_eq!(got.len(), rolls, "luck {luck} seed {seed}");
+        }
+    }
+}
+
+/// Luck 0 takes the same `LootPool` rule: a random `bonus_rolls` is still drawn, and an entry
+/// that weighs 0 or less is out of the pick, so the one left takes no draw.
+#[test]
+fn luck_zero_follows_the_same_vanilla_rule() {
+    let entry = json!({"type":"minecraft:item","name":"minecraft:diamond"});
+    let fixed = json!({"pools":[{"rolls":2,"bonus_rolls":7.5,"entries":[entry]}]});
+    let random_bonus = json!({"pools":[{"rolls":2,"bonus_rolls":{"min":0.0,"max":3.0},
+        "entries":[entry]}]});
+    let zero_weight = json!({"pools":[{"rolls":1,"entries":[
+        {"type":"minecraft:item","name":"minecraft:coal","weight":0,"quality":9},
+        {"type":"minecraft:item","name":"minecraft:stick","weight":-4},
+        entry]}]});
+    for seed in 0..32 {
+        let (got, after) = roll_with_luck(&fixed, 0.0, seed);
+        assert_eq!(got.len(), 2, "seed {seed}");
+        assert_eq!(after, state_after_draws(seed, &[]), "seed {seed}");
+        let (got, after) = roll_with_luck(&random_bonus, 0.0, seed);
+        assert_eq!(got.len(), 2, "seed {seed}");
+        let mut reference = LegacyRandom::new(seed);
+        reference.next_float();
+        assert_eq!(after, <(u64, Option<f64>)>::from(&reference), "seed {seed}");
+        let (got, after) = roll_with_luck(&zero_weight, 0.0, seed);
+        assert_eq!(got, ["minecraft:diamond"], "seed {seed}");
+        assert_eq!(after, state_after_draws(seed, &[]), "seed {seed}");
+    }
+}
+
+/// NaN is no luck and does not empty a pool; infinities and huge values roll as the bound does.
+#[test]
+fn non_finite_and_extreme_luck_are_bounded() {
+    let table = json!({"pools":[{"rolls":1,"bonus_rolls":1,"entries":[
+        {"type":"minecraft:item","name":"minecraft:coal","weight":3},
+        {"type":"minecraft:item","name":"minecraft:diamond","weight":1,"quality":2}]}]});
+    for (luck, as_luck, rolls) in [
+        (f32::NAN, 0.0, 1),
+        (f32::INFINITY, 1024.0, 1025),
+        (f32::MAX, 1024.0, 1025),
+        (f32::NEG_INFINITY, -1024.0, 0),
+        (f32::MIN, -1024.0, 0),
+    ] {
+        let got = roll_with_luck(&table, luck, 5);
+        assert_eq!(got.0.len(), rolls, "luck {luck}");
+        assert_eq!(got, roll_with_luck(&table, as_luck, 5), "luck {luck}");
+    }
+}
+
+/// Luck adds at most `MAX_BONUS_ROLLS` rolls, and weights whose sum passes `i32` still pick.
+#[test]
+fn large_luck_neither_runs_away_nor_overflows() {
+    let rolls = json!({"pools":[{"rolls":1,"bonus_rolls":1.0e9,
+        "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+    let (got, _) = roll_with_luck(&rolls, 1024.0, 0);
+    assert_eq!(got.len(), 1 + sunrise_world::loot::MAX_BONUS_ROLLS as usize);
+    let heavy = json!({"type":"minecraft:item","name":"minecraft:diamond",
+        "weight":i32::MAX,"quality":i32::MAX});
+    let weights = json!({"pools":[{"rolls":1,"entries":[heavy, heavy, heavy]}]});
+    for seed in 0..16 {
+        let (got, _) = roll_with_luck(&weights, 1024.0, seed);
+        assert_eq!(got, ["minecraft:diamond"], "seed {seed}");
+    }
+}
+
+/// A mod's loot condition, in a nested table too, and a global modifier see the roll's luck.
+#[test]
+fn luck_reaches_conditions_and_global_modifiers() {
+    use std::sync::Mutex;
+    use sunrise_world::loot::{
+        LootListAccess,
+        global_modifiers::{
+            DecodedModifier, GlobalLootModifiers, ModifierApply, ModifierFile, ModifierRoll,
+        },
+    };
+    struct Watch(Arc<Mutex<Vec<f32>>>);
+    impl ModifierApply for Watch {
+        fn apply(
+            &self,
+            roll: &mut dyn ModifierRoll,
+            _: &mut dyn LootListAccess,
+        ) -> std::result::Result<(), String> {
+            self.0.lock().unwrap().push(roll.facts().luck);
+            Ok(())
+        }
+    }
+    let nested = json!({"pools":[{"rolls":1,"condition":{"type":"test:query"},
+        "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+    let root = json!({"pools":[{"rolls":1,"condition":{"type":"test:query"},
+        "entries":[{"type":"minecraft:loot_table","value":"test:nested"}]}]});
+    let mut items = data(vec![("test:luck", root), ("test:nested", nested)]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let watch = seen.clone();
+    items.global_modifiers = Arc::new(GlobalLootModifiers::load(
+        [ModifierFile {
+            id: "test:watch".into(),
+            pack: "test".into(),
+            path: "watch".into(),
+            read: Box::new(|| Ok(br#"{"type":"test:watch"}"#.to_vec())),
+        }],
+        &sunrise_world::conditions::LoadConditions::vanilla(),
+        move |_, _, _| {
+            Ok(DecodedModifier {
+                priority: 1,
+                condition: None,
+                apply: Arc::new(Watch(watch.clone())),
+            })
+        },
+        |error| panic!("{error}"),
+    ));
+    OBSERVED_LUCK.with(|value| value.borrow_mut().clear());
+    let stacks = items
+        .roll_loot_table(
+            "test:luck",
+            None,
+            None,
+            None,
+            2.5,
+            &mut LegacyRandom::new(1),
+        )
+        .unwrap();
+    assert_eq!(stacks.len(), 1);
+    assert_eq!(OBSERVED_LUCK.with(|value| value.take()), [2.5, 2.5]);
+    assert_eq!(*seen.lock().unwrap(), [2.5]);
+}
+
+/// `EntryBase.getWeight`: `max(floor(weight + quality * luck), 0)`, the pick `nextInt(total)`
+/// walked down the weights: luck 2 makes the weights 1 and 1 + 3 * 2 = 7.
+#[test]
+fn entry_quality_shifts_weights_with_luck_as_vanilla() {
+    let table = json!({"pools":[{"rolls":1,"entries":[
+        {"type":"minecraft:item","name":"minecraft:coal","weight":1},
+        {"type":"minecraft:item","name":"minecraft:diamond","weight":1,"quality":3}]}]});
+    // (luck, weight of coal, weight of diamond) from the formula.
+    for (luck, coal, diamond) in [
+        (0.0, 1, 1),
+        (1.0, 1, 4),
+        (2.0, 1, 7),
+        (0.5, 1, 2),
+        (-0.25, 1, 0),
+        (-1.0, 1, 0),
+    ] {
+        for seed in 0..64 {
+            let (got, after) = roll_with_luck(&table, luck, seed);
+            let mut reference = LegacyRandom::new(seed);
+            if diamond == 0 {
+                // One entry left weighs something: taken without a draw.
+                assert_eq!(got, ["minecraft:coal"], "luck {luck} seed {seed}");
+                assert_eq!(
+                    after,
+                    state_after_draws(seed, &[]),
+                    "luck {luck} seed {seed}"
+                );
+                continue;
+            }
+            let pick = reference.next_int_bound(coal + diamond).unwrap();
+            let expected = if pick < coal {
+                "minecraft:coal"
+            } else {
+                "minecraft:diamond"
+            };
+            assert_eq!(got, [expected], "luck {luck} seed {seed}");
+            assert_eq!(
+                after,
+                state_after_draws(seed, &[coal + diamond]),
+                "luck {luck} seed {seed}"
+            );
+        }
+    }
+}
+
+/// An entry whose weight luck drives to 0 or less is out of the pick, and the weights of the
+/// others sum without it: weights 5 and 1 with quality -3 on the first, luck 2 gives 0 and 1.
+#[test]
+fn negative_weights_clamp_to_zero_and_leave_the_pick() {
+    let table = json!({"pools":[{"rolls":1,"entries":[
+        {"type":"minecraft:item","name":"minecraft:coal","weight":5,"quality":-3},
+        {"type":"minecraft:item","name":"minecraft:diamond","weight":1}]}]});
+    for seed in 0..32 {
+        let (got, after) = roll_with_luck(&table, 2.0, seed);
+        assert_eq!(got, ["minecraft:diamond"], "seed {seed}");
+        assert_eq!(after, state_after_draws(seed, &[]), "seed {seed}");
+        // Luck 1 leaves 2 and 1; luck 0 is the written 5 and 1.
+        let (_, after) = roll_with_luck(&table, 1.0, seed);
+        assert_eq!(after, state_after_draws(seed, &[3]), "seed {seed}");
+        let (_, after) = roll_with_luck(&table, 0.0, seed);
+        assert_eq!(after, state_after_draws(seed, &[6]), "seed {seed}");
+    }
+}
+
+/// A nested table's pools roll with the same luck, as `LootContext.getLuck` is the roll's.
+#[test]
+fn luck_reaches_a_nested_tables_pools() {
+    let nested = json!({"pools":[{"rolls":0,"bonus_rolls":2,
+        "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+    let root = json!({"pools":[{"rolls":1,"entries":[
+        {"type":"minecraft:loot_table","value":"test:nested"}]}]});
+    let items = data(vec![("test:luck", root), ("test:nested", nested)]);
+    for (luck, count) in [(0.0, 0), (1.0, 2), (3.0, 6)] {
+        let stacks = items
+            .roll_loot_table(
+                "test:luck",
+                None,
+                None,
+                None,
+                luck,
+                &mut LegacyRandom::new(3),
+            )
+            .unwrap();
+        assert_eq!(stacks.len(), count, "luck {luck}");
+    }
 }
