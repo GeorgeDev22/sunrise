@@ -267,7 +267,21 @@ fn a_replaced_desired_pose_reaches_every_pose_update() {
 #[test]
 #[ignore = "daily"]
 fn a_held_pose_survives_update_player_pose() {
-    let v = crate::test_fixtures::vanilla().expect("prepared resources required");
+    let root = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        &["movement-properties.nbt"],
+    ]);
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let facts = crate::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+    let collision = crate::collisions::load(&root, assets.registry).unwrap();
+    let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
+    let v = &crate::test_fixtures::Vanilla {
+        root,
+        assets,
+        facts,
+        collision,
+        motion,
+    };
     let mut scene = crate::world::World::test_scene_with_placements(&v.assets, &[], 2).unwrap();
     let (hub, _rx) = hub_with_a_guest();
     let entity = hub.guests[0].entity_id;
