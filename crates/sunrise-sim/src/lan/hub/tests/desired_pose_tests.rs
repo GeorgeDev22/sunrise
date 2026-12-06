@@ -291,8 +291,7 @@ fn a_held_pose_survives_update_player_pose() {
         for held in [Pose::Swimming, Pose::Sleeping, Pose::Crouching] {
             let body = updated_body(v, &mut scene, entity, standing, server, held, Some(held));
             assert_eq!(body.pose, held, "held {held:?}, on the server: {server}");
-            // Avatar.POSES: crawling and gliding 0.6 tall with the eyes at 0.4, a crouch
-            // 1.5 tall, a bed the fixed 0.2 box.
+            // Avatar.POSES heights: crawling 0.6, crouching 1.5, in bed 0.2.
             let height = match held {
                 Pose::Swimming => 0.6_f32,
                 Pose::Crouching => 1.5,

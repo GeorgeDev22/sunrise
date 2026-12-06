@@ -182,8 +182,11 @@ impl crate::game::ServerGame<'_> {
         let player_pose = (mod_api::Pose::from(avatar) == pose).then_some(avatar);
         let set_body = |body: &mut sunrise_sim::motion::PlayerMotion| {
             player_pose.is_some_and(|avatar| {
-                body.held_pose = hold.then_some(avatar);
-                body.set_pose(avatar).is_ok()
+                let set = body.set_pose(avatar).is_ok();
+                if set {
+                    body.held_pose = hold.then_some(avatar);
+                }
+                set
             })
         };
         match self.native_entity_target(entity) {

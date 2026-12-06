@@ -934,13 +934,19 @@ fn set_pose_lays_a_mob_down_and_the_clients_are_sent_it() {
     use sunrise_protocol::entity_data::Value;
     use sunrise_sim::mobs::{Mob, sync};
     with_guests(|game| {
-        for (i, kind) in ["minecraft:cow", "minecraft:warden"].iter().enumerate() {
+        let kinds = [
+            "minecraft:cow",
+            "minecraft:warden",
+            "minecraft:villager",
+            "minecraft:mannequin",
+        ];
+        for (i, kind) in kinds.iter().enumerate() {
             let kind = game.res.mob_types().get(*kind).unwrap().clone();
             game.entities
                 .mobs
                 .push(Mob::new(50 + i as u32, kind, Vec3::ZERO, 0.0));
         }
-        game.server.next_entity = game.server.next_entity.max(51);
+        game.server.next_entity = game.server.next_entity.max(53);
         game.world
             .chunks
             .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
@@ -978,8 +984,7 @@ fn set_pose_lays_a_mob_down_and_the_clients_are_sent_it() {
             (0.2, 0.2, 0.2),
             "LivingEntity.SLEEPING_DIMENSIONS"
         );
-        // The pose goes out as Entity.DATA_POSE (index 6), and a client that takes it up
-        // (`Entity.onSyncedDataUpdated`) has the pose and its box.
+        // Sent as DATA_POSE (index 6); a client that takes it up has the pose and box.
         assert_eq!(sent(game), Some(2));
         let mut client = game.entities.mobs[0].clone();
         sync::set_pose(&mut client, 0);
@@ -1000,6 +1005,16 @@ fn set_pose_lays_a_mob_down_and_the_clients_are_sent_it() {
         let warden = game.entity(51).unwrap();
         assert!(!game.entity_set_pose(warden, mod_api::Pose::Sleeping, false));
         assert_eq!(pose_of(game, warden), Some("standing"));
+        // A villager in bed reads sleeping whatever its pose field says, so the write is refused.
+        let villager = game.entity(52).unwrap();
+        let sleeper = game.entities.mobs.iter_mut().find(|m| m.core.id == 52);
+        sleeper.unwrap().extra.ints[1] = 1;
+        assert!(!game.entity_set_pose(villager, mod_api::Pose::Standing, false));
+        assert_eq!(pose_of(game, villager), Some("sleeping"));
+        // A mannequin's pose is its avatar stance.
+        let mannequin = game.entity(53).unwrap();
+        assert!(!game.entity_set_pose(mannequin, mod_api::Pose::Sleeping, false));
+        assert_eq!(pose_of(game, mannequin), Some("standing"));
         let stale =
             mod_api::EntityRef::new(mod_api::WorldEpoch::new(cow.epoch().get() + 1), cow.id());
         assert!(!game.entity_set_pose(stale, mod_api::Pose::Sleeping, false));
@@ -1067,5 +1082,26 @@ fn set_pose_sets_a_players_pose_and_box_and_hold_survives_a_turn() {
             entity.id(),
         );
         assert!(!game.entity_set_pose(stale, mod_api::Pose::Swimming, false));
+
+        // Without minecraft:scale the body cannot size a new pose: the write fails and holds nothing.
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = sunrise_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": sunrise_world::DATA_VERSION,
+            "attributes": [{"id": "minecraft:max_health", "default": bits(20.0), "syncable": true}],
+            "entities": {"minecraft:player": {"minecraft:max_health": bits(20.0)}},
+        }))
+        .unwrap();
+        let next: Box<dyn sunrise_world::attributes::live::Identities> = Box::new(|| 0);
+        let attributes = sunrise_world::attributes::live::LiveAttributes::new(
+            std::sync::Arc::new(catalog),
+            "minecraft:player",
+            &[0],
+            next,
+        )
+        .unwrap();
+        let lan = game.server.lan.as_mut().unwrap();
+        lan.hub.guests.motion_mut(13).unwrap().attributes = attributes;
+        assert!(!game.entity_set_pose(entity, mod_api::Pose::Swimming, true));
+        assert_eq!(held(game), None);
     });
 }

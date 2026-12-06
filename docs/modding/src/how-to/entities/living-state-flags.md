@@ -46,7 +46,8 @@ follow `getDimensions(pose)` at once and the pose goes out to the clients as the
 fixed 0.2 box of every living entity, a player's box follows `Avatar.POSES`, and any other pose gives a mob its own
 default box. It returns `false` for a stale handle, on a client, for a kind with no pose (items, armor stands,
 projectiles), for a pose a player cannot take (a player takes `Standing`, `FallFlying`, `Sleeping`, `Swimming`,
-`SpinAttack` and `Crouching`), and for a warden, breeze or camel, which read their pose from their own state. Unlike
+`SpinAttack` and `Crouching`), for a warden, breeze or camel, which read their pose from their own state, for a
+mannequin, whose pose is its avatar stance, and for a sleeping villager (wake it with `stop_sleeping` first). Unlike
 vanilla's `refreshDimensions`, it does not move the entity out of a block a grown box now overlaps.
 
 The engine's own pose updates decide how long a pose lasts:

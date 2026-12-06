@@ -104,8 +104,10 @@ pub trait EntityStanceBackendMut {
     /// its pose itself each tick, so a hold shows on the other players' clients and in a
     /// single-player or hosting game's own view, not in a remote player's own first-person
     /// view. Unlike vanilla's `refreshDimensions`, it does not move the entity out of a block a
-    /// grown box now overlaps (`fudgePositionAfterSizeChange`). False for a stale handle, on a client, for an entity that has no
-    /// pose (items, armor stands, projectiles, ...), for a pose the player cannot take, and for
-    /// a warden, breeze or camel, which read their pose from their own state.
+    /// grown box now overlaps (`fudgePositionAfterSizeChange`). False for a stale handle, on a
+    /// client, for an entity that has no pose (items, armor stands, projectiles, ...), for a pose
+    /// the player cannot take, and for a warden, breeze or camel, which read their pose from
+    /// their own state, a mannequin, whose pose is its avatar stance, and a sleeping villager
+    /// (wake it first).
     fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose, hold: bool) -> bool;
 }
