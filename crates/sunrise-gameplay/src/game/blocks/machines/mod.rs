@@ -1197,8 +1197,7 @@ impl ServerGame<'_> {
             if self.hopper_move_canceled(hopper, slot, hopper, target) {
                 continue;
             }
-            // A compost listener has the game in its hands: it is asked before the item leaves
-            // its slot, so a refusal has nothing to put back over whatever the slot holds now.
+            // Ask compost listeners before taking from the slot so refusals never overwrite listener edits.
             if matches!(target.kind, Kind::Composter(_))
                 && mod_api::__private::listened(mod_api::HookId::CompostItem)
             {
@@ -1787,17 +1786,14 @@ impl ServerGame<'_> {
         let mut remaining = if dropper {
             let side = facing.opposite();
             let inserted = self.with_container_at(target, side, |game, into| {
-                // `InventoryMoveItemEvent`: a refused move is a container that took nothing, so
-                // nothing is dropped in its place and the item stays in the dropper. As for a
-                // hopper, a full target is not asked about.
+                // Refused moves leave the item in the dropper without dropping it, and full targets are skipped.
                 let canceled = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
                     && !game.container_target_is_full(&into, side)
                     && game.dropper_move_canceled(key, target, &stack.item);
                 match into {
                     ContainerTarget::View(_) if canceled => ControlFlow::Continue(false),
                     ContainerTarget::Part(_) if canceled => ControlFlow::Break(()),
-                    // The compost listener is asked before the slot is read for the write
-                    // below, which would otherwise restore the stack the listener changed.
+                    // Ask compost listeners before taking the slot so a stale stack is never written back.
                     ContainerTarget::View(into)
                         if matches!(into.kind, Kind::Composter(_))
                             && mod_api::__private::listened(mod_api::HookId::CompostItem) =>

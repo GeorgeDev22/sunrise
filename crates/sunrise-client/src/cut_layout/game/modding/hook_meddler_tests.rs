@@ -131,8 +131,7 @@ fn open_for_meddling(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
         },
     )
     .unwrap();
-    // Scene-building commands need an operator source: dedicated options do not
-    // grant permission, and this fixture has not opened a world with Allow Commands.
+    // Scene-building commands need operator permission because this fixture has no Allow Commands world.
     game.set_allow_commands(true);
     game.build_registries();
 }
