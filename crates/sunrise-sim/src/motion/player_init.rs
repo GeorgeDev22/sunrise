@@ -119,6 +119,7 @@ impl PlayerMotion {
             dimensions: crate::pose::Pose::Standing.dimensions(1.0),
             size_answer: None,
             pose_fit_sizes: [None; 3],
+            held_pose: None,
             scale: 1.0,
             swimming: false,
             is_passenger: false,
