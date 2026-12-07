@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::server_side::composter::ComposterUse;
 use sunrise_gameplay_common::game::native_hooks::block_use_item_on::GameHooks as _;
 use sunrise_gameplay_common::game::native_hooks::block_use_without_item::GameHooks as _;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
@@ -155,9 +156,13 @@ impl crate::game::ServerGame<'_> {
                     }
                     return Ok(true);
                 }
-                if self.use_composter(hit.pos, held.as_ref()) {
-                    self.swing_arm();
-                    return Ok(true);
+                match self.use_composter(hit.pos, held.as_ref()) {
+                    ComposterUse::Used => {
+                        self.swing_arm();
+                        return Ok(true);
+                    }
+                    ComposterUse::Refused => return Ok(true),
+                    ComposterUse::Pass => {}
                 }
                 if self.use_vault(hit.pos, held.as_ref())? {
                     self.swing_arm();

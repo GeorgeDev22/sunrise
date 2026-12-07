@@ -18,6 +18,7 @@ use std::{
 };
 use sunrise_core::{nbt::Tag, random::RandomSource};
 use sunrise_world::loot::number::int_value;
+use sunrise_world::loot::{bounded_luck, entry_weight, pool_rolls, weight_draw};
 use sunrise_world::registry::{BlockRegistry, BlockStateId};
 use sunrise_world::{
     item_defaults::ItemDefaults,
@@ -2353,6 +2354,7 @@ impl Items {
     ) -> Vec<ItemStack> {
         let empty = sunrise_world::chunk::BlockProperties::new();
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2472,6 +2474,7 @@ impl Items {
     ) -> Vec<ItemStack> {
         let ask = |_: &mut R, id: &str, level: u32| roll.levels.map_or(level, |ask| ask(id, level));
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2520,16 +2523,21 @@ impl Items {
     /// `held` as the TOOL and, when `this` is given, that entity as THIS_ENTITY
     /// (the origin is the place the caller set). The stacks come
     /// after the stack splitter, each at most its item's stack size, empties
-    /// left out. None when there is no such table.
+    /// left out. None when there is no such table. `luck` is `LootParams.withLuck`'s: a pool
+    /// rolls `floor(rolls + bonus_rolls * luck)` times and an entry weighs
+    /// `max(floor(weight + quality * luck), 0)`; 0 is a roll without luck. `luck` is read
+    /// through [`bounded_luck`].
     pub fn roll_loot_table<R: RandomSource>(
         &self,
         id: &str,
         held: Option<&ItemStack>,
         this: Option<EntityTarget<'_>>,
         location: Option<sunrise_world::loot::LootLocation<'_>>,
+        luck: f32,
         random: &mut R,
     ) -> Option<Vec<ItemStack>> {
-        self.table_root(id, false, held, this, location, random, false)
+        let luck = bounded_luck(luck);
+        self.table_root_with_luck(id, false, held, this, location, luck, random, false)
     }
     /// A named root with no block; command replacement may retain emitted empties.
     fn table_root<R: RandomSource>(
@@ -2542,9 +2550,34 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Option<Vec<ItemStack>> {
+        self.table_root_with_luck(
+            id,
+            killed_by_player,
+            held,
+            target,
+            location,
+            0.0,
+            random,
+            keep_empty,
+        )
+    }
+    /// [`Self::table_root`] with the roll's luck.
+    #[allow(clippy::too_many_arguments)]
+    fn table_root_with_luck<R: RandomSource>(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        target: Option<EntityTarget<'_>>,
+        location: Option<sunrise_world::loot::LootLocation<'_>>,
+        luck: f32,
+        random: &mut R,
+        keep_empty: bool,
+    ) -> Option<Vec<ItemStack>> {
         let table = self.loot.get(id)?;
         let empty = sunrise_world::chunk::BlockProperties::new();
         let ctx = LootContext {
+            luck,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2590,6 +2623,7 @@ impl Items {
         random: &mut R,
     ) -> Vec<ItemStack> {
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2621,6 +2655,7 @@ impl Items {
     ) -> Vec<ItemStack> {
         let empty = sunrise_world::chunk::BlockProperties::new();
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2654,6 +2689,7 @@ impl Items {
         };
         let empty = sunrise_world::chunk::BlockProperties::new();
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2795,6 +2831,7 @@ impl Items {
         };
         let empty = sunrise_world::chunk::BlockProperties::new();
         let ctx = LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items: self,
@@ -2850,7 +2887,10 @@ impl<R: RandomSource> LootContext<'_, R> {
                 continue;
             }
             // LootPool: rolls.getInt (Mth.randomBetweenInclusive for uniform rolls).
-            let rolls = Self::int_number(&pool["rolls"], random).max(0) as u32;
+            let rolls = Self::int_number(&pool["rolls"], random);
+            // LootPool.addRandomItems draws `rolls` then `bonusRolls`; an absent bonus draws nothing.
+            let bonus = Self::number(&pool["bonus_rolls"], random);
+            let rolls = pool_rolls(rolls, bonus, ctx.luck).max(0) as u32;
             for _ in 0..rolls {
                 let mut produced = Vec::new();
                 ctx.choose(
@@ -2932,6 +2972,9 @@ struct LootContext<'a, R> {
     location: Option<sunrise_world::loot::LootLocation<'a>>,
     /// Command replacement consumes the emitted list positions, including empty stacks.
     keep_empty: bool,
+    /// `LootContext.getLuck` (`LootParams.Builder.withLuck`): `bonus_rolls` scale with it and
+    /// `quality` shifts entry weights.
+    luck: f32,
 }
 impl<R: RandomSource> LootContext<'_, R> {
     /// Level of an enchantment on the tool / killer's weapon.
@@ -3193,6 +3236,12 @@ impl<R: RandomSource> LootContext<'_, R> {
             _ => false,
         }
     }
+    /// An entry's weight at this roll's luck.
+    fn weigh(&self, e: &Value) -> i32 {
+        let weight = e["weight"].as_number().map(int_value).unwrap_or(1);
+        let quality = e["quality"].as_number().map(int_value).unwrap_or(0);
+        entry_weight(weight, quality, self.luck)
+    }
     /// Expand entries; returns whether an entry succeeded (for alternatives).
     /// The last candidate field distinguishes emitted items from empty/deferred
     /// placeholders, without changing existing selection/modifier draws.
@@ -3208,7 +3257,7 @@ impl<R: RandomSource> LootContext<'_, R> {
         match e["type"].as_str().unwrap_or("") {
             "minecraft:item" => {
                 out.push((
-                    e["weight"].as_number().map(int_value).unwrap_or(1) as i32,
+                    self.weigh(e),
                     crate::loot_candidate::LootCandidate::from_item(
                         e["name"].as_str().unwrap_or("minecraft:air"),
                         1,
@@ -3244,7 +3293,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             // pot's sherds), filled in by `block_drops`.
             "minecraft:dynamic" => {
                 out.push((
-                    e["weight"].as_number().map(int_value).unwrap_or(1) as i32,
+                    self.weigh(e),
                     crate::loot_candidate::LootCandidate::from_item(
                         format!("{DYNAMIC}{}", e["name"].as_str().unwrap_or("")),
                         1,
@@ -3258,7 +3307,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             // then rolls its table (an id or inline) and applies its functions.
             "minecraft:loot_table" => {
                 out.push((
-                    e["weight"].as_number().map(int_value).unwrap_or(1) as i32,
+                    self.weigh(e),
                     crate::loot_candidate::LootCandidate::from_item(NESTED, 1),
                     e,
                     true,
@@ -3267,7 +3316,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             }
             "minecraft:empty" => {
                 out.push((
-                    e["weight"].as_number().map(int_value).unwrap_or(1) as i32,
+                    self.weigh(e),
                     crate::loot_candidate::LootCandidate::from_item("minecraft:air", 0),
                     &Value::Null,
                     false,
@@ -3287,17 +3336,19 @@ impl<R: RandomSource> LootContext<'_, R> {
         for e in entries {
             self.expand(e, random, &mut candidates);
         }
+        // LootPool.addRandomItem keeps only positive weights, and takes a lone one without a draw.
+        candidates.retain(|candidate| candidate.0 > 0);
         if candidates.is_empty() {
             return;
         }
         let pick = if candidates.len() == 1 {
             0
         } else {
-            let total: i32 = candidates.iter().map(|c| c.0.max(0)).sum();
-            let mut r = random.next_int_bound(total.max(1)).unwrap_or(0);
+            let total: i64 = candidates.iter().map(|c| i64::from(c.0)).sum();
+            let mut r = weight_draw(random, total);
             let mut chosen = 0;
             for (i, c) in candidates.iter().enumerate() {
-                r -= c.0.max(0);
+                r -= i64::from(c.0);
                 if r < 0 {
                     chosen = i;
                     break;
@@ -5580,6 +5631,7 @@ mod tests {
         let drops = |condition: Value, location: Option<sunrise_world::loot::LootLocation<'_>>| {
             let table = json!({"pools":[{"rolls":1,"condition":condition,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
             LootContext {
+                luck: 0.0,
                 location,
                 ..ctx(&items, None, &properties, "minecraft:stone")
             }
@@ -5613,6 +5665,7 @@ mod tests {
         block: &'a str,
     ) -> LootContext<'a, LegacyRandom> {
         LootContext {
+            luck: 0.0,
             query: sunrise_world::loot::query::current_query(),
             place: sunrise_world::loot::current_native_loot_place(),
             items,
@@ -6340,6 +6393,7 @@ mod tests {
             3
         };
         let answered = LootContext {
+            luck: 0.0,
             killed_by_player: false,
             entity_levels: Some(&levels),
             ..ctx(&items, None, &props, "")
@@ -6363,6 +6417,7 @@ mod tests {
             let (mut plain, mut asked) = (LegacyRandom::new(seed), LegacyRandom::new(seed));
             let expected = ctx(&items, Some(&sword), &props, "").evaluate(&table, &mut plain);
             let got = LootContext {
+                luck: 0.0,
                 entity_levels: Some(&same),
                 ..ctx(&items, Some(&sword), &props, "")
             }
@@ -6385,6 +6440,7 @@ mod tests {
             level
         };
         let context = LootContext {
+            luck: 0.0,
             entity_levels: Some(&drawing),
             ..ctx(&items, None, &props, "")
         };
@@ -6403,6 +6459,7 @@ mod tests {
         let props = sunrise_world::chunk::BlockProperties::new();
         let huge = |_: &mut LegacyRandom, _: &str, _: u32| u32::MAX;
         let context = LootContext {
+            luck: 0.0,
             entity_levels: Some(&huge),
             ..ctx(&items, None, &props, "")
         };
@@ -6452,6 +6509,7 @@ mod tests {
             3
         };
         let context = LootContext {
+            luck: 0.0,
             entity_levels: Some(&levels),
             ..ctx(&items, None, &props, "")
         };
@@ -6478,6 +6536,7 @@ mod tests {
             3
         };
         let answered = |pick| LootContext {
+            luck: 0.0,
             block_levels: Some(&levels),
             target: None,
             target_entity: None,
@@ -6514,6 +6573,7 @@ mod tests {
         let props = sunrise_world::chunk::BlockProperties::new();
         let levels = |_: &mut LegacyRandom, _: &str, _: u32| u32::MAX;
         let context = LootContext {
+            luck: 0.0,
             block_levels: Some(&levels),
             target: None,
             target_entity: None,

@@ -475,7 +475,10 @@ impl crate::game::ServerGame<'_> {
     /// `/loot … fish <table> <pos> <tool>` gives. It draws from the table's random sequence,
     /// else the level random, and the stacks come split to their stack sizes. None for a
     /// missing table, a stale handle or one of a parked level, a client, and an `entity` that
-    /// names nothing.
+    /// names nothing. `luck` is `LootParams.Builder.withLuck`'s: a pool rolls
+    /// `floor(rolls + bonus_rolls * luck)` times and an entry weighs
+    /// `max(floor(weight + quality * luck), 0)`, as in a fishing catch; 0 is no luck. A NaN
+    /// luck is 0 and any other is held to `MAX_LUCK` (`sunrise_world::loot::bounded_luck`).
     pub fn level_roll_loot(
         &mut self,
         level: LevelRef,
@@ -483,6 +486,7 @@ impl crate::game::ServerGame<'_> {
         origin: [f64; 3],
         tool: Option<&ItemStack>,
         entity: Option<EntityRef>,
+        luck: f32,
     ) -> Option<Vec<ItemStack>> {
         if !self.common.is_logical_server()
             || !self.level_handle_current(level)
@@ -498,7 +502,8 @@ impl crate::game::ServerGame<'_> {
             }
             None => None,
         };
-        self.roll_table_at(table, Some(origin), tool, this.as_ref())
+        let luck = sunrise_world::loot::bounded_luck(luck);
+        self.roll_table_at(table, Some(origin), tool, this.as_ref(), luck)
     }
     /// Set a block through Level.setBlock. Typed errors distinguish stale/unavailable
     /// levels; Ok(false) preserves vanilla's position/no-change refusal.

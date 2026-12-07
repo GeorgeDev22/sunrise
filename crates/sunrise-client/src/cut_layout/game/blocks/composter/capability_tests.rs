@@ -542,7 +542,10 @@ fn a_composter_click_supplies_its_interacting_player_and_no_this() {
         composter(game, 0);
         let stack = ItemStack::new(item, 8);
         *game.held_mut() = Some(stack.clone());
-        assert!(game.use_composter(POS, Some(&stack)));
+        assert_eq!(
+            game.use_composter(POS, Some(&stack)),
+            sunrise_gameplay::game::server_side::composter::ComposterUse::Used
+        );
         game.composter_level(POS).unwrap()
     };
     assert_eq!(

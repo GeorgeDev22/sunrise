@@ -969,6 +969,31 @@ impl ServerGame<'_> {
         self.native_inventory_move_item(source, destination, item, &mut cancel);
         cancel
     }
+    /// Whether the container a dropper faces is full on `side`, by the checks a hopper makes
+    /// before it asks about a move.
+    fn container_target_is_full(&mut self, into: &ContainerTarget<'_>, side: Direction) -> bool {
+        match into {
+            ContainerTarget::View(view) => self.inventory_is_full(view, side),
+            ContainerTarget::Part(part) => mod_api::resource_util::is_full(self, part),
+        }
+    }
+    /// `InventoryMoveItemEvent` for the item a dropper at `source` is about to move into the
+    /// container at `destination`: whether a mod canceled the move.
+    pub(in crate::game::server_side) fn dropper_move_canceled(
+        &self,
+        source: (i32, i32, i32),
+        destination: (i32, i32, i32),
+        item: &str,
+    ) -> bool {
+        let mut cancel = false;
+        self.native_inventory_move_item(
+            [source.0, source.1, source.2],
+            [destination.0, destination.1, destination.2],
+            item,
+            &mut cancel,
+        );
+        cancel
+    }
     /// `HopperBlockEntity.ejectItems`: one root attempt across source slots, restoring each
     /// refused slot directly. Only the caller's final cooldown mark changes the hopper.
     pub(in crate::game::server_side) fn eject_into_part(
@@ -1170,6 +1195,17 @@ impl ServerGame<'_> {
         }
         for slot in 0..hopper.len() {
             if self.hopper_move_canceled(hopper, slot, hopper, target) {
+                continue;
+            }
+            // Ask compost listeners before taking from the slot so refusals never overwrite listener edits.
+            if matches!(target.kind, Kind::Composter(_))
+                && mod_api::__private::listened(mod_api::HookId::CompostItem)
+            {
+                let (x, y, z) = target.first.0;
+                if self.composter_move_from(hopper, slot, [x, y, z], face == Direction::Up) {
+                    self.view_changed(target);
+                    return true;
+                }
                 continue;
             }
             let Some(one) = self.take_one(hopper, slot) else {
@@ -1749,21 +1785,41 @@ impl ServerGame<'_> {
         let target = offset(key, facing);
         let mut remaining = if dropper {
             let side = facing.opposite();
-            let inserted = self.with_container_at(target, side, |game, into| match into {
-                ContainerTarget::View(into) => {
-                    let one = ItemStack {
-                        count: 1,
-                        ..stack.clone()
-                    };
-                    let inserted = game.add_item(None, into, one, Some(side)).is_none();
-                    if inserted {
-                        game.view_changed(into);
+            let inserted = self.with_container_at(target, side, |game, into| {
+                // Refused moves leave the item in the dropper without dropping it, and full targets are skipped.
+                let canceled = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
+                    && !game.container_target_is_full(&into, side)
+                    && game.dropper_move_canceled(key, target, &stack.item);
+                match into {
+                    ContainerTarget::View(_) if canceled => ControlFlow::Continue(false),
+                    ContainerTarget::Part(_) if canceled => ControlFlow::Break(()),
+                    // Ask compost listeners before taking the slot so a stale stack is never written back.
+                    ContainerTarget::View(into)
+                        if matches!(into.kind, Kind::Composter(_))
+                            && mod_api::__private::listened(mod_api::HookId::CompostItem) =>
+                    {
+                        let (x, y, z) = into.first.0;
+                        game.journal_block_entity_slot(key, slot);
+                        if game.composter_move_from(&view, slot, [x, y, z], side == Direction::Up) {
+                            game.view_changed(into);
+                        }
+                        ControlFlow::Break(())
                     }
-                    ControlFlow::Continue(inserted)
-                }
-                ContainerTarget::Part(part) => {
-                    game.dropper_into_part(&part, &stack, &view, slot);
-                    ControlFlow::Break(())
+                    ContainerTarget::View(into) => {
+                        let one = ItemStack {
+                            count: 1,
+                            ..stack.clone()
+                        };
+                        let inserted = game.add_item(None, into, one, Some(side)).is_none();
+                        if inserted {
+                            game.view_changed(into);
+                        }
+                        ControlFlow::Continue(inserted)
+                    }
+                    ContainerTarget::Part(part) => {
+                        game.dropper_into_part(&part, &stack, &view, slot);
+                        ControlFlow::Break(())
+                    }
                 }
             });
             match inserted {

@@ -274,3 +274,36 @@ fn pool_draws_rolls_before_bonus_rolls() {
         assert_eq!(random.next_long(), expected.next_long(), "seed {seed}");
     }
 }
+
+/// An entry that weighs 0 or less is out of the pick, so the one left takes no draw.
+#[test]
+fn a_pool_drops_non_positive_weights_before_it_draws() {
+    let data = fixture_with(serde_json::json!([{
+        "rolls": 1,
+        "entries": [
+            {"type": "minecraft:item", "name": "minecraft:coal", "weight": 0},
+            {"type": "minecraft:item", "name": "minecraft:stick", "weight": 2, "quality": -3},
+            {"type": "minecraft:item", "name": "minecraft:emerald"}
+        ]
+    }]));
+    for seed in [0_i64, 1, 37, -7] {
+        let mut random = LegacyRandom::new(seed);
+        let stacks = data
+            .roll_container_with(
+                "minecraft:test",
+                &mut random,
+                ContainerLootContext {
+                    luck: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stacks.len(), 1, "seed {seed}");
+        assert_eq!(stacks[0].item, "minecraft:emerald", "seed {seed}");
+        assert_eq!(
+            random.next_long(),
+            LegacyRandom::new(seed).next_long(),
+            "seed {seed}"
+        );
+    }
+}

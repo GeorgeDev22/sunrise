@@ -1384,13 +1384,15 @@ impl Guest {
     pub fn is_sunrise(&self) -> bool {
         self.brand == "sunrise"
     }
-    /// The pose the server shows of this player: in bed or gliding as its
+    /// The pose the server shows of this player: the one a mod holds, else in bed or gliding as its
     /// client announced, before the body's own tick has taken it; else the
     /// body's own pose (`Entity.getPose`) once its server tick has run
     /// (swimming, crawling, crouching); else crouching while the shift key is
     /// held and it isn't flying.
     pub fn pose(&self) -> Pose {
-        if self.sleeping {
+        if let Some(held) = self.motion.as_ref().and_then(|m| m.held_pose) {
+            held
+        } else if self.sleeping {
             Pose::Sleeping
         } else if self.fall_flying {
             Pose::FallFlying

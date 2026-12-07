@@ -507,6 +507,7 @@ paths = [
   "crates/sunrise-client/src/cut_layout/game/modding/native_datapack_values_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_falling_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_text_json_tests.rs",
+  "crates/sunrise-client/src/cut_layout/game/modding/container_refusal_tests.rs",
   "crates/sunrise-client-gameplay/src/game/interface/native_client_input.rs",
   "crates/sunrise-client-gameplay/src/game/host/phase_contexts.rs",
   "crates/sunrise-gameplay-common/src/game/modding/native_datapack_values_common.rs",
@@ -522,6 +523,7 @@ cargo = [
   { package = "sunrise-client", target = "lib", filter = "game::client_side::gui_entity::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::gui_entity::" },
   { package = "sunrise-client", target = "lib", filter = "game::host::" },
   { package = "sunrise-mod-package", target = "lib", filter = "manifest::tests::" },
+  { package = "sunrise-items", target = "lib", filter = "loot_query::tests::" },
   { package = "sunrise-client", target = "lib", filter = "game::api_values::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::api_values::" }, { package = "sunrise-gameplay", target = "lib", filter = "game::api_values::" }, { package = "sunrise-gameplay-common", target = "lib", filter = "game::api_values::" },
   { package = "sunrise-client", target = "lib", filter = "game::load_conditions::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::load_conditions::" },
   { package = "sunrise-client", target = "lib", filter = "game::creatures::pending_birth_matrix_tests" },
@@ -557,6 +559,7 @@ cargo = [
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::block_entity_part_state_tests::a_neighbour_changes_state_before_and_after_its_level_write_ends" },
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::block_entity_part_state_tests::a_neighbour_changes_state_books_with_its_level_write" },
   { package = "sunrise-mod-vocab", target = "lib", filter = "testing::config_tests::" },
+  { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::container_refusal_tests::" },
 ]
 harnesses = []
 lan = ["recipes-smod"]

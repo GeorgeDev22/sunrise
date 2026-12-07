@@ -136,7 +136,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             block: (!self.block.is_empty())
                 .then(|| LootBlockView::new(self.block, self.properties)),
             tool: self.held.map(|tool| tool as &dyn LootToolAccess),
-            luck: 0.0,
+            luck: self.luck,
             biome: None,
             place: self.place.as_deref(),
         }
@@ -298,6 +298,7 @@ impl<R: RandomSource> ModifierScope<'_, '_, R> {
         // Raw output retains emitted empties all the way through nested tables.
         // The original root's output policy does not filter a raw sub-roll.
         let raw = LootContext {
+            luck: context.luck,
             query: context.query.clone(),
             place: context.place.clone(),
             items: context.items,

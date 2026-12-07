@@ -511,6 +511,7 @@ impl ServerGame<'_> {
                 None,
                 None,
                 Some(&piglin),
+                0.0,
             )
             .unwrap_or_default();
         self.piglin_throw_items(i, items);
