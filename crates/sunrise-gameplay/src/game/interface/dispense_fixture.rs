@@ -708,7 +708,8 @@ impl crate::game::ServerGame<'_> {
             .as_ref()
             .map_or(0, |s| self.common.stats.get("used", &s.item));
         let at = [pos.x, pos.y, pos.z];
-        let mut consumed = self.use_composter(at, stack.as_ref());
+        let mut consumed = self.use_composter(at, stack.as_ref())
+            != crate::game::server_side::composter::ComposterUse::Pass;
         if !consumed {
             let player = sunrise_world::level::PlayerContext {
                 yaw: 0.0,
