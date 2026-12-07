@@ -1283,7 +1283,7 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]);
             let items = self
-                .roll_table_at(table, origin, None, Some(&player))
+                .roll_table_at(table, origin, None, Some(&player), 0.0)
                 .unwrap_or_default();
             for s in items {
                 // Inventory.add returns false when anything is left, and

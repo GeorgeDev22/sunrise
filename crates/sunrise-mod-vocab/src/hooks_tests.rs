@@ -1199,6 +1199,7 @@ fn level_queries_take_their_hosts(
         [0.5, 65.0, 0.5],
         Some(tool),
         Some(shooter),
+        0.0,
     );
     let _: bool = level.fluid_tick(server, [0, 64, 0]);
 }
