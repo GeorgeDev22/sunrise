@@ -46,11 +46,12 @@ jobs:
       - name: Build the game and its companion programs
         run: |
           cargo build --locked --profile fast -p sunrise-game -p sunrise-client-lib --bin sunrise-client --bin sunrise-ctl
-          cargo build --locked --profile fast -p sunrise-prepare -p sunrise-server
+          cargo build --locked --profile fast -p sunrise-prepare -p sunrise-server -p sunrise-port-pack
+          cargo build --locked --profile fast -p sunrise-perf --bin sunrise-perf
       - name: Pack the programs
         run: |
           tar -C target/fast -czf sunrise-linux-x86_64-fast.tar.gz \
-            sunrise-client sunrise-ctl sunrise-prepare sunrise-server
+            sunrise-client sunrise-ctl sunrise-prepare sunrise-server sunrise-port-pack sunrise-perf
           ls -la sunrise-linux-x86_64-fast.tar.gz
       - uses: actions/upload-artifact@v7
         with:
