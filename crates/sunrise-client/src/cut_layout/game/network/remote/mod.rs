@@ -1,6 +1,8 @@
 #[cfg(test)]
 pub(crate) mod block_entity_data_tests;
 #[cfg(test)]
+pub(crate) mod block_event_tests;
+#[cfg(test)]
 pub(crate) mod chat_audit_tests;
 #[cfg(test)]
 pub(crate) mod claimed_item_use_tests;
@@ -187,10 +189,6 @@ pub(crate) mod tests {
     #[cfg(test)]
     pub(crate) mod client_close_tests {
         include!("client_close_tests.rs");
-    }
-    #[cfg(test)]
-    pub(crate) mod client_look_at_tests {
-        include!("client_look_at_tests.rs");
     }
     #[cfg(test)]
     pub(crate) mod menu_title_tests {

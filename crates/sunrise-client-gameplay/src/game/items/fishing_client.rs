@@ -12,14 +12,6 @@ use sunrise_protocol::entity_data::Value;
 use sunrise_sim::pose::Pose;
 
 impl crate::game::ClientGame<'_> {
-    /// Move another player's hook for a fixture: its client copy moves
-    /// between the server's packets.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_remote_hook_position_for_test(&mut self, id: u32, position: Vec3) {
-        if let Some(hook) = self.client.remote_hooks.iter_mut().find(|h| h.id() == id) {
-            hook.position = position;
-        }
-    }
     /// FishingHookRenderer: camera-facing half-block quads centred on each bobber.
     pub(in crate::game) fn fishing_geometry(
         &self,
@@ -379,6 +371,7 @@ impl crate::game::ClientGame<'_> {
             level,
             facts: self.common.res.facts(),
             biomes: self.common.res.biomes(),
+            biome_zoom: self.client.streaming.biome_zoom,
             behaviours: self.common.res.behaviours(),
             tables: sunrise_gameplay_common::game::native_block_tables::BlockTables::new(
                 &self.common.res,

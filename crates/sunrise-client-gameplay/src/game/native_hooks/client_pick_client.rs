@@ -281,7 +281,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    pub(in crate::game) fn client_target_position(&self, target: Target) -> Option<[f64; 3]> {
+    fn client_target_position(&self, target: Target) -> Option<[f64; 3]> {
         match target {
             Target::Player => self
                 .common

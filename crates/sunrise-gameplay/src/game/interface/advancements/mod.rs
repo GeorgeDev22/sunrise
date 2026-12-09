@@ -80,16 +80,15 @@ impl adv::World for View<'_, '_> {
     fn biome(&self, p: [i32; 3]) -> String {
         self.0
             .world
-            .chunks
-            .get(&(p[0] >> 4, p[2] >> 4))
-            .map(|c| {
-                self.0
-                    .res
-                    .biomes()
-                    .get(c.biome(p[0], p[1], p[2]))
-                    .name
-                    .clone()
-            })
+            .biome_name_at_loaded_or(
+                self.0.server.streaming.biome_zoom,
+                world_biomes!(self.0),
+                p[0],
+                p[1],
+                p[2],
+                false,
+            )
+            .map(str::to_owned)
             .unwrap_or_default()
     }
     fn structures(&self, p: [i32; 3]) -> Vec<String> {
@@ -1284,7 +1283,7 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]);
             let items = self
-                .roll_table_at(table, origin, None, Some(&player))
+                .roll_table_at(table, origin, None, Some(&player), 0.0)
                 .unwrap_or_default();
             for s in items {
                 // Inventory.add returns false when anything is left, and

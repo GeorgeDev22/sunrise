@@ -463,7 +463,7 @@ impl Loading {
         if let Err(error) = required {
             game.selection_reload_failed(&error);
         }
-        game.previous = Instant::now();
+        game.client.previous = Instant::now();
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
         game.client.settings.file.set(
             "startedCleanly",

@@ -19,6 +19,9 @@ pub(crate) mod cauldron_underwater_tests;
 #[path = "administration/clone_dimensions_tests.rs"]
 pub(crate) mod clone_dimensions_tests;
 #[cfg(test)]
+#[path = "modding/container_refusal_tests.rs"]
+pub(crate) mod container_refusal_tests;
+#[cfg(test)]
 #[path = "runtime/core_tests_server.rs"]
 pub(crate) mod core_tests_server;
 #[cfg(test)]
@@ -309,6 +312,9 @@ pub(crate) mod storage_alias_tests;
 #[cfg(test)]
 #[path = "runtime/test_pos_guest_tests.rs"]
 pub(crate) mod test_pos_guest_tests;
+#[cfg(test)]
+#[path = "mobs/trial_spawner_ominous_tests.rs"]
+mod trial_spawner_ominous_tests;
 #[cfg(test)]
 #[path = "items/use_stop_tests.rs"]
 pub(crate) mod use_stop_tests;

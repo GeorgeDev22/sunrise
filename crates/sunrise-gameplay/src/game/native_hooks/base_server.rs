@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(test)]
+use crate::game::server_side::server_lifecycle::interrupted_turn_tests::{
+    Cut as TurnCut, probe as turn_probe,
+};
 
 /// The hook points. Each does nothing in Sunrise.
 impl crate::game::ServerGame<'_> {
@@ -261,9 +265,10 @@ impl crate::game::ServerGame<'_> {
     ) {
         self.fire_chunk_load(dimension, chunk, new);
     }
-    /// A compostable item was added to the composter at `pos`.
-    pub(crate) fn native_compost_item(&mut self, pos: [i32; 3], item: &str) {
-        self.fire_compost_item(pos, item);
+    /// A compostable item is about to be added to the composter at `pos`, by a player or a
+    /// hopper. Set `cancel` and the composter takes nothing.
+    pub(crate) fn native_compost_item(&mut self, pos: [i32; 3], item: &str, cancel: &mut bool) {
+        self.fire_compost_item(pos, item, cancel);
     }
     /// A creative-mode player sets a slot of their inventory from the
     /// creative screen (`ServerGamePacketListenerImpl.handleSetCreativeModeSlot`):
@@ -906,9 +911,10 @@ impl crate::game::ServerGame<'_> {
     ) {
         self.fire_player_insert_lectern_book(player, name, pos, book);
     }
-    /// A server player changed an item frame after its contents or rotation changed. `action` is
-    /// `put`, `rotate`, `remove_item` or `break`; `item` is empty when no item remains, and `rotation`
-    /// is the resulting step. Server-side.
+    /// A server player is about to change an item frame. `action` is `put`, `rotate`,
+    /// `remove_item` or `break`; `item` is empty when no item remains, and `rotation` is the
+    /// resulting step. Set `cancel` and nothing changes. Server-side.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn native_player_item_frame_change(
         &mut self,
         player: u128,
@@ -917,8 +923,9 @@ impl crate::game::ServerGame<'_> {
         action: &str,
         item: &str,
         rotation: u8,
+        cancel: &mut bool,
     ) {
-        self.fire_player_item_frame_change(player, name, entity_id, action, item, rotation);
+        self.fire_player_item_frame_change(player, name, entity_id, action, item, rotation, cancel);
     }
     /// Mending repaired a server player's item with experience from an orb. `repair` is durability
     /// restored and `experience` is the orb's value. Server-side.
@@ -1803,6 +1810,8 @@ impl crate::game::ServerGame<'_> {
         to: &mut i32,
         cancel: &mut bool,
     ) {
+        #[cfg(test)]
+        turn_probe(self, TurnCut::Early);
         self.fire_food_level_changed(player, name, from, to, cancel);
     }
     /// An item frame (`minecraft:item_frame`, `minecraft:glow_item_frame`) or
@@ -2313,7 +2322,7 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn native_broadcast_message(&self, line: &mut Text, cancel: &mut bool) {
         self.fire_broadcast_message(line, cancel);
     }
-    /// A hopper is about to move one item between containers, a composter's
+    /// A hopper or a dropper is about to move one item between containers, a composter's
     /// bone meal included. Set `cancel` to leave it in its source slot. A chest
     /// boat or minecart is reported at the block it is in.
     pub(in crate::game) fn native_inventory_move_item(

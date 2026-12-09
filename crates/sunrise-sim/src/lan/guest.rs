@@ -483,6 +483,8 @@ pub struct Guest {
     pub sent_health: Option<(f32, i32, bool)>,
     /// Whether the entity tracker has sent the initial health metadata to this player.
     pub(super) sent_health_data: bool,
+    /// Last `Avatar.DATA_PLAYER_MODE_CUSTOMISATION` skin mask sent to this player (client default 0).
+    pub(super) sent_model_customisation: u8,
     pub sent_xp: Option<(f32, i32, i32)>,
     pub(super) sent_score: i32,
     /// The air supply and absorption the player's client was last sent
@@ -1057,6 +1059,7 @@ impl Guest {
             menu_state: 0,
             sent_health: None,
             sent_health_data: false,
+            sent_model_customisation: 0,
             sent_xp: None,
             sent_score: 0,
             sent_air: (300, 0.0),
@@ -1381,13 +1384,15 @@ impl Guest {
     pub fn is_sunrise(&self) -> bool {
         self.brand == "sunrise"
     }
-    /// The pose the server shows of this player: in bed or gliding as its
+    /// The pose the server shows of this player: the one a mod holds, else in bed or gliding as its
     /// client announced, before the body's own tick has taken it; else the
     /// body's own pose (`Entity.getPose`) once its server tick has run
     /// (swimming, crawling, crouching); else crouching while the shift key is
     /// held and it isn't flying.
     pub fn pose(&self) -> Pose {
-        if self.sleeping {
+        if let Some(held) = self.motion.as_ref().and_then(|m| m.held_pose) {
+            held
+        } else if self.sleeping {
             Pose::Sleeping
         } else if self.fall_flying {
             Pose::FallFlying

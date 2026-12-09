@@ -307,14 +307,15 @@ impl ServerGame<'_> {
     /// One roll of `table` (`LootTable.getRandomItems`) with `origin` as ORIGIN (a
     /// parameter set without one passes None), with `held` as
     /// TOOL and `this` as THIS_ENTITY when given, from the table's random
-    /// sequence, else the level random. The stacks come split to their stack
-    /// sizes; None for a missing table.
+    /// sequence, else the level random, with `luck` as `LootParams.withLuck` (0 for none).
+    /// The stacks come split to their stack sizes; None for a missing table.
     pub(in crate::game::server_side) fn roll_table_at(
         &mut self,
         table: &str,
         origin: Option<[f64; 3]>,
         held: Option<&ItemStack>,
         this: Option<&sunrise_world::loot::LootEntity>,
+        luck: f32,
     ) -> Option<Vec<ItemStack>> {
         let loot = self.server.server_loot.0.get();
         let matcher = |predicate: &serde_json::Value, entity: &sunrise_world::loot::LootEntity| {
@@ -340,9 +341,9 @@ impl ServerGame<'_> {
                 match items.loot_sequence(table) {
                     Some(sequence) => {
                         let random = sequences.get(&sequence, self.common.level.seed);
-                        items.roll_loot_table(table, held, this, location, random)
+                        items.roll_loot_table(table, held, this, location, luck, random)
                     }
-                    None => items.roll_loot_table(table, held, this, location, &mut random),
+                    None => items.roll_loot_table(table, held, this, location, luck, &mut random),
                 }
             };
             self.common.world.random = random;
