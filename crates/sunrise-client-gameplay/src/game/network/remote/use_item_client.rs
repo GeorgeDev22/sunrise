@@ -223,8 +223,7 @@ impl crate::game::ClientGame<'_> {
         if self.with_hand(lp, hand, |g, lp| g.use_finds_no_target(lp, &held)) {
             return false;
         }
-        // EnderEyeItem.use PASSes while its own ray (getPlayerPOVHitResult, no fluids) meets an
-        // end portal frame: nothing starts, and the other hand gets its turn.
+        // EnderEyeItem.use PASSes while its POV ray meets an end portal frame, letting the other hand run.
         if &*held.item == "minecraft:ender_eye" && self.aims_at_end_portal_frame(lp) {
             return false;
         }

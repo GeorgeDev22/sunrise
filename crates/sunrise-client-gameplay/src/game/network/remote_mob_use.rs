@@ -187,17 +187,14 @@ impl ClientGame<'_> {
         hand: Hand,
         act: bool,
     ) -> Option<MobInteraction> {
-        let Some((m, synced)) = lp
+        let (m, synced) = lp
             .common
             .lv
             .bodies
             .mobs
             .get(key)
             .zip(mob_synced_ref(&self.client.replica_store, key))
-            .filter(|(_, synced)| synced.alive())
-        else {
-            return None;
-        };
+            .filter(|(_, synced)| synced.alive())?;
         let mut explicit = None;
         let (age_locked, health) = (synced.age_locked(), synced.health());
         let sheared = synced.species().and_then(|s| s.sheared()) == Some(true);
@@ -348,8 +345,7 @@ impl ClientGame<'_> {
             Species::SulfurCube => {
                 let swallowable = self.sulfur_cube_swallowable(item);
                 if baby {
-                    self.sulfur_cube_food(item)
-                        && sunrise_sim::mobs::ai::can_age_up(m, synced.read())
+                    self.sulfur_cube_food(item) && sunrise_sim::mobs::ai::can_age_up(m, synced)
                 } else if sunrise_sim::mobs::sulfur_cube::primed(m) {
                     false
                 } else if sunrise_sim::mobs::sulfur_cube::archetype(m)
@@ -365,8 +361,7 @@ impl ClientGame<'_> {
                         },
                     ));
                     true
-                } else if item == "minecraft:shears"
-                    && sunrise_sim::mobs::sulfur_cube::has_body(m)
+                } else if item == "minecraft:shears" && sunrise_sim::mobs::sulfur_cube::has_body(m)
                 {
                     explicit = Some(MobInteraction::Explicit(
                         mod_api::InteractionResult::Success,
@@ -456,12 +451,7 @@ impl ClientGame<'_> {
             )
             && mob_slot_item(m, slot).is_none()
     }
-    fn equips_on_interact(
-        &self,
-        lp: &crate::game::ClientTurn,
-        key: EntityKey,
-        hand: Hand,
-    ) -> bool {
+    fn equips_on_interact(&self, lp: &crate::game::ClientTurn, key: EntityKey, hand: Hand) -> bool {
         let Some((m, synced)) = lp
             .common
             .lv
