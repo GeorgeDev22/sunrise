@@ -409,7 +409,7 @@ def main():
     args = parser.parse_args()
     try:
         results = replay(args.vanilla, args.scenarios, args.bin, args.out, args.phase)
-    except ws.Failed as e:
+    except (ws.Failed, wire_manifest.ManifestError) as e:
         sys.exit(f'FAIL: {e}')
     print(f'\nreplayed vanilla server stream, vanilla vs Sunrise; captures in {args.out}')
     for name, problems in results:

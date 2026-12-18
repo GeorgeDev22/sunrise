@@ -1262,7 +1262,7 @@ SCENARIOS = {
         setup=[f'item replace entity {PLAYER} weapon.mainhand with minecraft:water_bucket'],
         ticks=70, anchor='accept_teleportation',
         steps={0: [f'command tp @s 0.5 {FLOOR + 11} 0.5 0 90', 'look 0 90'],
-               15: ['mouse right click'], 16: ['mouse right click'], 40: ['mouse right click']},
+               16: ['mouse right click'], 40: ['mouse right click']},
         expect=[('use_item_on', 'c2s', {})]),
     # Instant mining: Haste II and an Efficiency V pickaxe on a row of stone, walking along it.
     'instant_mine': dict(

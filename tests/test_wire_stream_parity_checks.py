@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
+import types
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import test_wire_stream_parity as harness, wire_manifest  # noqa: E402
+from tools import test_wire_stream_parity as harness, wire_manifest, wire_replay  # noqa: E402
 
 UUID = 'aa' * 16
 PUSH = ('s2c', 'resource_pack_push', UUID, None)
@@ -251,6 +253,19 @@ class CaptureValidatorTest(unittest.TestCase):
         result = harness.compare(captures, ['tnt_minecart'], False, None, m)
         self.assertTrue(result[0][1])
         self.assertIn('never sent/received s2c explode', result[0][1][0])
+
+
+class ReplayLifecycleTest(unittest.TestCase):
+    def test_closing_a_replay_before_the_client_connects_cancels_and_closes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'sunrise.jsonl'
+            replay = wire_replay.Replay(types.SimpleNamespace(steps=[]), str(capture))
+            replay.start()
+            started = time.time()
+            replay.close(timeout=5)
+            self.assertFalse(replay.is_alive())
+            self.assertLess(time.time() - started, 5)
+            self.assertFalse(capture.exists())
 
 
 if __name__ == '__main__':
