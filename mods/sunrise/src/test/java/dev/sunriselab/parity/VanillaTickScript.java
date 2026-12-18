@@ -118,6 +118,7 @@ public final class VanillaTickScript {
                 String[] words = line.trim().split("\\s+", 2);
                 switch (words[0]) {
                     case "run" -> pending = load(Path.of(words[1]));
+                    case "quit" -> mc.execute(mc::stop);
                     case "where" -> mc.execute(() -> System.out.println(TAG + "at " + mc.player.getX() + " "
                             + mc.player.getY() + " " + mc.player.getZ() + " " + mc.player.getYRot() + " "
                             + mc.player.getXRot()));

@@ -2424,7 +2424,8 @@ class VanillaClient:
         # whoever is at the computer; VanillaTickScript keeps their input out once it runs.
         env = dict(screen_env(vanilla_client.environment()), SDL_WINDOW_ACTIVATE_WHEN_SHOWN='0')
         self.process = vanilla_client.spawn(command, args.game_dir, env)
-        threading.Thread(target=self.pump, daemon=True).start()
+        self.reader = threading.Thread(target=self.pump, daemon=True)
+        self.reader.start()
 
     def pump(self):
         for line in self.process.stdout:
@@ -2445,11 +2446,18 @@ class VanillaClient:
             time.sleep(0.2)
 
     def close(self):
-        self.process.terminate()
+        if self.process.poll() is None:
+            try:
+                self.process.stdin.write('quit\n')
+                self.process.stdin.flush()
+            except BrokenPipeError:
+                pass
         try:
             self.process.wait(20)
         except subprocess.TimeoutExpired:
             self.process.kill()
+            self.process.wait()
+        self.reader.join()
         self.log.close()
 
 
