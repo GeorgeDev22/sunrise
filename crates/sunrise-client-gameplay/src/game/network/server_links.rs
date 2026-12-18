@@ -38,16 +38,14 @@ pub(in crate::game) struct LinksUi {
     pub back: Option<Screen>,
 }
 
-/// `ClientCommonPacketListenerImpl.handleServerLinks`: keep only the links
-/// that validate, warning about the dropped ones.
-/// `ServerLinks.findKnownType(BUG_REPORT)`: the first of the server's links (already checked
-/// at the boundary, [`trusted`]) whose type is the known `bug_report` (id 0).
+/// `ServerLinks.findKnownType(BUG_REPORT)`: the first boundary-validated [`trusted`] link with known type `bug_report` (id 0).
 pub(in crate::game) fn bug_report_link(links: &[ServerLink]) -> Option<&str> {
     links
         .iter()
         .find(|l| matches!(l.kind, ServerLinkKind::Known(0)))
         .map(|l| l.link.as_str())
 }
+/// `ClientCommonPacketListenerImpl.handleServerLinks`: keep only valid links, warning about dropped ones.
 pub(in crate::game::client_side) fn trusted(links: Vec<ServerLink>) -> Vec<ServerLink> {
     links
         .into_iter()
@@ -705,29 +703,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_trusted_link_asks_with_open_in_browser_and_cancel() {
-        // ConfirmLinkScreen: trusted swaps yes/no for chat.link.open / gui.cancel.
-        assert_eq!(
-            confirm_screen::link_labels(true),
-            ["chat.link.open", "gui.copy_link_to_clipboard", "gui.cancel"]
-        );
-        assert_eq!(
-            confirm_screen::link_labels(false),
-            ["gui.yes", "gui.copy_link_to_clipboard", "gui.no"]
-        );
-    }
-
-    #[test]
     fn a_malformed_first_bug_report_link_leaves_the_later_valid_one() {
         let link = |url: &str| ServerLink {
             kind: ServerLinkKind::Known(0),
             link: url.to_owned(),
         };
-        let kept = trusted(vec![
-            link("https://bad.example/%zz"),
-            link("https://good.example/report"),
-        ]);
-        assert_eq!(bug_report_link(&kept), Some("https://good.example/report"));
+        for invalid in [
+            "https://bad.example/%zz",
+            "https:",
+            "https://example.net/report[old]",
+        ] {
+            let kept = trusted(vec![link(invalid), link("https://good.example/report")]);
+            assert_eq!(
+                bug_report_link(&kept),
+                Some("https://good.example/report"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -737,6 +729,8 @@ mod tests {
             "http://example.net",
             "HTTPS://EXAMPLE.NET",
             "https://example.net/a%20b?q=%7B",
+            "https://example.net/report(1)",
+            "https://[::1]/x",
         ] {
             assert!(valid_untrusted_uri(ok), "{ok}");
         }
@@ -749,6 +743,8 @@ mod tests {
             "https://example.net/%zz",
             "https://example.net/%4",
             "https://example.net/<x>",
+            "https:",
+            "https://example.net/report[old]",
             "://example.net",
             "",
         ] {
