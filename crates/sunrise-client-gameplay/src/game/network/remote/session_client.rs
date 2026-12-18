@@ -212,8 +212,7 @@ impl crate::game::ClientGame<'_> {
             self.capture(lp, false);
             return Ok(());
         }
-        // createDisconnectScreen: restore the parent ConnectScreen/RealmsConnect received; a
-        // world's own server or a programmatic join falls back to the title or a fresh list.
+        // createDisconnectScreen restores the ConnectScreen/RealmsConnect parent; fallbacks use the title or a fresh list.
         let parent = self.client.connection_parent.clone().unwrap_or_else(|| {
             if realm {
                 ParentScreen::Realms(std::sync::Arc::new(
@@ -839,8 +838,7 @@ impl crate::game::ClientGame<'_> {
             local,
             list_name,
         } = opening;
-        // The connection's initiating parent (`ConnectScreen`/`RealmsConnect`) is kept with the
-        // session so a transfer and the Disconnected screen restore the same screen.
+        // Keep the initiating ConnectScreen/RealmsConnect parent across transfers and the Disconnected screen.
         self.client.connection_parent = parent;
         self.reset_client_item_use(lp);
         self.client.realm_session = realm;
@@ -974,9 +972,7 @@ impl crate::game::ClientGame<'_> {
         self.connection_starts(&opening.session.address, &opening.session.name, lan);
         self.install_remote_session(lp, opening, lan, realm, parent)
     }
-    /// `ClientCommonPacketListenerImpl.createDisconnectionInfo` (and `onPacketError`): a
-    /// configuration or play connection that failed with `fault` keeps its report and the
-    /// server's bug report link.
+    /// `ClientCommonPacketListenerImpl.createDisconnectionInfo` / `onPacketError`: a fault keeps its report and server bug link.
     pub(in crate::game) fn disconnection_info(
         &self,
         reason: Text,
@@ -999,8 +995,7 @@ impl crate::game::ClientGame<'_> {
                         ],
                     ));
                 }
-                // fillListenerSpecificCrashDetails: Server type is the ServerData's (none for a
-                // world's own server), and a brand the server never sent is Java's null.
+                // fillListenerSpecificCrashDetails: Server type comes from ServerData (none for a world), and an absent brand is Java null.
                 let server_type = if self.client.integrated.is_some() {
                     "<none>"
                 } else if self.client.realm_session {
@@ -1046,8 +1041,7 @@ impl crate::game::ClientGame<'_> {
     ) -> Result<()> {
         self.leave_server_with(lp, reason.map(DisconnectionDetails::new))
     }
-    /// [`Self::leave_server`] with the whole `DisconnectionDetails`: a failed connection's
-    /// report and the server's bug report link go to the Disconnected screen's buttons.
+    /// [`Self::leave_server`] with the full `DisconnectionDetails` for the failed connection's report and link buttons.
     pub(in crate::game) fn leave_server_with(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -1482,9 +1476,7 @@ use sunrise_gameplay_common::game::entity_initialization_common::EntityInitializ
 
 use sunrise_gameplay_common::game::native_hooks::build_creative_mode_tab_contents::GameHooks as _;
 
-/// `createDisconnectionInfo`'s three parts: the reason, the report `storeDisconnectionReport` saves
-/// in `game_dir`'s `debug/`, and `findKnownType(BUG_REPORT)` of the server's links. A report that
-/// could not be saved leaves only its own button out.
+/// `createDisconnectionInfo`: the reason, the `storeDisconnectionReport` report in `game_dir/debug`, and the first bug link; a failed save drops only its button.
 #[cfg(feature = "client")]
 fn disconnection_details(
     game_dir: Option<&std::path::Path>,
@@ -1496,20 +1488,13 @@ fn disconnection_details(
     let bug_report_link = crate::game::server_links::bug_report_link(links);
     DisconnectionDetails {
         reason,
-        report: game_dir.and_then(|dir| {
-            store_disconnection_report(
-                dir,
-                fault,
-                categories,
-                bug_report_link,
-            )
-        }),
+        report: game_dir
+            .and_then(|dir| store_disconnection_report(dir, fault, categories, bug_report_link)),
         bug_report_link: bug_report_link.map(str::to_owned),
     }
 }
 
-/// `ClientCommonPacketListenerImpl.storeDisconnectionReport`: a network protocol error report in
-/// `game_dir`'s `debug/`, naming the server's bug report link when it sent one.
+/// `ClientCommonPacketListenerImpl.storeDisconnectionReport`: the protocol error report in `game_dir/debug`, naming the server bug link when sent.
 #[cfg(feature = "client")]
 fn store_disconnection_report(
     game_dir: &std::path::Path,
@@ -1642,5 +1627,13 @@ mod disconnection_tests {
             details.bug_report_link.as_deref(),
             Some("https://example.net/bugs")
         );
+    }
+}
+
+#[cfg(all(feature = "client", any(test, feature = "test-support")))]
+impl crate::game::ClientGame<'_> {
+    #[doc(hidden)]
+    pub fn connection_parent_for_test(&self) -> Option<ParentScreen> {
+        self.client.connection_parent.clone()
     }
 }

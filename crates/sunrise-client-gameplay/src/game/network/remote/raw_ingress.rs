@@ -16,8 +16,7 @@ pub(in crate::game) fn local_transfer_notice() -> Event {
     }
 }
 
-/// `ClientCommonPacketListenerImpl.onPacketError`: `disconnect.packetError`, with the handler's
-/// error and packet kept for the disconnect report.
+/// `ClientCommonPacketListenerImpl.onPacketError`: `disconnect.packetError` with the handler's error and packet for the report.
 pub(in crate::game) fn packet_error_notice(fault: DisconnectFault) -> Event {
     Event::Disconnected {
         reason: sunrise_game_data::lang::get("disconnect.packetError"),

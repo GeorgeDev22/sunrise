@@ -44,8 +44,7 @@ pub struct Inner {
     retired: AtomicBool,
     terminal: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
-    /// The first error a write failed with while the connection was still open
-    /// (`Connection.exceptionCaught` on the write side); a close this side asked for leaves it unset.
+    /// The first error a write failed with while the connection was still open; a local close leaves it unset.
     failure: Arc<std::sync::OnceLock<Error>>,
     phase: Mutex<(u64, Phase)>,
 }

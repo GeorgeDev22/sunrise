@@ -150,19 +150,16 @@ pub enum Screen {
         retry: Option<String>,
         /// Wrapped reason lines, set by the last draw; the buttons sit below them.
         lines: std::cell::Cell<usize>,
-        /// `DisconnectionDetails.report`: the disconnect report the connection's failure
-        /// wrote; Open Report Directory opens its folder.
+        /// `DisconnectionDetails.report`: the saved report whose folder Open Report Directory opens.
         report: Option<PathBuf>,
-        /// `DisconnectionDetails.bugReportLink`: the server's bug report link; Report to
-        /// Server asks before opening it.
+        /// `DisconnectionDetails.bugReportLink`: the server's bug link Report to Server confirms.
         bug_report_link: Option<String>,
         /// `createDisconnectScreen`'s parent `Screen`, restored by the last button.
         parent: ParentScreen,
         /// The last button's label and multiplayer allowance.
         back: Back,
     },
-    /// `ConfirmLinkScreen.confirmLink(parent, uri, false)`: Report to Server's question
-    /// about the server's link, over the Disconnected screen it returns to.
+    /// `ConfirmLinkScreen.confirmLink(parent, uri, false)`: Report to Server's question over Disconnected.
     ConfirmLink {
         url: String,
         parent: Box<Screen>,
@@ -236,17 +233,14 @@ impl PartialEq for ParentScreen {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Title, Self::Title) => true,
-            (Self::Multiplayer(a), Self::Multiplayer(b)) => {
-                Arc::ptr_eq(a, b) || a.id() == b.id()
-            }
+            (Self::Multiplayer(a), Self::Multiplayer(b)) => Arc::ptr_eq(a, b) || a.id() == b.id(),
             (Self::Realms(a), Self::Realms(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
 
-/// `DisconnectionDetails`: why a connection ended, with the report its failure wrote and the
-/// server's bug report link when there are any.
+/// `DisconnectionDetails`: the reason with the failure report and server bug link.
 #[derive(Clone, Debug)]
 pub struct DisconnectionDetails {
     pub reason: Text,
@@ -264,19 +258,16 @@ impl DisconnectionDetails {
     }
 }
 
-/// Where the Disconnected screen's last button goes and what it says (`createDisconnectScreen`'s
-/// callback and button text, `DisconnectedScreen.init`'s `allowsMultiplayer` check).
+/// Where Disconnected's last button goes and its label (`createDisconnectScreen`, `DisconnectedScreen.init` `allowsMultiplayer`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Back {
     /// A server's `ServerData`: `JoinMultiplayerScreen`, "Back to Server List".
     List,
-    /// A world's own server has no `ServerData`: the title, still labelled "Back to Server List"
-    /// (`gui.toMenu`), as vanilla's is.
+    /// A world's own server (no `ServerData`): the title, still labelled "Back to Server List" (`gui.toMenu`).
     Title,
     /// A Realm: the Realms screen, labelled "Back" (`CommonComponents.GUI_BACK`).
     Realms,
-    /// An account that may not play multiplayer: "Back to Title Screen" (`gui.toTitle`), to a new
-    /// title screen.
+    /// No multiplayer: "Back to Title Screen" (`gui.toTitle`) to a new title.
     NoMultiplayer,
 }
 impl Back {
@@ -930,8 +921,7 @@ impl Screen {
                 back,
                 ..
             } => {
-                // DisconnectedScreen.init: Report to Server for a bug report link, Open
-                // Report Directory for a report, then the way back; 24 apart.
+                // DisconnectedScreen.init: Report to Server, Open Report Directory, then Back, 24 apart.
                 let details =
                     usize::from(bug_report_link.is_some()) + usize::from(report.is_some());
                 let mut y = disconnected_layout(h, lines.get(), retry.is_some(), details).buttons;
@@ -1852,8 +1842,7 @@ impl Screen {
                 },
                 Some(57),
             ) => return Outcome::Back,
-            // DisconnectedScreen's back button: `setScreen(parent)` (or a fresh title when the
-            // account may not play multiplayer).
+            // DisconnectedScreen Back: `setScreen(parent)`, or a fresh title without multiplayer.
             (
                 Self::Disconnected {
                     back: Back::Title | Back::NoMultiplayer,
@@ -1906,8 +1895,7 @@ impl Screen {
                     log::warn!("could not open {}: {e}", dir.display());
                 }
             }
-            // ConfirmLinkScreen's callback: yes opens the link, copy copies it and answers
-            // no; each returns to the screen that asked.
+            // ConfirmLinkScreen: yes opens the link, copy copies it, no/cancel returns to the asking screen.
             (Self::ConfirmLink { url, parent, .. }, Some(id @ 63..=65)) => {
                 return match id {
                     63 => Outcome::OpenUri(url.clone(), parent.clone()),
@@ -2321,10 +2309,7 @@ struct DisconnectedLayout {
     retry: f32,
     buttons: f32,
 }
-/// `DisconnectedScreen.init`: a vertical layout centred on the screen. The
-/// title and message cells pad 10 on each side, the buttons 2; the message
-/// is `lines` rows of 9, so the buttons always sit below it. `details`: the
-/// Report to Server and Open Report Directory buttons above the way back.
+/// `DisconnectedScreen.init`: centred title, message of `lines` 9px rows, then Retry, `details` buttons and Back.
 fn disconnected_layout(h: f32, lines: usize, retry: bool, details: usize) -> DisconnectedLayout {
     let message_h = lines as f32 * 9.0 + 20.0;
     let retry_h = if retry { 13.0 } else { 0.0 };
@@ -2639,9 +2624,7 @@ mod tests {
 
     #[test]
     fn disconnection_details_add_vanillas_buttons_and_report_asks_before_the_link() {
-        // DisconnectedScreen.init at 427x253 with a one-line reason: a 29-pixel title cell
-        // and message cell, then Report to Server, Open Report Directory and Back to Server
-        // List, each 20 high with 2 above and below, the column centred.
+        // DisconnectedScreen.init at 427x253 with a one-line reason: Report to Server, Open Report Directory, Back, centred.
         let saves = Path::new("unused-saves");
         let mut lost = Screen::disconnected(
             DisconnectionDetails {
@@ -2662,8 +2645,7 @@ mod tests {
             rows,
             [(113.0, 121.0, 61), (113.0, 145.0, 62), (113.0, 169.0, 54)]
         );
-        // Report to Server: ConfirmLinkScreen over the Disconnected screen; its yes opens
-        // the link and goes back to the screen that asked.
+        // Report to Server: ConfirmLinkScreen over Disconnected; yes opens the link and returns to the asking screen.
         let Outcome::Open(confirm) = lost.click(Some(61), 0.0, 0.0, (427.0, 253.0), saves) else {
             panic!("Report to Server opens ConfirmLinkScreen");
         };
@@ -2718,7 +2700,7 @@ mod tests {
             lost(realms()).click(Some(54), 0.0, 0.0, size, saves),
             Outcome::Parent(ParentScreen::Realms(_))
         ));
-        let no_multiplayer = Screen::Disconnected {
+        let mut no_multiplayer = Screen::Disconnected {
             reason: Text::empty(),
             retry: None,
             lines: std::cell::Cell::new(1),
@@ -2731,8 +2713,7 @@ mod tests {
             no_multiplayer.click(Some(54), 0.0, 0.0, size, saves),
             Outcome::Back
         ));
-        // createDisconnectScreen's button text: a server's says "Back to Server List", a
-        // Realm says "Back", and without multiplayer it is "Back to Title Screen".
+        // createDisconnectScreen labels: server list `gui.toMenu`, Realm `gui.back`, no multiplayer `gui.toTitle`.
         let label = |screen: Screen| {
             screen
                 .buttons(size.0, size.1)

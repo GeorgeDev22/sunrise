@@ -148,8 +148,7 @@ pub struct Report {
     pub side: &'static str,
     pub details: Vec<(String, String)>,
     pub log: Vec<String>,
-    /// `CrashReport.addCategory`'s sections between the head and the system details, each a
-    /// title and its details (a disconnect report's `Connection`).
+    /// `CrashReport.addCategory`'s sections between head and system details, each title and details.
     pub categories: Vec<(String, Vec<(String, String)>)>,
 }
 
@@ -168,8 +167,7 @@ impl Report {
         self.text_as(&CRASH, &[])
     }
 
-    /// The report's text as `kind` (`CrashReport.getFriendlyReport(reportType, extraComments)`):
-    /// each extra comment is a `// ` line under the picked one.
+    /// The report text as `kind` (`CrashReport.getFriendlyReport(reportType, extraComments)`), with extra `// ` comments after the picked one.
     pub fn text_as(&self, kind: &Kind, extra_comments: &[String]) -> String {
         // ReportType.getErrorComment, with its fallback when there is nothing to pick.
         let comments = kind.comments;
@@ -223,8 +221,7 @@ impl Report {
         out
     }
 
-    /// `CrashReport.saveToFile(file, kind, extraComments)`: the report as `kind` at `file`,
-    /// its folder made first.
+    /// `CrashReport.saveToFile(file, kind, extraComments)`: the report as `kind` at `file`, making its folder first.
     pub fn save_as(
         &self,
         file: &Path,
@@ -1010,10 +1007,7 @@ impl std::fmt::Display for DebugCrash {
 
 impl std::error::Error for DebugCrash {}
 
-/// `CrashReport.forThrowable(cause, "Packet handling error")` with `PacketListener.fillCrashReport`'s
-/// categories (`Connection`, and `Custom Server Details` when the server sent any): the report
-/// `ClientCommonPacketListenerImpl.storeDisconnectionReport` saves when a connection fails. Only
-/// the connection and the machine: no log lines and no mods' sections.
+/// `CrashReport.forThrowable(cause, "Packet handling error")` with listener categories (`Connection`, plus `Custom Server Details`): no log lines or mods' sections.
 pub fn packet_error_report(
     side: &'static str,
     error: String,
@@ -1533,8 +1527,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_disconnect_report_reads_like_vanillas_network_protocol_error_report() {
-        // ReportType.appendHeader: its own header, the picked comment, then each extra
-        // comment, a blank line, and the time.
+        // ReportType.appendHeader: its header, picked comment, extra comments, blank line and time.
         let text = report().text_as(
             &NETWORK_PROTOCOL_ERROR,
             &["Server bug reporting link: https://example.net/bugs".into()],

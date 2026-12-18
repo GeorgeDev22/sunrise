@@ -211,8 +211,7 @@ impl crate::game::ClientGame<'_> {
             _ => Text::literal(reason),
         };
         if after_login {
-            // ClientCommonPacketListenerImpl.createDisconnectionInfo / onPacketError: a failure
-            // keeps its report and the server's bug report link; the login listener keeps none.
+            // ClientCommonPacketListenerImpl.createDisconnectionInfo / onPacketError: common-listener failures keep a report and bug link; login keeps none.
             let details = match fault {
                 Some(fault) => self.disconnection_info(screen_reason, &fault),
                 None => sunrise_client::multiplayer::DisconnectionDetails::new(screen_reason),

@@ -8,7 +8,17 @@ impl crate::game::ClientGame<'_> {
         pipe: sunrise_protocol::connection::Pipe,
         name: &str,
     ) -> Result<()> {
-        self.join_server(lp, "local", name, Some(pipe), None, false, false, None, None)
+        self.join_server(
+            lp,
+            "local",
+            name,
+            Some(pipe),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
     }
     pub(in crate::game) fn join_server(
         &mut self,
@@ -27,6 +37,8 @@ impl crate::game::ClientGame<'_> {
                 sunrise_game_data::lang::get("sunrise.developer_offline.single_player").into(),
             );
         }
-        self.connect_remote_session(lp, address, name, local, cookies, lan, realm, list_name, parent)
+        self.connect_remote_session(
+            lp, address, name, local, cookies, lan, realm, list_name, parent,
+        )
     }
 }

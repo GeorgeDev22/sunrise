@@ -74,11 +74,11 @@ impl ConfigurationTask {
                 Action::UpdateTags(p) => p.owned_heap_bytes(),
                 Action::ShowDialog(p) => p.owned_heap_bytes(),
                 Action::PostEffects(r) => r
-                .text
-                .capacity()
-                .saturating_add(r.key.owned_heap_bytes())
-                .saturating_add(r.fault.owned_heap_bytes()),
-        }
+                    .text
+                    .capacity()
+                    .saturating_add(r.key.owned_heap_bytes())
+                    .saturating_add(r.fault.owned_heap_bytes()),
+            }
     }
 
     pub fn handle(self) -> Option<Event> {
@@ -198,8 +198,7 @@ pub struct FinishConfiguration {
     >,
 }
 
-/// Why finishing configuration stopped: a refusal with its reason, or the ACK's own transport error,
-/// which the reader classifies like any other connection failure.
+/// Why configuration stopped: a local refusal (reason only) or the FinishConfiguration ACK's transport error.
 pub(super) enum FinishFailure {
     Reason(Reason),
     Transport(sunrise_protocol::Error),

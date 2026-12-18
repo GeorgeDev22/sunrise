@@ -1,6 +1,8 @@
 //! PacketBundlePacker assembles on receive; ClientPacketListener handles the
 //! completed bundle in one ordinary main-thread task.
-use super::{Cookie, DisconnectFault, Event, IncomingPacket, PlayIo, PlayIoAction, Reason, brand_event};
+use super::{
+    Cookie, DisconnectFault, Event, IncomingPacket, PlayIo, PlayIoAction, Reason, brand_event,
+};
 use std::sync::Arc;
 use sunrise_protocol::{
     attachment_sync,

@@ -100,9 +100,7 @@ packet!(
     /// Links the pause menu's "Server Links..." screen lists.
     ServerLinks { links: Vec<ServerLink> => List<ServerLink> }
 );
-/// `ClientboundCustomReportDetailsPacket.details`' codec: `ByteBufCodecs.map(HashMap::new,
-/// stringUtf8(128), stringUtf8(4096), 32)`: each key once, in the order the server first wrote it,
-/// with the last value written (`Map.put`).
+/// `ClientboundCustomReportDetailsPacket.details` codec: `ByteBufCodecs.map` (128/4096, 32), last value per key in first-write order.
 pub struct ReportDetailMap;
 impl Codec<Vec<(String, String)>> for ReportDetailMap {
     fn read(r: &mut Reader) -> Result<Vec<(String, String)>> {
@@ -126,8 +124,7 @@ impl Codec<Vec<(String, String)>> for ReportDetailMap {
     }
 }
 packet!(
-    /// ClientboundCustomReportDetailsPacket (a common packet: configuration and play): what the
-    /// server adds to the client's crash and disconnect reports as "Custom Server Details".
+    /// ClientboundCustomReportDetailsPacket (common packet): entries for the report's "Custom Server Details".
     CustomReportDetails { details: Vec<(String, String)> => ReportDetailMap }
 );
 packet!(

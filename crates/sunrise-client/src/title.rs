@@ -703,6 +703,7 @@ impl Title {
     pub fn activate_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.mode_activation = self.mode_activation.wrapping_add(1);
+        self.focused_button = None;
         self.last_world_click = None;
         self.refresh_create_result_folder();
     }
@@ -3609,7 +3610,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 self.set_mode(parent.into_mode());
                 Action::None
             }
-            crate::multiplayer::Outcome::None | crate::multiplayer::Outcome::Open(_) => Action::None,
+            crate::multiplayer::Outcome::None | crate::multiplayer::Outcome::Open(_) => {
+                Action::None
+            }
         }
     }
     pub(crate) fn multiplayer_click(

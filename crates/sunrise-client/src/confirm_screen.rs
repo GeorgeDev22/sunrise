@@ -206,16 +206,12 @@ impl Choice {
     }
 }
 
-/// A confirm screen's laid-out text (title, message, extra warning lines) and
-/// button corners; the whole column centred (ConfirmScreen.init).
+/// A confirm screen's laid-out text and button corners, column centred (ConfirmScreen.init).
 pub struct Layout {
     pub lines: Vec<(Text, f32, f32)>,
     pub buttons: Vec<(f32, f32)>,
 }
-/// `ConfirmScreen.init`: title, message wrapped to `width - 50` (15 rows at
-/// most), the extra lines, then a button row `spacing` 4 with `paddingTop` 16.
-/// `FrameLayout.centerInRectangle` centres the column; each cell is then centred
-/// in the column's width, and the message's lines in the message widget's.
+/// `ConfirmScreen.init`: title, message wrapped to `width - 50`, extra lines, then a 16-padded button row centred as a column and cells.
 pub fn layout(
     font: &Font,
     (w, h): (f32, f32),
@@ -274,9 +270,7 @@ pub fn layout(
         .collect();
     Layout { lines, buttons }
 }
-/// `ConfirmLinkScreen`: `chat.link.confirm` (`confirmTrusted` when trusted),
-/// the link as the message, and for an untrusted link `chat.link.warning`
-/// in its red (0xFFCCCC); yes, copy and no are 100 wide.
+/// `ConfirmLinkScreen`: confirm title, link message, red warning when untrusted, and 100-wide yes/copy/no.
 pub fn link_layout(font: &Font, size: (f32, f32), url: &str, trusted: bool) -> Layout {
     let warning = [Text::translate("chat.link.warning", &[]).with_color(0xFFCCCC)];
     layout(
@@ -295,13 +289,12 @@ pub fn link_layout(font: &Font, size: (f32, f32), url: &str, trusted: bool) -> L
         &[100.0; 3],
     )
 }
-/// `ConfirmLinkScreen`'s yes, copy and no labels: Open in Browser and Cancel
-/// when trusted.
+/// `ConfirmLinkScreen`'s yes, copy and no labels: Open in Browser and Cancel when trusted.
 pub fn link_labels(trusted: bool) -> [&'static str; 3] {
     if trusted {
-        ["chat.link.open", "gui.copy_link_to_clipboard", "gui.cancel"]
+        ["chat.link.open", "chat.copy", "gui.cancel"]
     } else {
-        ["gui.yes", "gui.copy_link_to_clipboard", "gui.no"]
+        ["gui.yes", "chat.copy", "gui.no"]
     }
 }
 
@@ -397,11 +390,8 @@ mod tests {
         // ConfirmLinkScreen: trusted swaps yes/no for chat.link.open / gui.cancel.
         assert_eq!(
             link_labels(true),
-            ["chat.link.open", "gui.copy_link_to_clipboard", "gui.cancel"]
+            ["chat.link.open", "chat.copy", "gui.cancel"]
         );
-        assert_eq!(
-            link_labels(false),
-            ["gui.yes", "gui.copy_link_to_clipboard", "gui.no"]
-        );
+        assert_eq!(link_labels(false), ["gui.yes", "chat.copy", "gui.no"]);
     }
 }

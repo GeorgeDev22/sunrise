@@ -133,9 +133,9 @@ impl crate::game::ClientGame<'_> {
         }
         self.common.join_world_rest()?;
         self.client_logging_out(lp);
-        if let Err(error) =
-            self.join_server(lp, address, name, None, cookies, lan, realm, list_name, parent)
-        {
+        if let Err(error) = self.join_server(
+            lp, address, name, None, cookies, lan, realm, list_name, parent,
+        ) {
             log::warn!("Sunrise: could not join server: {error}");
             let skip = self.client.settings.file.bool("skipMultiplayerWarning");
             match &mut self.client.title.0 {
