@@ -348,8 +348,7 @@ impl ClientGame<'_> {
             Species::SulfurCube => {
                 let swallowable = self.sulfur_cube_swallowable(item);
                 if baby {
-                    self.sulfur_cube_food(item)
-                        && sunrise_sim::mobs::ai::can_age_up(m, synced.read())
+                    self.sulfur_cube_food(item) && sunrise_sim::mobs::ai::can_age_up(m, synced)
                 } else if sunrise_sim::mobs::sulfur_cube::primed(m) {
                     false
                 } else if sunrise_sim::mobs::sulfur_cube::archetype(m)
@@ -365,8 +364,7 @@ impl ClientGame<'_> {
                         },
                     ));
                     true
-                } else if item == "minecraft:shears"
-                    && sunrise_sim::mobs::sulfur_cube::has_body(m)
+                } else if item == "minecraft:shears" && sunrise_sim::mobs::sulfur_cube::has_body(m)
                 {
                     explicit = Some(MobInteraction::Explicit(
                         mod_api::InteractionResult::Success,
@@ -456,12 +454,7 @@ impl ClientGame<'_> {
             )
             && mob_slot_item(m, slot).is_none()
     }
-    fn equips_on_interact(
-        &self,
-        lp: &crate::game::ClientTurn,
-        key: EntityKey,
-        hand: Hand,
-    ) -> bool {
+    fn equips_on_interact(&self, lp: &crate::game::ClientTurn, key: EntityKey, hand: Hand) -> bool {
         let Some((m, synced)) = lp
             .common
             .lv

@@ -1125,11 +1125,7 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
         let Some(kind) = CartKind::from_id(item) else {
             return MinecartUse::NotMinecart;
         };
-        let clicked = lp
-            .common
-            .lv
-            .world
-            .block(pos[0], pos[1], pos[2]);
+        let clicked = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if !self.tagged_rail(clicked) {
             return MinecartUse::Fail;
         }
@@ -1145,9 +1141,7 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
         let (position, yaw, pitch) = if self.minecart_improvements() {
             let selected = self.rail_block(lp, initial, true);
             match self.rail(lp, None, selected[0], selected[1], selected[2]) {
-                Some(rail) => {
-                    adjust_to_rails(initial, Vec3::ZERO, false, selected, rail.shape)
-                }
+                Some(rail) => adjust_to_rails(initial, Vec3::ZERO, false, selected, rail.shape),
                 None => (initial, 0.0, 0.0),
             }
         } else {
@@ -1155,19 +1149,13 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
         };
         if self.minecart_improvements() {
             let bounds = Minecart::new(kind, initial).bounds_at(position);
-            let overlaps = lp
-                .common
-                .lv
-                .bodies
-                .carts
-                .iter()
-                .any(|(key, cart)| {
-                    lp.common
-                        .lv
-                        .store
-                        .base(key)
-                        .is_some_and(|base| cart.bounds_at(base.position()).intersects(bounds))
-                });
+            let overlaps = lp.common.lv.bodies.carts.iter().any(|(key, cart)| {
+                lp.common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|base| cart.bounds_at(base.position()).intersects(bounds))
+            });
             if overlaps {
                 return MinecartUse::Fail;
             }

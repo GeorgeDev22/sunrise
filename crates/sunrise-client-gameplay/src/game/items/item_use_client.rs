@@ -1,9 +1,9 @@
 use sunrise_core::use_animation::UseAnimation;
-use sunrise_gameplay_common::game::tables::GameItems as _;
 #[cfg(test)]
 use sunrise_gameplay_common::game::item_use_common::ItemUseState;
 use sunrise_gameplay_common::game::item_use_common::hand_of;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_items::items::{ItemInfo, ItemStack};
 
 impl crate::game::ClientGame<'_> {
@@ -104,8 +104,10 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         if current.is_none_or(|stack| stack.is_empty())
-            && let Some(remainder) =
-                sunrise_sim::item_sync::use_remainder(stack_before, self.items().get(&stack_before.item))
+            && let Some(remainder) = sunrise_sim::item_sync::use_remainder(
+                stack_before,
+                self.items().get(&stack_before.item),
+            )
         {
             *self.common.stack_in_mut(&mut lp.common, slot) = Some(remainder);
         }
