@@ -119,8 +119,7 @@ class WireStreamTest(unittest.TestCase):
     def test_a_replay_names_entities_through_the_server_stream_so_a_different_target_differs(self):
         def add(entity):
             return {'conn': 1, 'dir': 's2c', 'state': 'play', 'name': 'add_entity', 'data': (varint(entity) + b'\0').hex()}
-        # Both clients got the same two husks; vanilla hits the first, Sunrise the second. Named per client by first
-        # appearance, both would be e1.
+        # Both clients got the same two husks; vanilla hits the first, Sunrise the second. Named per client by first appearance, both would be e1.
         vanilla = [LOGIN, add(7), add(9), mark(), c2s('attack', varint(7)), TICK_END]
         sunrise = [LOGIN, add(7), add(9), mark(), c2s('attack', varint(9)), TICK_END]
         [v], [h] = wire_stream.scenarios(vanilla, exact=True), wire_stream.scenarios(sunrise, exact=True)
@@ -148,8 +147,7 @@ class WireStreamTest(unittest.TestCase):
                          ['    #0 move_player_rot bytes: vanilla 000000000000000001, Sunrise 800000000000000001'])
 
     def test_a_byte_diagnostic_skips_a_pair_a_short_tick_does_not_hold(self):
-        # A live alignment can pair an answer with one from another tick while the same-tick raw lists differ in
-        # length: the bytes are only printed where both lists hold that pair (the older code indexed past one).
+        # A live alignment can pair an answer with one from another tick while the same-tick raw lists differ in length: the bytes are only printed where both lists hold that pair (the older code indexed past one).
         self.assertEqual(
             wire_stream.field_diff([('pong', {}), ('pong', {})], [('pong', {}), ('pong', {})],
                                    wire=([('pong', 'aa')], [('pong', 'bb'), ('pong', 'cc')])),
@@ -159,7 +157,7 @@ class WireStreamTest(unittest.TestCase):
         command = lambda text: varint(len(text)) + text  # noqa: E731
         self.assertTrue(wire_stream.mark_packet('chat_command', command(b'wire-mark')))
         self.assertTrue(wire_stream.mark_packet('chat_command', command(b'wire-mark 07')))
-        self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-mark x')))
+        self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-mark extra argument')))
         self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-markers')))
         self.assertFalse(wire_stream.mark_packet('chat', command(b'wire-mark') + bytes(17)))
 
@@ -196,6 +194,22 @@ class WireStreamTest(unittest.TestCase):
                     {'scenarios': names, 'uncertain': {'swim': []}}, {'scenarios': names, 'uncertain': {'bow': 'x'}}):
             with self.subTest(record=bad), self.assertRaises(ValueError):
                 wire_stream.timing_doubts(bad, names)
+
+    def test_marks_name_their_scenario_ids_and_bare_marks_have_none(self):
+        def command(text):
+            return c2s('chat_command', varint(len(text)) + text)
+        entries = [LOGIN, command(b'wire-mark water_clutch'), TICK_END, command(b'wire-mark idle'), TICK_END,
+                   command(b'wire-mark'), TICK_END, command(b'wire-mark two words'), TICK_END]
+        self.assertEqual(wire_stream.mark_ids(entries), ['water_clutch', 'idle', None])
+        self.assertEqual(wire_stream.mark_id('wire-mark walk'), 'walk')
+        self.assertIsNone(wire_stream.mark_id('wire-mark '))
+        self.assertIsNone(wire_stream.mark_id('wire-mark two words'))
+
+    def test_first_frame_stays_inside_the_measured_window(self):
+        tick = lambda name: {'packets': [], 'frame': [(name, {})] if name else [], 'misplaced': []}  # noqa: E731
+        run = [tick(None), tick('accept_teleportation'), tick(None)]
+        self.assertEqual(wire_stream.first_frame(run, 'accept_teleportation', 2), 1)
+        self.assertIsNone(wire_stream.first_frame(run, 'accept_teleportation', 0))
 
     def test_compare_reports_the_first_field_that_differs(self):
         tick = lambda y: {'packets': [('move_player_pos', {'x': 0.5, 'y': y})], 'frame': [], 'misplaced': []}  # noqa

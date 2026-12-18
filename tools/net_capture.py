@@ -105,9 +105,7 @@ class Session:
         self._sockets = tuple(sockets)
         self._sock_lock = threading.Lock()
         self._sockets_closed = False
-        # `phase` (seconds): in play, the server's packets reach the client that long after its last tick-end,
-        # mid-way between two of its ticks, so it takes each on its next tick for certain (no packet lands near a
-        # tick boundary, where which tick takes it depends on the client's frame).
+        # `phase` (seconds): in play, the server's packets reach the client that long after its last tick-end, mid-way between two of its ticks, so it takes each on its next tick for certain (no packet lands near a tick boundary, where which tick takes it depends on the client's frame).
         self.phase = None
         self.tick_ends = collections.deque(maxlen=200)
         self.ticked = threading.Condition()
@@ -147,6 +145,8 @@ class Session:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+        with self.ticked:
+            self.ticked.notify_all()
 
     def pipe_done(self, src, dst):
         sockets = self._sockets or (src, dst)
@@ -249,10 +249,7 @@ class Pipe(threading.Thread):
     def __init__(self, session, direction, src, dst):
         super().__init__(daemon=True)
         self.session, self.direction, self.src, self.dst = session, direction, src, dst
-        # WIRE_STREAM_LATENCY: frames go out from a queue at their due time, never before an earlier frame's. A
-        # server packet's line is written there, just before it goes out: the capture stays in time order, a reply
-        # never comes before its input, and a replay walking it hands the packet over on the client tick vanilla
-        # had it.
+        # WIRE_STREAM_LATENCY: frames go out from a queue at their due time, never before an earlier frame's. A server packet's line is written there, just before it goes out: the capture stays in time order, a reply never comes before its input, and a replay walking it hands the packet over on the client tick vanilla had it.
         self.latency = latency_from_env()
         self.queue = queue.Queue() if self.latency else None
         self.last_due = 0.0
@@ -288,18 +285,21 @@ class Pipe(threading.Thread):
             wait = due - time.time()
             if wait > 0:
                 time.sleep(wait)
-            elif line is not None:
-                entry = json.loads(line)
-                entry["t"] = round(time.time() - self.session.start, 4)
-                line = json.dumps(entry) + "\n"
+            # The packet's capture line is stamped with when this attempt actually goes out, not its planned due time: an overslept sender delayed it further, and the replay infers its tick from this.
+            attempt = time.time()
             if line is not None:
+                entry = json.loads(line)
+                entry["t"] = round(attempt - self.session.start, 4)
+                line = json.dumps(entry) + "\n"
                 self.session.write(line)
             try:
                 self.dst.sendall(frame)
             except OSError as e:
                 with self.session.lock:
                     self.session.out.write(json.dumps({"conn": self.session.id, "event": "error",
-                                                       "dir": self.direction, "error": str(e)}) + "\n")
+                                                       "dir": self.direction, "t": round(attempt - self.session.start, 4),
+                                                       "error": str(e)}) + "\n")
+                    self.session.out.flush()
                 return
             if after is not None:
                 after()
@@ -339,8 +339,7 @@ class Pipe(threading.Thread):
                 drop = s.swallow is not None and s.swallow(s, self.direction, state, name, payload)
                 if self.direction == "clientbound":
                     s.hold(arrived)
-                # Under WIRE_STREAM_LATENCY a server packet counts from when it reaches the client, which is what a
-                # replay of the capture delivers it by; a client packet from when the client sent it.
+                # Under WIRE_STREAM_LATENCY a server packet counts from when it reaches the client, which is what a replay of the capture delivers it by; a client packet from when the client sent it.
                 due = self.due()
                 held = due is not None and self.direction == "clientbound" and not drop
                 line = s.record(self.direction, packet_id, payload, at=due if held else None, write=not held)

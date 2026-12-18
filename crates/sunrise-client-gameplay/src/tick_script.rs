@@ -1,12 +1,4 @@
-//! `SUNRISE_TICK_SCRIPT=PATH` (tools/test_wire_stream_parity.py): a server's client plays a tick-indexed
-//! script, the one the vanilla client plays in `VanillaTickScript.java`, so the two clients' serverbound
-//! streams can be compared tick by tick. The harness writes the scenario to PATH (JSON `{"name", "ticks",
-//! "steps": {"TICK": [LINE...]}}`, LINE a sunrise-ctl line: `key w down`, `mouse left click`, `look 90 0`,
-//! or one of the script's own: `click-slot`, `mouse-move`, `menu-button`, `select-trade`, `beacon`,
-//! `open-stats`, `close`), then creates PATH with the extension `go`. From the next client tick the script
-//! plays: its first tick sends `/wire-mark`, which marks it in the capture, then each tick's lines act
-//! before the tick runs, as a player's input in the frame before it; when its ticks have run, the client
-//! writes the scenario's name to PATH with the extension `done`.
+//! `SUNRISE_TICK_SCRIPT=PATH` (tools/test_wire_stream_parity.py): a server's client plays a tick-indexed script, the one the vanilla client plays in `VanillaTickScript.java`, so the two clients' serverbound streams can be compared tick by tick. The harness writes the scenario to PATH (JSON `{"name", "ticks", "steps": {"TICK": [LINE...]}}`, LINE a sunrise-ctl line: `key w down`, `mouse left click`, `look 90 0`, or one of the script's own: `click-slot`, `mouse-move`, `menu-button`, `select-trade`, `beacon`, `open-stats`, `close`), then creates PATH with the extension `go`. From the next client tick the script plays: its first tick sends `/wire-mark`, which marks it in the capture, then each tick's lines act before the tick runs, as a player's input in the frame before it; when its ticks have run, the client writes the scenario's name to PATH with the extension `done`.
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Default)]
@@ -18,6 +10,7 @@ pub struct TickScript {
 
 pub struct Running {
     name: String,
+    id: Option<String>,
     ticks: u32,
     steps: BTreeMap<u32, Vec<String>>, // LOOKUP
     tick: u32,
@@ -44,6 +37,10 @@ impl TickScript {
     }
     pub fn start(&mut self, script: Running) {
         self.running = Some(script);
+    }
+    /// The scenario's stable run id (`/wire-mark ID`), when the script carries one.
+    pub fn id(&self) -> Option<&str> {
+        self.running.as_ref().and_then(|r| r.id.as_deref())
     }
     /// This tick's lines, and the scenario's name once its ticks have run; `None` when nothing plays.
     pub fn advance(&mut self) -> Option<(Vec<String>, Option<String>)> {
@@ -73,6 +70,7 @@ pub fn parse(text: &str) -> Option<Running> {
     }
     Some(Running {
         name: json.get("name")?.as_str()?.to_owned(),
+        id: json.get("id").and_then(|v| v.as_str()).map(str::to_owned),
         ticks: u32::try_from(json.get("ticks")?.as_u64()?).ok()?,
         steps,
         tick: 0,
@@ -81,19 +79,17 @@ pub fn parse(text: &str) -> Option<Running> {
 
 /// A `mouse-move DX DY` line's motion.
 pub fn mouse_move(line: &str) -> Option<(f64, f64)> {
-    let mut words = line.split_whitespace(); // java-string: tick-script command line
+    let mut words = line.split_whitespace();
     if words.next()? != "mouse-move" {
         return None;
     }
     Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
 }
 
-/// `click-slot SLOT [right] [shift] [INPUT] [bBUTTON]`: `SLOT` is the menu's own slot number, -999
-/// outside it; `INPUT` is a `ContainerInput` name (`SWAP`, `THROW`, `PICKUP_ALL`, `QUICK_CRAFT`...).
-/// The line's click: `None` for another line, `Some(None)` for a slot out of range.
+/// `click-slot SLOT [right] [shift] [INPUT] [bBUTTON]`: `SLOT` is the menu's own slot number, -999 outside it; `INPUT` is a `ContainerInput` name (`SWAP`, `THROW`, `PICKUP_ALL`, `QUICK_CRAFT`...). The line's click: `None` for another line, `Some(None)` for a slot out of range.
 pub fn click(line: &str) -> Option<Option<(i16, i32, sunrise_sim::menu::Input)>> {
     use sunrise_sim::menu::Input;
-    let words: Vec<&str> = line.split_whitespace().collect(); // java-string: tick-script command line
+    let words: Vec<&str> = line.split_whitespace().collect();
     let (Some(&"click-slot"), Some(Ok(slot))) =
         (words.first(), words.get(1).map(|w| w.parse::<i32>()))
     else {
@@ -123,6 +119,9 @@ mod tests {
         assert_eq!((s.name.as_str(), s.ticks), ("walk", 40));
         assert_eq!(s.steps[&20], ["key w up", "look 90 0"]);
         assert!(parse(r#"{"name":"x","ticks":1,"steps":{"a":[]}}"#).is_none());
+        let mut script = TickScript::default();
+        script.start(parse(r#"{"name":"walk","id":"walk","ticks":1,"steps":{}}"#).unwrap());
+        assert_eq!(script.id(), Some("walk"));
     }
 
     #[test]
