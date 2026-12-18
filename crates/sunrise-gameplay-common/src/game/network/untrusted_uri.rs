@@ -12,7 +12,11 @@ pub fn valid_untrusted_uri(uri: &str) -> bool {
     {
         return false;
     }
-    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+    let lower: String = scheme
+        .chars()
+        .map(sunrise_core::java_string::to_lower_char)
+        .collect();
+    if !matches!(lower.as_str(), "http" | "https") {
         return false;
     }
     if uri.chars().any(|c| {

@@ -204,6 +204,7 @@ pub enum Event {
     FinishConfiguration(Box<configuration::FinishConfiguration>),
     /// The server sent us back to configuration and finished it again.
     Reconfigured {
+        /// What configuration sent; the game merges it over its live registries with `Dynamic::reconfigured`.
         registries: Arc<Dynamic>,
         datapacks: crate::datapack_net::Receiver,
         custom_registries: crate::custom_registry_net::SyncedCustomRegistries,
@@ -219,6 +220,8 @@ pub enum Event {
     },
     /// `clear_dialog` in configuration.
     ClearDialog,
+    /// ClientboundResetChatPacket in configuration: the chat history is not restored.
+    ResetChat,
     /// ClientboundCodeOfConductPacket: the game shows it and answers with
     /// `Session::accept_code_of_conduct` or a disconnect; until then the
     /// server waits in configuration.
@@ -243,12 +246,120 @@ pub enum Event {
         /// The reason's translation key, when it had one.
         key: Option<String>,
         from_server: bool,
-        /// The error a configuration or play connection failed with
-        /// (`ClientCommonPacketListenerImpl.createDisconnectionInfo`'s cause):
-        /// the game writes its disconnect report.
-        fault: Option<String>,
+        /// The failure a configuration or play connection ended with: a connection fault
+        /// (`Connection.exceptionCaught`/`createDisconnectionInfo`) or a packet handler's
+        /// error (`onPacketError`), which keeps its `Incoming Packet` metadata.
+        fault: Option<DisconnectFault>,
         after_login: bool,
     },
+}
+
+/// `PacketUtils.fillCrashReport`'s `Incoming Packet` category: the dispatched packet's
+/// `PacketType.toString()` (`clientbound/minecraft:<path>`), `isTerminal` and `isSkippable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncomingPacket {
+    /// The identifier path; [`Self::type_name`] adds `PacketFlow` and the `minecraft` namespace.
+    pub path: &'static str,
+    pub terminal: bool,
+    pub skippable: bool,
+}
+impl IncomingPacket {
+    /// The metadata of a clientbound packet id in `state`.
+    pub fn clientbound(state: sunrise_protocol::State, id: i32) -> Self {
+        use sunrise_protocol::ids;
+        let path =
+            ids::name(state, sunrise_protocol::Direction::Clientbound, id).unwrap_or("unknown");
+        let (terminal, skippable) = match state {
+            sunrise_protocol::State::Configuration => (
+                id == ids::configuration::clientbound::FINISH_CONFIGURATION,
+                false,
+            ),
+            sunrise_protocol::State::Play => (
+                id == ids::play::clientbound::START_CONFIGURATION,
+                matches!(
+                    id,
+                    ids::play::clientbound::PLAYER_CHAT
+                        | ids::play::clientbound::DISGUISED_CHAT
+                        | ids::play::clientbound::PLAYER_COMBAT_KILL
+                        | ids::play::clientbound::SYSTEM_CHAT
+                        | ids::play::clientbound::TAG_QUERY
+                ),
+            ),
+            _ => (false, false),
+        };
+        Self {
+            path,
+            terminal,
+            skippable,
+        }
+    }
+    /// A play packet's metadata.
+    pub fn play(packet: &play::Clientbound) -> Self {
+        Self::clientbound(sunrise_protocol::State::Play, packet.id())
+    }
+    /// A configuration packet's metadata.
+    pub fn configuration(packet: &cfg::Clientbound) -> Self {
+        Self::clientbound(sunrise_protocol::State::Configuration, packet.id())
+    }
+    /// The outer `ClientboundBundlePacket`: exceptions escaping the play bundle loop are
+    /// reported against it (`handleBundlePacket`).
+    pub fn play_bundle() -> Self {
+        Self {
+            path: "bundle",
+            terminal: false,
+            skippable: false,
+        }
+    }
+    /// `PacketType.toString()`: `<flow>/<namespace>:<path>`.
+    pub fn type_name(&self) -> String {
+        format!("clientbound/minecraft:{}", self.path)
+    }
+}
+
+/// Why a configuration or play connection ended: `Connection.exceptionCaught`'s cause
+/// (`createDisconnectionInfo`) or a packet handler's exception (`onPacketError`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisconnectFault {
+    /// A connection-level failure: no clientbound packet was being handled.
+    Connection(String),
+    /// `ClientCommonPacketListenerImpl.onPacketError`: the packet whose handler failed and the
+    /// error it threw.
+    Packet {
+        error: String,
+        packet: IncomingPacket,
+    },
+}
+impl DisconnectFault {
+    pub fn connection(error: impl Into<String>) -> Self {
+        Self::Connection(error.into())
+    }
+    pub fn packet(error: impl Into<String>, packet: IncomingPacket) -> Self {
+        Self::Packet {
+            error: error.into(),
+            packet,
+        }
+    }
+    /// The report's exception message.
+    pub fn error(&self) -> &str {
+        match self {
+            Self::Connection(error) | Self::Packet { error, .. } => error,
+        }
+    }
+    /// The failed packet, when a packet handler threw; connection faults have none.
+    pub fn incoming_packet(&self) -> Option<IncomingPacket> {
+        match self {
+            Self::Connection(_) => None,
+            Self::Packet { packet, .. } => Some(*packet),
+        }
+    }
+}
+impl sunrise_protocol::retained::OwnedHeap for DisconnectFault {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Connection(error) => error.capacity(),
+            Self::Packet { error, .. } => error.capacity(),
+        }
+    }
 }
 
 const EVENT_BUDGET: usize = 96 << 20;
@@ -270,6 +381,7 @@ impl Event {
             | Self::PackPop(_)
             | Self::ShowDialog { .. }
             | Self::ClearDialog
+            | Self::ResetChat
             | Self::CodeOfConduct(_)
             | Self::ServerLinks(_)
             | Self::CustomReportDetails(_)
@@ -317,7 +429,11 @@ impl Event {
             Self::FinishConfiguration(task) => task.owned_bytes(),
             Self::Configuration(task) => task.owned_bytes(),
             Self::Cookie(task) => size_of::<CookieTask>() + task.cookie.owned_bytes(),
-            Self::QuietCommands | Self::CustomBooks | Self::ClearDialog | Self::PackPop(_) => 0,
+            Self::QuietCommands
+            | Self::CustomBooks
+            | Self::ClearDialog
+            | Self::ResetChat
+            | Self::PackPop(_) => 0,
             Self::Features(values) => values.owned_heap_bytes(),
             // configure only inserts/replaces before freezing these snapshots.
             Self::Joined {
@@ -1026,6 +1142,10 @@ impl Session {
     /// ServerboundAcceptCodeOfConductPacket, sent in configuration.
     pub fn accept_code_of_conduct(&self) {
         let mut writer = self.writer.lock().unwrap();
+        if !self.configuring.load(Ordering::Relaxed) {
+            log::warn!("Sunrise: code of conduct accepted outside configuration; not sent");
+            return;
+        }
         if let Some(w) = writer.as_mut()
             && w.send_bypassing_held(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
                 .is_err()
@@ -1160,11 +1280,10 @@ pub struct Reason {
     pub text: String,
     pub key: Option<String>,
     from_server: bool,
-    /// `Connection.exceptionCaught`'s cause, which a configuration or play connection keeps for
-    /// its disconnect report (`createDisconnectionInfo`): a failed read or write, or a packet that
-    /// would not decode. A timeout, a closed stream, a local refusal and the server's own reason
-    /// have none.
-    fault: Option<String>,
+    /// The connection fault a configuration or play connection ended with: a failed read/write,
+    /// timeout, closed stream, packet decode failure or packet handler error. A local refusal and
+    /// the server's own reason have none.
+    fault: Option<DisconnectFault>,
     /// The connection itself ended it (a stream that closed, timed out or failed), as opposed to a
     /// refusal this client chose or the server's reason: a write that failed first names the
     /// cause instead ([`connection_end`]).
@@ -1200,10 +1319,10 @@ impl Reason {
         }
     }
     /// `ClientCommonPacketListenerImpl.onPacketError`: `disconnect.packetError`, with the
-    /// handler's error kept for the disconnect report.
-    fn packet_error(fault: impl Into<String>, lang: &Language) -> Self {
+    /// handler's error and the packet whose handler threw kept for the disconnect report.
+    fn packet_error(fault: DisconnectFault, lang: &Language) -> Self {
         Self {
-            fault: Some(fault.into()),
+            fault: Some(fault),
             ..Self::keyed("disconnect.packetError", lang)
         }
     }
@@ -1252,7 +1371,7 @@ impl Reason {
             ),
             key: Some("disconnect.genericReason".to_owned()),
             from_server: false,
-            fault: Some(detail),
+            fault: Some(DisconnectFault::connection(detail)),
             transport: false,
         }
     }
@@ -1843,6 +1962,15 @@ fn report_connection_end(
     let _ = events.send_terminal(why.ended(from_server, after_login));
 }
 
+/// A configuration or play phase task dropped because its listener closed: a transport end with
+/// no reason of its own, so [`connection_end`] lets the writer's first failure name the cause.
+fn phase_task_cancelled() -> Reason {
+    Reason {
+        transport: true,
+        ..Reason::plain("Disconnected")
+    }
+}
+
 /// Why the connection ended and whether the server said so. `Connection.exceptionCaught`: a write
 /// that failed first (`failure`) is the cause of a transport end, whatever the reader saw after it
 /// (the stream's end, a timeout, or the closed writer a reply then met). A local refusal and the
@@ -2197,7 +2325,11 @@ fn receive_play(
                     id,
                 )
                 .unwrap_or("?");
-                log::warn!("Sunrise: play packet decode failed ({name}, id={id}): {err}");
+                log::warn!(
+                    "Sunrise: play packet decode failed ({name}, id={id}, len={}): {err}; head={:02x?}",
+                    payload.len(),
+                    &payload[..payload.len().min(64)]
+                );
                 return Err(packet_decode_reason(
                     sunrise_protocol::State::Play,
                     id,
@@ -2312,7 +2444,7 @@ fn receive_play(
                 .map_err(|error| Reason::plain(error.to_string()))?;
                 ready
                     .recv()
-                    .map_err(|_| Reason::plain("Disconnected"))?
+                    .map_err(|_| phase_task_cancelled())?
                     .map_err(|error| connection_lost(error, lang))?;
                 let (snapshot, datapacks, custom_registries) = configure(
                     reader,
@@ -2325,10 +2457,11 @@ fn receive_play(
                     payloads,
                     inventory,
                 )?;
-                registries = Arc::new(snapshot);
+                let sent = Arc::new(snapshot);
+                registries = sent.clone().reconfigured(&registries);
                 io = new_listener();
                 send.send_wait(Event::Reconfigured {
-                    registries: registries.clone(),
+                    registries: sent,
                     datapacks,
                     custom_registries,
                 })
@@ -2648,7 +2781,13 @@ fn configure(
                     &io,
                     send,
                     ConfigurationAction::PostEffects(Reason::packet_error(
-                        "Cannot set player post effects before the player is created.",
+                        DisconnectFault::packet(
+                            "Cannot set player post effects before the player is created.",
+                            IncomingPacket::clientbound(
+                                sunrise_protocol::State::Configuration,
+                                sunrise_protocol::ids::configuration::clientbound::POST_EFFECTS,
+                            ),
+                        ),
                         lang,
                     )),
                 )?;
@@ -2661,6 +2800,9 @@ fn configure(
             }
             cfg::Clientbound::ClearDialog(_) => {
                 let _ = send.send_wait(Event::ClearDialog);
+            }
+            cfg::Clientbound::ResetChat(_) => {
+                let _ = send.send_wait(Event::ResetChat);
             }
             cfg::Clientbound::CookieRequest(q) => {
                 io.queue_cookie(send, Cookie::Request(q))?;
@@ -2714,7 +2856,7 @@ fn configure(
                         if let Some(reason) = config.take_packet_error() {
                             return Err(reason);
                         }
-                        return Err(Reason::plain("Disconnected"));
+                        return Err(phase_task_cancelled());
                     }
                 };
                 if let Some(features) = features {
@@ -4146,8 +4288,9 @@ mod tests {
         let lang = disconnect_language();
         let reset = || sunrise_protocol::Error::new("Connection reset by peer");
         let end = |result, failure| connection_end(result, failure, &lang);
+        let fault = |reason: &Reason| reason.fault.as_ref().map(DisconnectFault::error);
         let (why, by_server) = end(Err(connection_lost(reset(), &lang)), None);
-        assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
+        assert_eq!(fault(&why), Some("Connection reset by peer"));
         assert!(!by_server);
         for quiet in [
             sunrise_protocol::Error::timed_out(),
@@ -4158,14 +4301,14 @@ mod tests {
         // A write that failed first: the reader then only saw the stream end.
         let eof = connection_lost(sunrise_protocol::Error::end_of_stream(), &lang);
         let (why, by_server) = end(Err(eof), Some(reset()));
-        assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
+        assert_eq!(fault(&why), Some("Connection reset by peer"));
         assert_eq!(why.text, "Internal Exception: Connection reset by peer");
         assert!(!by_server);
         // A reply that then met the closed writer is a transport end too: the first write's
         // error still names the cause, not the closed writer's.
         let closed = connection_lost(sunrise_protocol::Error::new("Disconnected"), &lang);
         let (why, _) = end(Err(closed), Some(reset()));
-        assert_eq!(why.fault.as_deref(), Some("Connection reset by peer"));
+        assert_eq!(fault(&why), Some("Connection reset by peer"));
         // A refusal this client chose is no failure, whatever the writer saw after it: no report.
         let refused = Reason::keyed("disconnect.packetError", &lang);
         let (why, by_server) = end(Err(refused), Some(reset()));
@@ -4426,7 +4569,7 @@ mod tests {
                         .register_consume_effect_type(
                             mod_api::Identifier::parse(key).unwrap(),
                             mod_api::ConsumeEffectType::new::<Charge>(
-                                |fields| match fields.get(&"points".into()) {
+                                |fields| match fields.get_str("points") {
                                     Some(Tag::Int(points)) => u16::try_from(*points)
                                         .map(|points| Charge { points })
                                         .map_err(|error| error.to_string()),
@@ -5567,6 +5710,49 @@ mod tests {
     }
 
     #[test]
+    fn code_of_conduct_acceptance_is_written_only_in_configuration() {
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (_, writer) = Connection::local(client).split();
+        let (_, events) = event_channel();
+        let session = Session {
+            events,
+            payload_events: event_channel().0,
+            payloads: crate::raw_payloads::Transport::empty(),
+            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
+            configuring: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            recorder: Arc::new(Mutex::new(None)),
+            pings: Arc::default(),
+            serial: next_serial(),
+            payload_output: std::sync::OnceLock::new(),
+        };
+        let (mut server, _server_writer) = Connection::local(server).split();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        session.accept_code_of_conduct();
+        session.send(play::Serverbound::ClientTickEnd(Empty));
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &bytes).unwrap(),
+            play::Serverbound::ClientTickEnd(Empty),
+            "nothing precedes the tick: the acceptance was refused in play"
+        );
+        session.configuring.store(true, Ordering::Relaxed);
+        session.accept_code_of_conduct();
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &bytes).unwrap(),
+            cfg::Serverbound::AcceptCodeOfConduct(Empty)
+        );
+    }
+
+    #[test]
     fn play_packets_wait_out_a_reconfiguration() {
         let (root, data) = empty_item_data("reconfiguration");
         let (client, server) = sunrise_protocol::connection::Pipe::pair();
@@ -5915,6 +6101,64 @@ mod tests {
         drop(session);
         assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_reconfiguration_reports_only_what_configuration_sent() {
+        let timeout = Duration::from_secs(5);
+        let mut configured = Dynamic::default();
+        configured.add_tags(&cfg::UpdateTags {
+            registries: vec![cfg::RegistryTags {
+                registry: "minecraft:item".into(),
+                tags: vec![cfg::TagEntry {
+                    name: "test:configured".into(),
+                    ids: vec![1],
+                }],
+            }],
+        });
+        let (_dir, mut server, events, _writer, _done, thread) = spawn_play_harness_with_registries(
+            "empty-reconfig-delta",
+            Language::new(),
+            Arc::new(configured),
+        );
+        server
+            .send(&play::Clientbound::StartConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfiguring(resume) = event else {
+            panic!("missing configuration task")
+        };
+        resume.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ConfigurationAcknowledged(Empty)
+        );
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::FinishConfiguration(change) = event else {
+            panic!("missing configuration finish task")
+        };
+        change.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfigured { registries, .. } = event else {
+            panic!("missing reconfigured event")
+        };
+        assert!(registries.registries.is_empty());
+        assert!(
+            registries.tags.is_empty(),
+            "the stale configuration snapshot is not replayed over the game's live tags"
+        );
+        drop(server);
+        drop(events);
+        let _ = thread.join();
     }
 
     #[test]
@@ -6942,9 +7186,18 @@ mod tests {
                     Ok(_) => "none".to_owned(),
                     Err(reason) => {
                         if reason.key.as_deref() == Some("disconnect.packetError") {
+                            let fault = reason
+                                .fault
+                                .as_ref()
+                                .expect("config post_effects: the report needs the handler's error");
                             assert!(
-                                reason.fault.is_some(),
-                                "config post_effects ({case_name}): the report needs the handler's error"
+                                matches!(
+                                    fault.incoming_packet(),
+                                    Some(packet) if packet.path == "post_effects"
+                                        && !packet.terminal
+                                        && !packet.skippable
+                                ),
+                                "config post_effects ({case_name}): the report needs the packet"
                             );
                         }
                         reason.key.unwrap_or(reason.text)

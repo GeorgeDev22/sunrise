@@ -253,14 +253,19 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
     assert_eq!(f.title.focused_field().unwrap().1, "[::1]:25568");
 
     *f.title.focused_field().unwrap().1 = "localhost:25569".into();
-    assert_eq!(
-        f.click("Join Server"),
-        Action::Connect {
-            address: "localhost:25569".into(),
-            name: None,
-            lan: false,
-            realm: false,
-        }
+    let (action, _) = f.click_with_sound("Join Server");
+    assert!(
+        matches!(
+            action,
+            Action::Connect {
+                address,
+                name: None,
+                lan: false,
+                realm: false,
+                parent: crate::multiplayer::ParentScreen::Multiplayer(_),
+            } if address == "localhost:25569"
+        ),
+        "{action:?}"
     );
     assert_eq!(f.title.last_server, "localhost:25569");
 
@@ -2928,7 +2933,8 @@ fn the_multiplayer_screens_have_their_own_ids() {
             lines: std::cell::Cell::new(1),
             report: None,
             bug_report_link: None,
-            back: crate::multiplayer::Back::List,
+            parent: crate::multiplayer::ParentScreen::Title,
+            back: crate::multiplayer::Back::Title,
         }
         .id(),
         "disconnected"

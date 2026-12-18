@@ -2,17 +2,18 @@
 //! stored in servers.dat), Add/Edit Server, Direct Connection, and the
 //! Disconnected screen. Entries are pinged in the background like
 //! ServerStatusPinger to show the MOTD, player count and latency.
+use crate::fast_hash::FxHashMap;
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::lan::discovery::Scanner;
 use crate::text::{DARK_GRAY, GRAY, Text, format_translation};
 use crate::title::confirm_top;
 pub use page::Form;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use sunrise_core::java_string;
 use sunrise_protocol::servers::{self, ServerEntry};
 
 const SERVER_NAME: crate::clipboard::FieldId = ("server.name", 0);
@@ -83,7 +84,7 @@ fn player_list(players: &serde_json::Value, online: i64) -> Vec<Text> {
     }
     lines
 }
-type Pings = Arc<Mutex<HashMap<String, Ping>>>;
+type Pings = Arc<Mutex<FxHashMap<String, Ping>>>; // LOOKUP
 /// A saved server being dragged: where it is now, and whether it moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -92,7 +93,7 @@ pub struct Held {
 }
 /// Server icons by address as 64x64 RGBA (FaviconTexture), from servers.dat
 /// and then from each ping's favicon.
-type Icons = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
+type Icons = Arc<Mutex<FxHashMap<String, Arc<Vec<u8>>>>>; // LOOKUP
 
 #[derive(Clone, Debug)]
 pub enum Screen {
@@ -155,7 +156,9 @@ pub enum Screen {
         /// `DisconnectionDetails.bugReportLink`: the server's bug report link; Report to
         /// Server asks before opening it.
         bug_report_link: Option<String>,
-        /// Where the last button goes and what it says.
+        /// `createDisconnectScreen`'s parent `Screen`, restored by the last button.
+        parent: ParentScreen,
+        /// The last button's label and multiplayer allowance.
         back: Back,
     },
     /// `ConfirmLinkScreen.confirmLink(parent, uri, false)`: Report to Server's question
@@ -196,8 +199,50 @@ pub enum Outcome {
     OpenUri(String, Box<Screen>),
     /// `ConfirmLinkScreen.copyToClipboard`, then back to the screen.
     Copy(String, Box<Screen>),
-    /// The Realms screen: a Realm's Disconnected screen goes back to it.
-    Realms,
+    /// DisconnectedScreen's last button: restore the connection's parent screen.
+    Parent(ParentScreen),
+}
+
+/// `ConnectScreen`/`RealmsConnect`'s parent `Screen`: where DisconnectedScreen's last button goes.
+#[derive(Clone, Debug)]
+pub enum ParentScreen {
+    /// A world's own server (no `ServerData`): the title.
+    Title,
+    /// `JoinMultiplayerScreen` as it was when the join started.
+    Multiplayer(Arc<Screen>),
+    /// `RealmsConnect`'s online screen as it was when the join started.
+    Realms(Arc<crate::realms::Screen>),
+}
+impl ParentScreen {
+    pub fn is_realm(&self) -> bool {
+        matches!(self, Self::Realms(_))
+    }
+    #[cfg(test)]
+    fn label_for_tests(&self) -> &'static str {
+        match self {
+            Self::Realms(_) => Back::Realms.label().0,
+            Self::Title | Self::Multiplayer(_) => Back::List.label().0,
+        }
+    }
+    pub fn into_mode(self) -> crate::title::Mode {
+        match self {
+            Self::Title => crate::title::Mode::Main,
+            Self::Multiplayer(screen) => crate::title::Mode::Multiplayer((*screen).clone()),
+            Self::Realms(screen) => crate::title::Mode::Realms((*screen).clone()),
+        }
+    }
+}
+impl PartialEq for ParentScreen {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Title, Self::Title) => true,
+            (Self::Multiplayer(a), Self::Multiplayer(b)) => {
+                Arc::ptr_eq(a, b) || a.id() == b.id()
+            }
+            (Self::Realms(a), Self::Realms(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// `DisconnectionDetails`: why a connection ended, with the report its failure wrote and the
@@ -246,15 +291,24 @@ impl Back {
 }
 
 impl Screen {
-    /// `new DisconnectedScreen(parent, title, details[, buttonText])`, its parent and button
-    /// text as `back` says.
-    pub fn disconnected(details: DisconnectionDetails, back: Back) -> Self {
+    /// `new DisconnectedScreen(parent, title, details[, buttonText])`, restoring `parent`.
+    pub fn disconnected(details: DisconnectionDetails, parent: ParentScreen) -> Self {
+        let back = if !crate::title::account_allows_multiplayer() {
+            Back::NoMultiplayer
+        } else if parent.is_realm() {
+            Back::Realms
+        } else if matches!(parent, ParentScreen::Title) {
+            Back::Title
+        } else {
+            Back::List
+        };
         Self::Disconnected {
             reason: details.reason,
             retry: None,
             lines: std::cell::Cell::new(1),
             report: details.report,
             bug_report_link: details.bug_report_link,
+            parent,
             back,
         }
     }
@@ -583,7 +637,7 @@ fn loading_dots(millis: u128) -> &'static str {
 
 fn ping_tooltip(
     servers: &[ServerEntry],
-    pings: &HashMap<String, Ping>,
+    pings: &FxHashMap<String, Ping>, // LOOKUP
     size: (f32, f32),
     scroll: f32,
     cursor: (f32, f32),
@@ -620,7 +674,7 @@ fn ping_tooltip(
 /// the status icon; `width` measures that count.
 fn player_list_tooltip(
     servers: &[ServerEntry],
-    pings: &HashMap<String, Ping>,
+    pings: &FxHashMap<String, Ping>, // LOOKUP
     size: (f32, f32),
     scroll: f32,
     cursor: (f32, f32),
@@ -1089,7 +1143,7 @@ impl Screen {
         let (w, h) = (batch.width, batch.height);
         let max = self.max_length();
         crate::widgets::begin_screen(|| self.narration());
-        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        crate::ui::menu_background_full(batch, atlas, w, h, false);
         phases(crate::screen_draw::RenderPhase::Background, batch);
         // GuiGraphicsExtractor.centeredText at width / 2: x - width(text) / 2.
         let centered = |batch: &mut HudBatch, text: &str, y: f32, color: u32| {
@@ -1764,7 +1818,10 @@ impl Screen {
                 // Held through the save: a ping storing an icon meanwhile would undo the edit.
                 let guard = servers::lock();
                 let (mut list, mut hidden) = servers::load_all(&servers_file(saves));
-                let mut entry = ServerEntry::new(name.trim(), address.trim());
+                let mut entry = ServerEntry::new(
+                    java_string::java_trim(name),
+                    java_string::java_trim(address),
+                );
                 entry.accept_textures = *packs;
                 match index.and_then(|i| list.get_mut(i)) {
                     Some(e) => {
@@ -1795,7 +1852,8 @@ impl Screen {
                 },
                 Some(57),
             ) => return Outcome::Back,
-            // DisconnectedScreen's back button: `setScreen(parent)`.
+            // DisconnectedScreen's back button: `setScreen(parent)` (or a fresh title when the
+            // account may not play multiplayer).
             (
                 Self::Disconnected {
                     back: Back::Title | Back::NoMultiplayer,
@@ -1805,10 +1863,12 @@ impl Screen {
             ) => return Outcome::Back,
             (
                 Self::Disconnected {
-                    back: Back::Realms, ..
+                    parent,
+                    back: Back::List | Back::Realms,
+                    ..
                 },
                 Some(54),
-            ) => return Outcome::Realms,
+            ) => return Outcome::Parent(parent.clone()),
             (
                 Self::Edit { .. }
                 | Self::Direct { .. }
@@ -1866,8 +1926,8 @@ impl Screen {
             }
             (Self::Friend { code, relay, .. }, Some(56)) => {
                 if crate::net::is_invite(code, false) {
-                    crate::net::save_friends_relay(relay.trim());
-                    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                    crate::net::save_friends_relay(relay.trim()); // java-string: Sunrise friend relay code
+                    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect(); // java-string: Sunrise invite code
                     return Outcome::Connect {
                         address: format!("{}{code}", crate::net::FRIEND),
                         name: None,
@@ -2247,11 +2307,11 @@ pub fn remember_direct_join(saves: &Path, address: &str) {
 /// Direct Connection's address; a full invite code pasted there joins the
 /// friend (a short relay code could be a host name, so it needs Join a Friend).
 fn direct_address(address: &str) -> String {
-    let code: String = address.chars().filter(|c| !c.is_whitespace()).collect();
+    let code: String = address.chars().filter(|c| !c.is_whitespace()).collect(); // java-string: Sunrise invite code
     if crate::net::is_invite(&code, true) {
         format!("{}{code}", crate::net::FRIEND)
     } else {
-        address.trim().to_owned()
+        java_string::java_trim(address).to_owned()
     }
 }
 /// Y positions on the disconnect screen.
@@ -2485,9 +2545,9 @@ mod tests {
         let servers: Vec<_> = (0..6)
             .map(|i| ServerEntry::new("Test", &format!("server{i}")))
             .collect();
-        let mut pings = HashMap::new();
+        let mut pings = FxHashMap::default();
         let size = (427.0, 240.0);
-        let hover = |pings: &HashMap<String, Ping>, scroll, cursor| {
+        let hover = |pings: &FxHashMap<String, Ping>, scroll, cursor| {
             ping_tooltip(&servers, pings, size, scroll, cursor).map(|t| t.plain())
         };
         // The first bar is at (349, 37), with a 10 by 8 hit area.
@@ -2563,7 +2623,8 @@ mod tests {
             lines: std::cell::Cell::new(1),
             report: None,
             bug_report_link: None,
-            back: Back::List,
+            parent: ParentScreen::Title,
+            back: Back::Title,
         };
         assert_eq!(at(&lost, 427.0, 253.0), [(113.0, 145.0)]);
         // Taller messages push the button down instead of under the text.
@@ -2590,7 +2651,7 @@ mod tests {
                 )),
                 bug_report_link: Some("https://example.net/bugs".into()),
             },
-            Back::List,
+            ParentScreen::Multiplayer(Arc::new(Screen::list(saves))),
         );
         let rows: Vec<(f32, f32, u8)> = lost
             .buttons(427.0, 253.0)
@@ -2621,18 +2682,16 @@ mod tests {
     fn the_disconnected_screen_keeps_vanillas_keyboard_and_way_back() {
         let saves = Path::new("unused-saves");
         let size = (427.0, 253.0);
-        let lost = |back| {
-            Screen::disconnected(
-                DisconnectionDetails {
-                    reason: Text::empty(),
-                    report: None,
-                    bug_report_link: Some("https://example.net/bugs".into()),
-                },
-                back,
-            )
+        let details = || DisconnectionDetails {
+            reason: Text::empty(),
+            report: None,
+            bug_report_link: Some("https://example.net/bugs".into()),
         };
+        let lost = |parent| Screen::disconnected(details(), parent);
+        let list = || ParentScreen::Multiplayer(Arc::new(Screen::list(saves)));
+        let realms = || ParentScreen::Realms(Arc::new(crate::realms::Screen::with_saves(None)));
         // Tab walks Report to Server, then Back, and wraps; Shift+Tab walks back.
-        let mut screen = lost(Back::List);
+        let mut screen = lost(list());
         let ids: Vec<u8> = screen.buttons(size.0, size.1).iter().map(|b| b.5).collect();
         assert_eq!(ids, [61, 54]);
         let mut focus = None;
@@ -2645,42 +2704,57 @@ mod tests {
             [Some(61), Some(54), Some(61)]
         );
         assert_eq!(walk(true), Some(54));
-        // shouldCloseOnEsc is false; Back goes to the parent createDisconnectScreen chose.
-        assert!(matches!(lost(Back::List).escape(saves), Outcome::None));
+        // shouldCloseOnEsc is false; Back restores the connection's parent screen.
+        assert!(matches!(lost(list()).escape(saves), Outcome::None));
         assert!(matches!(
-            lost(Back::List).click(Some(54), 0.0, 0.0, size, saves),
-            Outcome::Open(list) if list.id() == "multiplayer"
+            lost(list()).click(Some(54), 0.0, 0.0, size, saves),
+            Outcome::Parent(ParentScreen::Multiplayer(back)) if back.id() == "multiplayer"
         ));
         assert!(matches!(
-            lost(Back::Title).click(Some(54), 0.0, 0.0, size, saves),
+            lost(ParentScreen::Title).click(Some(54), 0.0, 0.0, size, saves),
             Outcome::Back
         ));
         assert!(matches!(
-            lost(Back::Realms).click(Some(54), 0.0, 0.0, size, saves),
-            Outcome::Realms
+            lost(realms()).click(Some(54), 0.0, 0.0, size, saves),
+            Outcome::Parent(ParentScreen::Realms(_))
         ));
+        let no_multiplayer = Screen::Disconnected {
+            reason: Text::empty(),
+            retry: None,
+            lines: std::cell::Cell::new(1),
+            report: None,
+            bug_report_link: None,
+            parent: list(),
+            back: Back::NoMultiplayer,
+        };
         assert!(matches!(
-            lost(Back::NoMultiplayer).click(Some(54), 0.0, 0.0, size, saves),
+            no_multiplayer.click(Some(54), 0.0, 0.0, size, saves),
             Outcome::Back
         ));
-        // createDisconnectScreen's button text: a world's own server keeps "Back to Server
-        // List", a Realm says "Back", and without multiplayer it is "Back to Title Screen".
-        let label = |back| {
-            lost(back)
+        // createDisconnectScreen's button text: a server's says "Back to Server List", a
+        // Realm says "Back", and without multiplayer it is "Back to Title Screen".
+        let label = |screen: Screen| {
+            screen
                 .buttons(size.0, size.1)
                 .into_iter()
                 .find(|b| b.5 == 54)
                 .map(|b| b.3)
                 .unwrap()
         };
-        assert_eq!(label(Back::Title), label(Back::List));
+        assert_eq!(label(lost(list())), label(lost(ParentScreen::Title)));
         assert_eq!(
-            [Back::List, Back::Realms, Back::NoMultiplayer].map(|back| back.label().0),
-            ["gui.toMenu", "gui.back", "gui.toTitle"]
+            [
+                list().label_for_tests(),
+                ParentScreen::Title.label_for_tests(),
+                realms().label_for_tests(),
+            ],
+            ["gui.toMenu", "gui.toMenu", "gui.back"]
         );
-        assert_ne!(label(Back::Realms), label(Back::List));
+        assert_eq!(label(no_multiplayer), "Back to Title Screen");
+        assert_ne!(label(lost(realms())), label(lost(list())));
         // ConfirmLinkScreen's No, and Escape, return to the Disconnected screen.
-        let Outcome::Open(confirm) = lost(Back::Title).click(Some(61), 0.0, 0.0, size, saves)
+        let Outcome::Open(confirm) =
+            lost(ParentScreen::Title).click(Some(61), 0.0, 0.0, size, saves)
         else {
             panic!("Report to Server opens ConfirmLinkScreen");
         };
@@ -2717,8 +2791,8 @@ mod tests {
     fn player_list_tooltip_covers_only_the_player_count() {
         let servers = vec![ServerEntry::new("Test", "server0")];
         let size = (427.0, 240.0);
-        let mut pings = HashMap::new();
-        let hover = |pings: &HashMap<String, Ping>, cursor| {
+        let mut pings = FxHashMap::default();
+        let hover = |pings: &FxHashMap<String, Ping>, cursor| {
             player_list_tooltip(&servers, pings, size, 0.0, cursor, |_| 20.0)
                 .map(|l| l.iter().map(Text::plain).collect::<Vec<_>>())
         };
@@ -3213,7 +3287,8 @@ mod tests {
                 lines: std::cell::Cell::new(1),
                 report: None,
                 bug_report_link: None,
-                back: Back::List,
+                parent: ParentScreen::Title,
+                back: Back::Title,
             };
             assert_eq!(
                 translated.narration().title,
@@ -3225,7 +3300,8 @@ mod tests {
                 lines: std::cell::Cell::new(1),
                 report: None,
                 bug_report_link: None,
-                back: Back::List,
+                parent: ParentScreen::Title,
+                back: Back::Title,
             };
             assert_eq!(plain.narration().title, "Connexion perdue. You were kicked");
         });
@@ -3260,7 +3336,8 @@ mod tests {
                 lines: std::cell::Cell::new(1),
                 report: None,
                 bug_report_link: None,
-                back: Back::List,
+                parent: ParentScreen::Title,
+                back: Back::Title,
             }
         });
         let ((), _missed) = crate::lang::scoped(english, || {
