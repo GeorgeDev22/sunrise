@@ -1,10 +1,13 @@
-"""The wire-stream harness's verdicts and its required-pack check (tools/test_wire_stream_parity.py)."""
+"""The wire-stream harness's verdicts, required-pack validation, option preflight and manifest-backed capture
+validator (tools/wire_manifest.py, tools/test_wire_stream_parity.py)."""
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import test_wire_stream_parity as harness  # noqa: E402
+from tools import test_wire_stream_parity as harness, wire_manifest  # noqa: E402
 
 UUID = 'aa' * 16
 PUSH = ('s2c', 'resource_pack_push', UUID, None)
@@ -12,6 +15,57 @@ PUSH = ('s2c', 'resource_pack_push', UUID, None)
 
 def answer(action, uuid=UUID):
     return ('c2s', 'resource_pack', uuid, action)
+
+
+def varint(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def row(conn, direction, state, name, data=b'', t=0.0):
+    return {'conn': conn, 't': t, 'dir': direction, 'state': state, 'name': name, 'data': data.hex(),
+            'size': len(data)}
+
+
+def push(uuid=UUID):
+    return row(1, 's2c', 'configuration', 'resource_pack_push', bytes.fromhex(uuid) + b'rest')
+
+
+def pop(uuid=None):
+    return row(1, 's2c', 'configuration', 'resource_pack_pop', b'\0' if uuid is None else b'\1' + bytes.fromhex(uuid))
+
+
+def pack_answer(action, uuid=UUID):
+    return row(1, 'c2s', 'configuration', 'resource_pack', bytes.fromhex(uuid) + varint(action))
+
+
+LOGIN = row(1, 's2c', 'play', 'login', b'\x00\x00\x00\x2a')
+TICK_END = row(1, 'c2s', 'play', 'client_tick_end')
+
+
+def mark(ident=0):
+    text = f'wire-mark {ident}'.encode()
+    return row(1, 'c2s', 'play', 'chat_command', varint(len(text)) + text)
+
+
+def write_capture(path, rows, trailing_newline=True):
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+    if not trailing_newline:
+        data = path.read_bytes()
+        path.write_bytes(data.rstrip(b'\n'))
+
+
+def manifest(mode='live', scenarios=('walk',), ticks=(0,), clients=('vanilla', 'sunrise'), **flags):
+    base = {'resource_pack': False, 'transfer': False, 'transfer_ticks': 0, 'phase': None, 'grim': False,
+            'server_tps': None, 'options': {}}
+    base.update(flags)
+    return {'version': wire_manifest.VERSION, 'mode': mode, 'clients': list(clients), 'scenarios': list(scenarios),
+            'ticks': dict(zip(scenarios, ticks)), 'flags': base}
 
 
 class VerdictTest(unittest.TestCase):
@@ -55,6 +109,148 @@ class ResourcePackTest(unittest.TestCase):
     def test_an_answer_for_a_pack_not_offered_fails(self):
         with self.assertRaises(harness.Failed):
             self.check([PUSH, answer(0, 'bb' * 16)], [PUSH, answer(0, 'bb' * 16)])
+
+    def test_captured_rows_require_the_ordered_accepted_downloaded_loaded_sequence(self):
+        rows = [push(), pack_answer(3), pack_answer(4), pack_answer(0)]
+        exchange = wire_manifest.resource_pack_exchange(rows)
+        self.assertEqual(exchange, [('s2c', 'resource_pack_push', UUID, None),
+                                    ('c2s', 'resource_pack', UUID, 3),
+                                    ('c2s', 'resource_pack', UUID, 4),
+                                    ('c2s', 'resource_pack', UUID, 0)])
+        wire_manifest.check_resource_pack_exchange(exchange, 'vanilla')
+        # Push, then only loaded: an impossible jump over Accepted and Downloaded.
+        bad = [push(), pack_answer(0)]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # Loaded, then Accepted/Downloaded out of order.
+        bad = [push(), pack_answer(3), pack_answer(0), pack_answer(4)]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # An answer before any push.
+        bad = [pack_answer(3), push(), pack_answer(4), pack_answer(0)]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # An answer for another UUID.
+        bad = [push(), pack_answer(3), pack_answer(4), pack_answer(0, 'bb' * 16)]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # Loaded, then a pop naming that pack is allowed; a pop before loaded is not.
+        good = [push(), pack_answer(3), pack_answer(4), pack_answer(0), pop(UUID)]
+        wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(good), 'vanilla')
+        bad = [push(), pack_answer(3), pop(UUID), pack_answer(4), pack_answer(0)]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # A completed pack popped, then re-offered without loading again is incomplete.
+        bad = [push(), pack_answer(3), pack_answer(4), pack_answer(0), pop(UUID), push()]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.check_resource_pack_exchange(wire_manifest.resource_pack_exchange(bad), 'vanilla')
+        # A removal with an invalid optional UUID is rejected while reading the rows.
+        bad = [push(), pack_answer(3), pack_answer(4), pack_answer(0),
+               row(1, 's2c', 'configuration', 'resource_pack_pop', b'\x01')]
+        with self.assertRaises(wire_manifest.ManifestError):
+            wire_manifest.resource_pack_exchange(bad)
+
+
+class CaptureValidatorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def capture(self, name, rows, trailing_newline=True):
+        path = self.dir / f'{name}.jsonl'
+        write_capture(path, rows, trailing_newline)
+        return path
+
+    def test_a_clean_pair_matches_through_the_manifest(self):
+        rows = [LOGIN, mark(), TICK_END]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        result = harness.compare(captures, ['walk'], False, None, manifest())
+        self.assertEqual(result, [('walk', [])])
+
+    def test_an_error_event_is_rejected(self):
+        rows = [LOGIN, mark(), TICK_END, {'conn': 1, 'event': 'error', 'dir': 'c2s', 'error': 'reset'}]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest())
+
+    def test_a_truncated_capture_is_rejected(self):
+        whole = [LOGIN, mark(), TICK_END]
+        short = [LOGIN, mark(), TICK_END, mark(1)]  # first scenario has no tick end after its mark? rebuild
+        short = [LOGIN, mark()]  # ended inside the measured window
+        captures = {'vanilla': self.capture('vanilla', whole), 'sunrise': self.capture('sunrise', short)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest())
+        missing_newline = self.capture('vanilla2', whole, trailing_newline=False)
+        captures = {'vanilla': missing_newline, 'sunrise': self.capture('sunrise2', whole)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest())
+
+    def test_a_missing_or_wrong_mark_id_is_rejected(self):
+        rows = [LOGIN, mark(3), TICK_END]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest())
+
+    def test_transfer_requires_a_complete_second_connection(self):
+        rows = [LOGIN, mark(), TICK_END]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest(transfer=True, transfer_ticks=2))
+        # A second connection with fewer play ticks than required is truncated too.
+        short = rows + [row(2, 'c2s', 'handshake', 'intention'), row(2, 'c2s', 'play', 'client_tick_end')]
+        captures = {'vanilla': self.capture('vanilla2', short), 'sunrise': self.capture('sunrise2', short)}
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['walk'], False, None, manifest(transfer=True, transfer_ticks=2))
+        full = short + [row(2, 'c2s', 'play', 'client_tick_end')]
+        captures = {'vanilla': self.capture('vanilla3', full), 'sunrise': self.capture('sunrise3', full)}
+        self.assertEqual(harness.compare(captures, ['walk'], False, None,
+                                        manifest(transfer=True, transfer_ticks=2)), [('walk', [])])
+
+    def test_required_pack_manifest_validates_row_exchange_in_order(self):
+        config = [push(), pack_answer(3), pack_answer(4), pack_answer(0)]
+        rows = [LOGIN, mark(), TICK_END]
+        v = self.capture('vanilla', rows)
+        s = self.capture('sunrise', rows)
+        # Prepending config rows before LOGIN still has conn 1 configuration state; compare reads play only.
+        v_config = [*config, LOGIN, mark(), TICK_END]
+        v = self.capture('vanilla_config', v_config)
+        s = self.capture('sunrise_config', v_config)
+        m = manifest(resource_pack=True)
+        self.assertEqual(harness.compare({'vanilla': v, 'sunrise': s}, ['walk'], False, None, m), [('walk', [])])
+        bad = [push(), pack_answer(0), LOGIN, mark(), TICK_END]
+        # One client's exchange out of order fails even when the other is valid.
+        v2 = self.capture('vanilla_bad', bad)
+        s2 = self.capture('sunrise_good', v_config)
+        with self.assertRaises(harness.Failed):
+            harness.compare({'vanilla': v2, 'sunrise': s2}, ['walk'], False, None, m)
+
+    def test_required_options_are_a_manifest_precondition(self):
+        rows = [LOGIN, mark(), TICK_END]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        self.assertIn(('toggle_keys', {'toggleSprint': 'true', 'toggleCrouch': 'true'}),
+                      harness.option_mismatches(['toggle_keys'], {}))
+        self.assertEqual(harness.option_mismatches(['toggle_keys'], {'toggleSprint': 'true', 'toggleCrouch': 'true'}),
+                         [])
+        with self.assertRaises(harness.Failed):
+            harness.compare(captures, ['toggle_keys'], False, None,
+                           manifest(scenarios=('toggle_keys',), ticks=(0,)))
+        self.assertEqual(harness.compare(captures, ['toggle_keys'], False, None,
+                                         manifest(scenarios=('toggle_keys',), ticks=(0,), options={
+                                             'toggleSprint': 'true', 'toggleCrouch': 'true'})), [('toggle_keys', [])])
+
+    def test_scripts_carry_stable_ids_and_expected_oracle_events_are_checked(self):
+        spec = harness.script('walk', harness.SCENARIOS['walk'], 4)
+        self.assertEqual((spec['name'], spec['id']), ('walk', 4))
+        # tnt_minecart declares an exploded server packet in its window; a capture without it is reported.
+        rows = [LOGIN, mark(), TICK_END]
+        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
+        m = manifest(scenarios=('tnt_minecart',), ticks=(0,))
+        result = harness.compare(captures, ['tnt_minecart'], False, None, m)
+        self.assertTrue(result[0][1])
+        self.assertIn('never sent/received s2c explode', result[0][1][0])
 
 
 if __name__ == '__main__':

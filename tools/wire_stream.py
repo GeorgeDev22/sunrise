@@ -28,11 +28,9 @@ FRAME = {'keep_alive', 'pong', 'chunk_batch_received', 'accept_teleportation', '
 # Answers to the server that also come from the frame; `misplaced` checks them. The network thread's own
 # answers are left out: they may come between two packets of a tick.
 ASYNC = FRAME - {'keep_alive', 'chunk_batch_received'}
-# The network thread's own answers (ClientCommonPacketListenerImpl.handleKeepAlive,
-# ClientPacketListener.handleChunkBatchFinished).
+# The network thread's own answers (ClientCommonPacketListenerImpl.handleKeepAlive, ClientPacketListener.handleChunkBatchFinished).
 NETWORK = FRAME - ASYNC
-# The network thread's answer whose body is the client's own measurement: ChunkBatchReceived's rate comes from how
-# long the client took over the batch's chunks (ChunkBatchSizeCalculator), so a replay can't make it the same.
+# The network thread's answer whose body is the client's own measurement: ChunkBatchReceived's rate comes from how long the client took over the batch's chunks (ChunkBatchSizeCalculator), so a replay can't make it the same.
 MEASURED = {'chunk_batch_received'}
 
 
@@ -135,8 +133,7 @@ def decode(name, data):
     if name == 'chat_command':
         return {'command': r.string()}
     if name in ('chat', 'chat_command_signed'):
-        # The timestamp (Instant.now) and the salt (a random long) differ on every send, on any client: left out.
-        # The signatures, the last-seen acknowledgements and their checksum stay raw.
+        # The timestamp (Instant.now) and the salt (a random long) differ on every send, on any client: left out. The signatures, the last-seen acknowledgements and their checksum stay raw.
         text = r.string()
         r.take(16)
         return {'message' if name == 'chat' else 'command': text, 'raw': r.rest()}
@@ -183,6 +180,29 @@ def is_mark(command):
         return False
     word, space, number = command.partition(' ')
     return word == 'wire-mark' and (not space or number.isdigit())
+
+
+def mark_id(command):
+    """The numeric id of a /wire-mark NN command, or None for a bare marker or no mark."""
+    if command is None:
+        return None
+    word, space, number = command.partition(' ')
+    return int(number) if word == 'wire-mark' and space and number.isdigit() else None
+
+
+def mark_ids(entries):
+    """The numeric ids of the capture's /wire-mark NN commands, in order (None for a bare /wire-mark)."""
+    out = []
+    for e in entries:
+        if e.get('dir') != 'c2s' or e.get('state') != 'play' or e.get('name') != 'chat_command':
+            continue
+        try:
+            command = Reader(bytes.fromhex(e.get('data', ''))).string()
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if is_mark(command):
+            out.append(mark_id(command))
+    return out
 
 
 def mark_packet(name, data):
@@ -277,9 +297,11 @@ def number_sequences(run, before):
     return last
 
 
-def first_frame(run, name):
-    """The first tick whose frame sent `name` (the server's answer it carries), or None."""
-    return next((i for i, tick in enumerate(run) if any(n == name for n, _ in tick['frame'])), None)
+def first_frame(run, name, ticks=None):
+    """The first tick in the measured window (0..ticks) whose frame sent `name` (the server's answer it carries),
+    or None."""
+    window = run if ticks is None else run[:ticks + 1]
+    return next((i for i, tick in enumerate(window) if any(n == name for n, _ in tick['frame'])), None)
 
 
 def new_tick():

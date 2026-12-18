@@ -20,6 +20,7 @@ after Sunrise had passed its tick, or (phased) one sent late, is inconclusive. D
 with the capture, so test_wire_stream_parity.py --compare-only DIR reaches the same verdict.
 """
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -35,16 +36,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab  # noqa: E402
 import net_capture  # noqa: E402
 import test_wire_stream_parity as ws  # noqa: E402
+import wire_manifest  # noqa: E402
 import wire_stream  # noqa: E402
 
-# A server packet that reached vanilla less than REPLAY_LATE before its next tick-end came after that tick's frame
-# had started (measured: 0.2, 1.9, 2.1, 5.3 and 8.6 ms before it, taken a tick later; 10.5 ms before it, taken on
-# that tick), so the replay gives it to Sunrise after that tick too. Up to REPLAY_EDGE the tick is uncertain: the
-# scenario is inconclusive.
+# A server packet that reached vanilla less than REPLAY_LATE before its next tick-end came after that tick's frame had started (measured: 0.2, 1.9, 2.1, 5.3 and 8.6 ms before it, taken a tick later; 10.5 ms before it, taken on that tick), so the replay gives it to Sunrise after that tick too. Up to REPLAY_EDGE the tick is uncertain: the scenario is inconclusive.
 REPLAY_LATE = 0.0095
 REPLAY_EDGE = 0.012
-# A phased capture's packets reach the client `phase` after a tick-end, give or take this; a later one came
-# after the hold point, when the server sent it.
+# A phased capture's packets reach the client `phase` after a tick-end, give or take this; a later one came after the hold point, when the server sent it.
 PHASE_SLACK = 0.005
 # The server packets that change how the player moves: only their uncertain ticks are worth listing.
 MOVING = {'set_entity_motion', 'explode', 'player_position', 'player_rotation', 'update_mob_effect',
@@ -96,14 +94,11 @@ class Plan:
             late = before_end is not None and before_end < REPLAY_LATE
             edge = (r['state'] == 'play' and r['name'] in MOVING and before_end is not None
                     and REPLAY_LATE <= before_end < REPLAY_EDGE)
-            # An answer to the client's own packet of this tick (a command's teleport) waits for that packet:
-            # the gate counts the client's packets within the tick too, and its tick-end releases it anyway.
+            # An answer to the client's own packet of this tick (a command's teleport) waits for that packet: the gate counts the client's packets within the tick too, and its tick-end releases it anyway.
             held = (phase is not None and last_end is not None
                     and r['t'] - last_end < phase + PHASE_SLACK)
             if held:
-                # A phased capture (net_capture's phase): a server packet the hold released reached vanilla
-                # `phase` after a tick-end, so it is given to Sunrise as long after the same tick-end; nothing is
-                # uncertain. One the server sent after the hold point arrived when it came, as unphased.
+                # A phased capture (net_capture's phase): a server packet the hold released reached vanilla `phase` after a tick-end, so it is given to Sunrise as long after the same tick-end; nothing is uncertain. One the server sent after the hold point arrived when it came, as unphased.
                 late = edge = False
                 gate = (mark, ticks, 0) if r['state'] == 'play' else None
             elif phase is not None:
@@ -128,27 +123,40 @@ class Replay(threading.Thread):
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(('127.0.0.1', 0))
         self.listener.listen(1)
+        self.listener.settimeout(0.2)
         self.port = self.listener.getsockname()[1]
+        self.stop = threading.Event()
         self.cond = threading.Condition()
         self.mark, self.ticks, self.sent = -1, 0, 0
         self.received = []
         self.done = threading.Event()
         self.error = None
         self.reader = None
-        # {mark: [why]}: what makes the tick Sunrise took a packet on unknown in that scenario (an edge packet,
-        # one sent after the client had passed the tick vanilla took it on, one sent late after its phase point).
+        self.sock = None
+        self.session = None
+        self._out = None
+        # {mark: [why]}: what makes the tick Sunrise took a packet on unknown in that scenario (an edge packet, one sent after the client had passed the tick vanilla took it on, one sent late after its phase point).
         self.uncertain = {}
 
     def run(self):
-        out = open(self.capture, 'w')
         try:
-            sock, _ = self.listener.accept()
+            sock = None
+            while sock is None:
+                if self.stop.is_set():
+                    return
+                try:
+                    sock, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.session = net_capture.Session(1, out, net_capture.load_names(), threading.Lock(), True)
+            self._out = open(self.capture, 'w', encoding='utf-8')
+            self.session = net_capture.Session(1, self._out, net_capture.load_names(), threading.Lock(), True)
             self.sock = sock
             self.reader = threading.Thread(target=self.read, daemon=True)
             self.reader.start()
             for step in self.plan.steps:
+                if self.stop.is_set():
+                    return
                 if step[0] == 'await':
                     self.wait(lambda name=step[1]: name in self.received, f'the client never sent {step[1]}')
                     self.received.remove(step[1])
@@ -167,15 +175,16 @@ class Replay(threading.Thread):
                         if ended is not None:
                             delay = ended + self.phase - time.time()
                             if delay > 0:
-                                time.sleep(delay)
+                                if self.stop.wait(delay):
+                                    return
                             elif delay < -0.02:
                                 self.late += 1
                                 self.doubt(gate[0], f"{row['name']} went out {-delay * 1000:.0f} ms after its phase "
                                            f'point on tick {gate[1]}')
                 if edge:
                     self.doubt(gate[0], f"{row['name']} reached vanilla {REPLAY_LATE * 1000:.1f}-"
-                               f'{REPLAY_EDGE * 1000:.0f} ms before the end of tick {gate[1]}: it may have taken it '
-                               'on either tick')
+                               f"{REPLAY_EDGE * 1000:.0f} ms before the end of tick {gate[1]}: it may have taken it "
+                               "on either tick")
                 self.send(row['id'], bytes.fromhex(row['data']))
         except Exception as e:  # noqa: BLE001 - reported to the runner
             with self.cond:
@@ -184,17 +193,51 @@ class Replay(threading.Thread):
         finally:
             self.done.set()
 
+    def close(self, timeout=30):
+        """Cancel the replay and close its listener, accepted socket and capture file, joining both threads."""
+        self.stop.set()
+        with self.cond:
+            self.cond.notify_all()
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if self.is_alive():
+            self.join(timeout)
+        if self.reader is not None and self.reader.is_alive():
+            self.reader.join(timeout)
+        if self._out is not None and not self._out.closed:
+            self._out.close()
+
     def doubt(self, mark, why):
         """Before the first mark a packet's tick only shifts the settle; from a mark on, that scenario's verdict."""
         if mark >= 0:
             self.uncertain.setdefault(mark, []).append(why)
 
     def wait(self, ready, message, timeout=120):
+        deadline = time.time() + timeout
         with self.cond:
-            if not self.cond.wait_for(lambda: self.error is not None or ready(), timeout):
-                raise TimeoutError(message)
-            if self.error is not None:
-                raise self.error
+            while True:
+                if self.error is not None:
+                    raise self.error
+                if self.stop.is_set():
+                    raise ws.Failed('replay stopped')
+                if ready():
+                    return
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError(message)
+                self.cond.wait(min(remaining, 0.2))
 
     def send(self, packet_id, payload):
         s = self.session
@@ -252,22 +295,33 @@ class Replay(threading.Thread):
                 self.cond.notify_all()
 
 
-def replay(vanilla, scenarios, bin_dir, out, phase=None):
+def replay(vanilla, scenarios, bin_dir, out, phase=None, options=None):
     """Plays `vanilla` (a run's vanilla.jsonl, of `scenarios` in that order) back to Sunrise from `bin_dir`;
-    `out` gets sunrise.jsonl, a copy of vanilla.jsonl and the delivery-timing record (ws.REPLAY_TIMING). Each
-    scenario's problems, as `compare` gives them."""
+    `out` gets sunrise.jsonl, a copy of vanilla.jsonl, manifest.json and the delivery-timing record
+    (ws.REPLAY_TIMING). Each scenario's problems, as `compare` gives them."""
     out = Path(out)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ws.Failed(f'{out} is not an empty folder: the replay writes its captures only into a new one')
+    options = ws.extra_options() if options is None else options
+    try:
+        ws.preflight_options(scenarios, options)
+    except ws.Failed as e:
+        raise ws.Failed(f'replay: {e}')
+    manifest = ws.manifest_for('replay', ['vanilla', 'sunrise'], scenarios, {
+        'resource_pack': False, 'transfer': False, 'transfer_ticks': 0, 'phase': phase,
+        'grim': False, 'server_tps': None, 'options': options})
+    try:
+        rows = wire_manifest.load_rows(vanilla)
+        wire_manifest.reject_errors(rows, vanilla)
+        wire_manifest.validate_capture(manifest, 'vanilla', vanilla)
+    except wire_manifest.ManifestError as e:
+        raise ws.Failed(str(e))
     out.mkdir(parents=True, exist_ok=True)
-    rows = [json.loads(line) for line in open(vanilla)]
+    wire_manifest.write(out, manifest)
     shutil.copy(vanilla, out / 'vanilla.jsonl')
     plan = Plan(rows, phase)
     vanilla_accepts = []  # accepted teleports before each mark, in vanilla's run
-    # Vanilla's ticks between the previous mark (the first: the login) and each mark. The settle before a mark is
-    # timed in wall-clock polls, so it lasts a few ticks more or less from run to run; packets are gated by the
-    # ticks since the last mark, so a Sunrise that marked sooner would get vanilla's last packets before the mark
-    # (a thaw's last attribute updates) only on the scenario's second tick. Sunrise waits for as many ticks.
+    # Vanilla's ticks between the previous mark (the first: the login) and each mark. The settle before a mark is timed in wall-clock polls, so it lasts a few ticks more or less from run to run; packets are gated by the ticks since the last mark, so a Sunrise that marked sooner would get vanilla's last packets before the mark (a thaw's last attribute updates) only on the scenario's second tick. Sunrise waits for as many ticks.
     window_ticks, accepted, ticks = [], 0, 0
     for r in rows:
         if r.get('dir') == 'c2s' and r.get('name') == 'accept_teleportation':
@@ -280,60 +334,69 @@ def replay(vanilla, scenarios, bin_dir, out, phase=None):
             ticks = 0
     if len(vanilla_accepts) != len(scenarios):
         raise ws.Failed(f'the capture has {len(vanilla_accepts)} scenarios, {len(scenarios)} named')
-    replay = Replay(plan, out / 'sunrise.jsonl', phase)
-    replay.start()
     work = Path(tempfile.mkdtemp(prefix='hz-wire-replay-'))
-    saved = {var: os.environ.get(var) for var in ('SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME',
-                                                  'XDG_CONFIG_HOME')}
-    for var, sub in (('SUNRISE_HOME', 'home'), ('SUNRISE_LAUNCHER_HOME', 'launcher'), ('XDG_DATA_HOME', 'data'),
-                     ('XDG_CONFIG_HOME', 'config')):
-        (work / 'env' / sub).mkdir(parents=True)
-        os.environ[var] = str(work / 'env' / sub)
-    os.environ.update(lab.game_env(SUNRISE_TELEMETRY_URL='off'))
-    scripts = work / 'scripts'
-    scripts.mkdir()
-    client = None
-    try:
+    environment = lab.game_env(SUNRISE_TELEMETRY_URL='off')
+    saved = {var: os.environ.get(var) for var in {
+        'SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', *environment}}
+    replay_thread = None
+    with contextlib.ExitStack() as stack:
+        def restore_env():
+            for var, value in saved.items():
+                if value is None:
+                    os.environ.pop(var, None)
+                else:
+                    os.environ[var] = value
+        stack.callback(restore_env)
+
+        def preserve_and_cleanup():
+            log = work / 'sunrise' / 'home' / 'logs' / 'latest.log'
+            if log.exists():
+                shutil.copy(log, out / 'sunrise-client.log')
+            shutil.rmtree(work, ignore_errors=True)
+        stack.callback(preserve_and_cleanup)
+
+        for var, sub in (('SUNRISE_HOME', 'home'), ('SUNRISE_LAUNCHER_HOME', 'launcher'),
+                         ('XDG_DATA_HOME', 'data'), ('XDG_CONFIG_HOME', 'config')):
+            (work / 'env' / sub).mkdir(parents=True)
+            os.environ[var] = str(work / 'env' / sub)
+        os.environ.update(environment)
+        scripts = work / 'scripts'
+        scripts.mkdir()
+        replay_thread = Replay(plan, out / 'sunrise.jsonl', phase)
+        replay_thread.start()
+        stack.callback(replay_thread.close)
         # WIRE_STREAM_EXTRAS: the same sunrise-extras.txt as a live Sunrise client's.
         extras = os.environ.get('WIRE_STREAM_EXTRAS', '').replace(',', '\n') or None
         client = ws.SunriseClient(Path(bin_dir).resolve(), lab.LOCAL / 'sunrise-client' / lab.VERSION,
-                                  work / 'sunrise', f'127.0.0.1:{replay.port}', scripts, extras)
+                                  work / 'sunrise', f'127.0.0.1:{replay_thread.port}', scripts, extras)
+        stack.callback(client.close)
         counts = ws.ClientCounts(out / 'sunrise.jsonl')
         for index, (name, need) in enumerate(zip(scenarios, vanilla_accepts)):
             ws.settle(counts, need)
-            replay.wait(lambda index=index: (replay.mark, replay.ticks) >= (index - 1, window_ticks[index]),
-                        f'Sunrise never reached tick {window_ticks[index]} before mark {index}')
-            if replay.error:
-                raise replay.error
+            replay_thread.wait(lambda index=index: (replay_thread.mark, replay_thread.ticks)
+                               >= (index - 1, window_ticks[index]),
+                               f'Sunrise never reached tick {window_ticks[index]} before mark {index}')
+            if replay_thread.error:
+                raise replay_thread.error
             path = scripts / f'{name}-sunrise.json'
-            path.write_text(json.dumps(ws.script(name, ws.SCENARIOS[name], True)))
+            path.write_text(json.dumps(ws.script(name, ws.SCENARIOS[name], index)))
             client.play(path, name, timeout=max(60, ws.SCENARIOS[name]['ticks'] / 20 + 30))
-        if not replay.done.wait(60):
+        if not replay_thread.done.wait(60):
             raise ws.Failed("the replay never finished sending vanilla's server stream")
-    finally:
-        if client:
-            client.close()
-        if replay.reader is not None:
-            replay.reader.join(30)
-        # Sunrise's own log, kept beside the capture.
-        for log in (work / 'sunrise').glob('*.log'):
-            shutil.copy(log, out / f'sunrise-{log.name}')
-        shutil.rmtree(work, ignore_errors=True)
-        for var, value in saved.items():
-            if value is None:
-                os.environ.pop(var, None)
-            else:
-                os.environ[var] = value
-    if replay.error:
-        raise ws.Failed(f'replay: {replay.error}')
-    if replay.reader is not None and replay.reader.is_alive():
+        if replay_thread.error:
+            raise replay_thread.error
+    if replay_thread.error:
+        raise ws.Failed(f'replay: {replay_thread.error}')
+    if replay_thread.reader is not None and replay_thread.reader.is_alive():
         raise ws.Failed("replay: the receiver never saw Sunrise's connection close")
-    if replay.late:
-        print(f'replay: {replay.late} packets went out more than 20 ms after their phase point (Sunrise was ahead)')
-    uncertain = {scenarios[mark]: why for mark, why in sorted(replay.uncertain.items()) if mark < len(scenarios)}
+    if replay_thread.late:
+        print(f'replay: {replay_thread.late} packets went out more than 20 ms after their phase point '
+              '(Sunrise was ahead)')
+    uncertain = {scenarios[mark]: why for mark, why in sorted(replay_thread.uncertain.items())
+                 if mark < len(scenarios)}
     (out / ws.REPLAY_TIMING).write_text(json.dumps({'scenarios': list(scenarios), 'uncertain': uncertain}, indent=1))
     return ws.compare({'vanilla': out / 'vanilla.jsonl', 'sunrise': out / 'sunrise.jsonl'}, scenarios, True,
-                      uncertain)
+                      uncertain, manifest)
 
 
 def main():
