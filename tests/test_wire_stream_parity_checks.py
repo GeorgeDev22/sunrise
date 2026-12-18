@@ -50,7 +50,7 @@ LOGIN = row(1, 's2c', 'play', 'login', b'\x00\x00\x00\x2a')
 TICK_END = row(1, 'c2s', 'play', 'client_tick_end')
 
 
-def mark(ident=0):
+def mark(ident='walk'):
     text = f'wire-mark {ident}'.encode()
     return row(1, 'c2s', 'play', 'chat_command', varint(len(text)) + text)
 
@@ -180,7 +180,6 @@ class CaptureValidatorTest(unittest.TestCase):
 
     def test_a_truncated_capture_is_rejected(self):
         whole = [LOGIN, mark(), TICK_END]
-        short = [LOGIN, mark(), TICK_END, mark(1)]  # first scenario has no tick end after its mark? rebuild
         short = [LOGIN, mark()]  # ended inside the measured window
         captures = {'vanilla': self.capture('vanilla', whole), 'sunrise': self.capture('sunrise', short)}
         with self.assertRaises(harness.Failed):
@@ -191,7 +190,7 @@ class CaptureValidatorTest(unittest.TestCase):
             harness.compare(captures, ['walk'], False, None, manifest())
 
     def test_a_missing_or_wrong_mark_id_is_rejected(self):
-        rows = [LOGIN, mark(3), TICK_END]
+        rows = [LOGIN, mark('idle'), TICK_END]
         captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
         with self.assertRaises(harness.Failed):
             harness.compare(captures, ['walk'], False, None, manifest())
@@ -202,14 +201,25 @@ class CaptureValidatorTest(unittest.TestCase):
         with self.assertRaises(harness.Failed):
             harness.compare(captures, ['walk'], False, None, manifest(transfer=True, transfer_ticks=2))
         # A second connection with fewer play ticks than required is truncated too.
-        short = rows + [row(2, 'c2s', 'handshake', 'intention'), row(2, 'c2s', 'play', 'client_tick_end')]
+        def handshake(intent):
+            host = b'localhost'
+            return row(2, 'c2s', 'handshake', 'intention',
+                       varint(1) + varint(len(host)) + host + b'\x63\xdd' + varint(intent))
+
+        transferred_tick = row(2, 'c2s', 'play', 'client_tick_end')
+        short = rows + [handshake(3), transferred_tick]
         captures = {'vanilla': self.capture('vanilla2', short), 'sunrise': self.capture('sunrise2', short)}
         with self.assertRaises(harness.Failed):
             harness.compare(captures, ['walk'], False, None, manifest(transfer=True, transfer_ticks=2))
-        full = short + [row(2, 'c2s', 'play', 'client_tick_end')]
+        full = short + [transferred_tick]
+        options = manifest(transfer=True, transfer_ticks=2)
         captures = {'vanilla': self.capture('vanilla3', full), 'sunrise': self.capture('sunrise3', full)}
-        self.assertEqual(harness.compare(captures, ['walk'], False, None,
-                                        manifest(transfer=True, transfer_ticks=2)), [('walk', [])])
+        self.assertEqual(harness.compare(captures, ['walk'], manifest=options), [('walk', [])])
+        for bad in (rows + [handshake(2), transferred_tick, transferred_tick],
+                    [LOGIN, mark(), handshake(3), transferred_tick, transferred_tick]):
+            with self.subTest(rows=bad), self.assertRaises(harness.Failed):
+                harness.compare({**captures, 'sunrise': self.capture('sunrise_bad', bad)},
+                                ['walk'], manifest=options)
 
     def test_required_pack_manifest_validates_row_exchange_in_order(self):
         config = [push(), pack_answer(3), pack_answer(4), pack_answer(0)]
@@ -230,7 +240,7 @@ class CaptureValidatorTest(unittest.TestCase):
             harness.compare({'vanilla': v2, 'sunrise': s2}, ['walk'], False, None, m)
 
     def test_required_options_are_a_manifest_precondition(self):
-        rows = [LOGIN, mark(), TICK_END]
+        rows = [LOGIN, mark('toggle_keys'), TICK_END]
         captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
         self.assertIn(('toggle_keys', {'toggleSprint': 'true', 'toggleCrouch': 'true'}),
                       harness.option_mismatches(['toggle_keys'], {}))
@@ -243,16 +253,26 @@ class CaptureValidatorTest(unittest.TestCase):
                                          manifest(scenarios=('toggle_keys',), ticks=(0,), options={
                                              'toggleSprint': 'true', 'toggleCrouch': 'true'})), [('toggle_keys', [])])
 
-    def test_scripts_carry_stable_ids_and_expected_oracle_events_are_checked(self):
-        spec = harness.script('walk', harness.SCENARIOS['walk'], 4)
-        self.assertEqual((spec['name'], spec['id']), ('walk', 4))
-        # tnt_minecart declares an exploded server packet in its window; a capture without it is reported.
-        rows = [LOGIN, mark(), TICK_END]
-        captures = {'vanilla': self.capture('vanilla', rows), 'sunrise': self.capture('sunrise', rows)}
-        m = manifest(scenarios=('tnt_minecart',), ticks=(0,))
-        result = harness.compare(captures, ['tnt_minecart'], False, None, m)
-        self.assertTrue(result[0][1])
-        self.assertIn('never sent/received s2c explode', result[0][1][0])
+    def test_script_carries_its_scenario_name_as_the_wire_id(self):
+        spec = harness.script('walk', harness.SCENARIOS['walk'])
+        self.assertEqual((spec['name'], spec['id']), ('walk', 'walk'))
+
+    def test_an_expected_event_must_arrive_inside_its_window(self):
+        name = 'tnt_minecart'
+        prefix = [LOGIN, mark(name)]
+        explosion = row(1, 's2c', 'play', 'explode')
+        m = manifest(scenarios=(name,))
+        for expected, actions in ((True, [explosion, TICK_END]), (False, [TICK_END, explosion])):
+            with self.subTest(inside_window=expected):
+                rows = prefix + actions
+                captures = {who: self.capture(who, rows) for who in ('vanilla', 'sunrise')}
+                [(scenario, problems)] = harness.compare(captures, [name], manifest=m)
+                self.assertEqual(scenario, name)
+                if expected:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertEqual(len(problems), 2)
+                    self.assertTrue(all('never sent/received s2c explode' in p for p in problems))
 
 
 class ReplayLifecycleTest(unittest.TestCase):

@@ -184,9 +184,20 @@ def validate_transfer(rows, path, who, required_ticks):
     conn2 = [r for r in rows if r.get('conn') == 2 and 'name' in r]
     if not conn2:
         raise ManifestError(f'{path}: {who} made no second connection after the transfer')
-    if not any(r.get('dir') == 'c2s' and r.get('state') == 'handshake' and r.get('name') == 'intention'
-               for r in conn2):
-        raise ManifestError(f'{path}: {who} transferred no handshake on the second connection')
+    handshake = next((r for r in conn2 if r.get('dir') == 'c2s'
+                      and r.get('state') == 'handshake' and r.get('name') == 'intention'), None)
+    if handshake is None:
+        raise ManifestError(f'{path}: {who} sent no handshake on the second connection')
+    try:
+        reader = wire_stream.Reader(bytes.fromhex(handshake['data']))
+        reader.varint()
+        reader.string()
+        reader.short()
+        intent = reader.varint()
+    except (KeyError, ValueError, IndexError) as error:
+        raise ManifestError(f'{path}: {who} sent a malformed second handshake') from error
+    if intent != 3:
+        raise ManifestError(f'{path}: {who} opened its second connection with intent {intent}, expected transfer')
     ticks = sum(r.get('dir') == 'c2s' and r.get('state') == 'play' and r.get('name') == 'client_tick_end'
                 for r in conn2)
     if ticks < required_ticks:
@@ -208,11 +219,12 @@ def validate_capture(manifest, who, capture):
     rows = load_rows(path)
     reject_errors(rows, path)
     packets = [r for r in rows if r.get('event') != 'capture_end']
-    expected = list(range(len(manifest['scenarios'])))
-    marks = wire_stream.mark_ids(packets)
+    first_connection = [r for r in packets if r.get('conn') == 1]
+    expected = manifest['scenarios']
+    marks = wire_stream.mark_ids(first_connection)
     if marks != expected:
         raise ManifestError(f'{path}: scenario marks {marks}, expected {expected}')
-    runs = wire_stream.scenarios(packets, exact=manifest['mode'] == 'replay')
+    runs = wire_stream.scenarios(first_connection, exact=manifest['mode'] == 'replay')
     if len(runs) != len(manifest['scenarios']):
         raise ManifestError(f'{path}: {len(runs)} marked scenarios, expected {len(manifest["scenarios"])}')
     for name, run in zip(manifest['scenarios'], runs):

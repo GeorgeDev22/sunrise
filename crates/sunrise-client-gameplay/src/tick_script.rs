@@ -10,7 +10,7 @@ pub struct TickScript {
 
 pub struct Running {
     name: String,
-    id: Option<u32>,
+    id: Option<String>,
     ticks: u32,
     steps: BTreeMap<u32, Vec<String>>, // LOOKUP
     tick: u32,
@@ -39,8 +39,8 @@ impl TickScript {
         self.running = Some(script);
     }
     /// The scenario's stable run id (`/wire-mark ID`), when the script carries one.
-    pub fn id(&self) -> Option<u32> {
-        self.running.as_ref().and_then(|r| r.id)
+    pub fn id(&self) -> Option<&str> {
+        self.running.as_ref().and_then(|r| r.id.as_deref())
     }
     /// This tick's lines, and the scenario's name once its ticks have run; `None` when nothing plays.
     pub fn advance(&mut self) -> Option<(Vec<String>, Option<String>)> {
@@ -70,10 +70,7 @@ pub fn parse(text: &str) -> Option<Running> {
     }
     Some(Running {
         name: json.get("name")?.as_str()?.to_owned(),
-        id: json
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| u32::try_from(n).ok()),
+        id: json.get("id").and_then(|v| v.as_str()).map(str::to_owned),
         ticks: u32::try_from(json.get("ticks")?.as_u64()?).ok()?,
         steps,
         tick: 0,
@@ -122,8 +119,9 @@ mod tests {
         assert_eq!((s.name.as_str(), s.ticks), ("walk", 40));
         assert_eq!(s.steps[&20], ["key w up", "look 90 0"]);
         assert!(parse(r#"{"name":"x","ticks":1,"steps":{"a":[]}}"#).is_none());
-        let numbered = parse(r#"{"name":"walk","id":7,"ticks":1,"steps":{}}"#).unwrap();
-        assert_eq!(numbered.id(), Some(7));
+        let mut script = TickScript::default();
+        script.start(parse(r#"{"name":"walk","id":"walk","ticks":1,"steps":{}}"#).unwrap());
+        assert_eq!(script.id(), Some("walk"));
     }
 
     #[test]

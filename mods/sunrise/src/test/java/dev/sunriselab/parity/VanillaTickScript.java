@@ -76,7 +76,7 @@ public final class VanillaTickScript {
     private static Script running;
     private static int tick;
 
-    private record Script(String name, int id, int ticks, Map<Integer, List<String>> steps, Path path) {}
+    private record Script(String name, String id, int ticks, Map<Integer, List<String>> steps, Path path) {}
 
     private static final class ScriptError extends RuntimeException {
         ScriptError(String message) {
@@ -123,7 +123,7 @@ public final class VanillaTickScript {
             }
             steps.put(Integer.parseInt(e.getKey()), lines);
         }
-        int id = json.has("id") ? json.get("id").getAsInt() : -1;
+        String id = json.has("id") ? json.get("id").getAsString() : null;
         return new Script(json.get("name").getAsString(), id, json.get("ticks").getAsInt(), steps, path);
     }
 
@@ -267,7 +267,7 @@ public final class VanillaTickScript {
             tick = 0;
             setNativeModifier(224, false);
             setNativeModifier(225, false);
-            mc.player.connection.sendCommand(running.id() >= 0 ? "wire-mark " + running.id() : "wire-mark");
+            mc.player.connection.sendCommand(running.id() != null ? "wire-mark " + running.id() : "wire-mark");
         }
         try {
             grab(mc);
