@@ -100,11 +100,11 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
     use sunrise_core::nbt::Tag;
     use sunrise_gameplay_common::game::Hit;
     use sunrise_gameplay_common::game::minecarts::{CartKind, Minecart, cart_key};
-    use sunrise_protocol::packets::play;
+    use sunrise_level::chunk::Chunk;
     use sunrise_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
+    use sunrise_protocol::packets::play;
     use sunrise_sim::first_person_sim::Hand;
     use sunrise_sim::motion::PlayerMotion;
-    use sunrise_level::chunk::Chunk;
 
     crate::game::native_entity_refs::tests::with_client_game(|game| {
         game.with_here(|game, lp| {
@@ -112,10 +112,10 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
             game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
-            lp.common.pl.player.set_live(PlayerMotion::new(
-                game.motion,
-                Vec3::new(0.5, 64.0, 0.5),
-            ));
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
             lp.common
                 .lv
                 .world
@@ -199,25 +199,43 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                         _ => {}
                     }
                 }
-                let swing = lp.common.pl.swing.current.map(|c| {
-                    (c.hand, c.animation.kind, c.animation.duration)
-                });
+                let swing = lp
+                    .common
+                    .pl
+                    .swing
+                    .current
+                    .map(|c| (c.hand, c.animation.kind, c.animation.duration));
                 (swing.is_some(), sent, swing)
             };
 
             (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 0.0);
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:ender_eye", 4), [0, 63, 2]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:ender_eye", 4),
+                    [0, 63, 2]
+                ),
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6))),
                 "into an empty frame"
             );
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:compass", 4), [0, 63, 10]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:compass", 4),
+                    [0, 63, 10]
+                ),
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6))),
                 "on a lodestone"
             );
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:minecart", 4), [0, 64, 6]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:minecart", 4),
+                    [0, 64, 6]
+                ),
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6))),
                 "on a rail"
             );
@@ -227,7 +245,12 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                 "MinecartItem.useOn shrinks the stack on this client too"
             );
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:minecart", 4), [0, 63, 8]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:minecart", 4),
+                    [0, 63, 8]
+                ),
                 (false, vec!["use_item_on"], None),
                 "off a rail"
             );
@@ -237,7 +260,12 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                 Arc::from(["minecraft:minecart_improvements".to_owned()]);
             add_cart(game, lp, 901, Vec3::new(2.5, 64.0625, 6.5));
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:minecart", 4), [2, 64, 6]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:minecart", 4),
+                    [2, 64, 6]
+                ),
                 (false, vec!["use_item_on"], None),
                 "onto another cart"
             );
@@ -246,8 +274,17 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             for (id, y, x, swung) in [(902, 63.38, 4, true), (903, 64.78, 6, false)] {
                 add_cart(game, lp, id, Vec3::new(f64::from(x) + 0.5, y, 6.5));
                 assert_eq!(
-                    click(game, lp, ItemStack::new("minecraft:minecart", 4), [x, 64, 6]),
-                    (swung, vec!["use_item_on"], swung.then_some((Hand::Main, 1, 6))),
+                    click(
+                        game,
+                        lp,
+                        ItemStack::new("minecraft:minecart", 4),
+                        [x, 64, 6]
+                    ),
+                    (
+                        swung,
+                        vec!["use_item_on"],
+                        swung.then_some((Hand::Main, 1, 6))
+                    ),
                     "a cart at y={y} against the snapped box"
                 );
             }
@@ -273,12 +310,22 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             );
             add_cart(game, lp, 904, Vec3::new(8.5, 64.78, 6.5));
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:minecart", 1), [8, 64, 6]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:minecart", 1),
+                    [8, 64, 6]
+                ),
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6))),
                 "tagged stone below a rail is not snapped to"
             );
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:minecart", 1), [8, 63, 6]),
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:minecart", 1),
+                    [8, 63, 6]
+                ),
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6))),
                 "clicking the tagged non-rail stone spawns flat"
             );
@@ -316,7 +363,9 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                 "the minecart swing keeps the stack's interact animation"
             );
             assert_eq!(
-                lp.common.pl.inventory[0].as_ref().map(|s| (s.item.clone(), s.count)),
+                lp.common.pl.inventory[0]
+                    .as_ref()
+                    .map(|s| (s.item.clone(), s.count)),
                 Some(("minecraft:bowl".into(), 1)),
                 "a one-cart stack leaves its use_remainder"
             );
@@ -348,7 +397,9 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                 (true, vec!["use_item_on"], Some((Hand::Main, 1, 6)))
             );
             assert_eq!(
-                lp.common.pl.inventory[0].as_ref().map(|s| (s.item.clone(), s.count)),
+                lp.common.pl.inventory[0]
+                    .as_ref()
+                    .map(|s| (s.item.clone(), s.count)),
                 Some(("minecraft:minecart".into(), 1)),
                 "creative keeps the cart"
             );
@@ -359,13 +410,24 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             // both PASS, so the off hand's torch is tried.
             (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 90.0);
             assert_eq!(
-                click(game, lp, ItemStack::new("minecraft:ender_eye", 1), [0, 63, 0]).1,
+                click(
+                    game,
+                    lp,
+                    ItemStack::new("minecraft:ender_eye", 1),
+                    [0, 63, 0]
+                )
+                .1,
                 ["use_item_on", "use_item", "off_hand_use_item_on"],
                 "its own ray meets a frame"
             );
             // The cached crosshair on a filled frame, the live ray elsewhere: the use starts.
             (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 0.0);
-            let (_, sent, _) = click(game, lp, ItemStack::new("minecraft:ender_eye", 1), [0, 63, 4]);
+            let (_, sent, _) = click(
+                game,
+                lp,
+                ItemStack::new("minecraft:ender_eye", 1),
+                [0, 63, 4],
+            );
             assert_eq!(
                 sent,
                 ["use_item_on", "use_item"],
@@ -426,10 +488,10 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                 let (mut peer, _writer) = connect_menu_test(game, lp);
                 peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
                     .unwrap();
-                lp.common.pl.player.set_live(PlayerMotion::new(
-                    game.motion,
-                    Vec3::new(4.5, 100.0, 4.5),
-                ));
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(4.5, 100.0, 4.5)));
                 (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 30.0);
                 lp.common.pl.offhand = None;
                 lp.common.pl.selected = 0;
@@ -520,9 +582,12 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                             _ => {}
                         }
                     }
-                    let swing = lp.common.pl.swing.current.map(|c| {
-                        (c.hand, c.animation.kind, c.animation.duration)
-                    });
+                    let swing = lp
+                        .common
+                        .pl
+                        .swing
+                        .current
+                        .map(|c| (c.hand, c.animation.kind, c.animation.duration));
                     (sent, swing)
                 };
 
@@ -559,10 +624,21 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                 );
                 let pig = place(game, lp, 7, "minecraft:pig");
                 lp.common.lv.bodies.mobs.get_mut(pig).unwrap().extra.age = -24000;
-                assert_eq!(answer(game, lp, pig, saddle()), "None", "a baby pig can't wear it");
+                assert_eq!(
+                    answer(game, lp, pig, saddle()),
+                    "None",
+                    "a baby pig can't wear it"
+                );
 
                 let pig = place(game, lp, 7, "minecraft:pig");
-                lp.common.lv.bodies.mobs.get_mut(pig).unwrap().extra.set_saddled(true);
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(pig)
+                    .unwrap()
+                    .extra
+                    .set_saddled(true);
                 assert_eq!(
                     answer(game, lp, pig, saddle()),
                     "Some(Mob(Success))",
@@ -595,7 +671,12 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
 
                 let pig = place(game, lp, 7, "minecraft:pig");
                 assert_eq!(
-                    answer(game, lp, pig, saddle_patched("minecraft:carrot", Some(None))),
+                    answer(
+                        game,
+                        lp,
+                        pig,
+                        saddle_patched("minecraft:carrot", Some(None))
+                    ),
                     "Some(Mob(Consume))",
                     "the pig's food comes first"
                 );
@@ -666,7 +747,9 @@ fn a_mob_answers_first_and_then_the_stacks_own_equippable() {
                     "the bare adult swallows the stick without a client swing"
                 );
                 assert_eq!(
-                    lp.common.pl.inventory[0].as_ref().map(|s| (s.item.clone(), s.count)),
+                    lp.common.pl.inventory[0]
+                        .as_ref()
+                        .map(|s| (s.item.clone(), s.count)),
                     None,
                     "the swallowed stick is consumed on the client"
                 );
@@ -697,8 +780,8 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
     use sunrise_gameplay_common::game::GuestUse;
     use sunrise_gameplay_common::game::Hit;
     use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
-    use sunrise_gameplay_common::game::minecarts::cart_key;
     use sunrise_gameplay_common::game::minecarts::CartKind;
+    use sunrise_gameplay_common::game::minecarts::cart_key;
     use sunrise_sim::first_person_sim::Hand;
 
     crate::game::remote::interaction_event_tests::with_interaction_server_game(|game, lp| {
@@ -706,9 +789,8 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
         let mut features = game.level.enabled_features.to_vec();
         features.push("minecraft:minecart_improvements".into());
         game.level.enabled_features = features.into();
-        game.ui.rules = sunrise_game_data::gamerules::GameRules::with_features(
-            &game.level.enabled_features,
-        );
+        game.ui.rules =
+            sunrise_game_data::gamerules::GameRules::with_features(&game.level.enabled_features);
         let rail = game
             .pack
             .assets
@@ -760,20 +842,22 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
         let swings = lp.common.pl.swings_started;
         lp.common.pl.swing = Default::default();
         assert!(
-            game.with_hand(lp, Hand::Main, |game, lp| {
-                game.use_hand(lp, Some(&hit))
-            })
-            .unwrap()
+            game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
+                .unwrap()
         );
         assert_eq!(lp.common.pl.swings_started, swings + 1);
         assert_eq!(
-            lp.common.pl.swing.current.map(|c| {
-                (c.hand, c.animation.kind, c.animation.duration)
-            }),
+            lp.common
+                .pl
+                .swing
+                .current
+                .map(|c| { (c.hand, c.animation.kind, c.animation.duration) }),
             Some((Hand::Main, 2, 9))
         );
         assert_eq!(
-            lp.common.pl.inventory[0].as_ref().map(|s| (s.item.clone(), s.count)),
+            lp.common.pl.inventory[0]
+                .as_ref()
+                .map(|s| (s.item.clone(), s.count)),
             Some(("minecraft:bowl".into(), 1))
         );
         assert!(lp.common.pl.cooldowns.is_on_cooldown("test:cart"));
@@ -783,7 +867,10 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
         assert_eq!(base.position(), Vec3::new(0.5, 64.0 + 0.1, 0.5));
         assert_eq!(base.yaw, 270.0);
         let id = base.id.get();
-        assert_eq!(lp.common.lv.bodies.carts.get(key).unwrap().kind, CartKind::Rideable);
+        assert_eq!(
+            lp.common.lv.bodies.carts.get(key).unwrap().kind,
+            CartKind::Rideable
+        );
         assert_eq!(cart_key(CartKind::Rideable), base.kind);
 
         // A second cart in the snapped box is terminal FAIL: no swing, no predict echo, no shrink.
@@ -792,10 +879,8 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
         game.server.use_failed = false;
         let swings = lp.common.pl.swings_started;
         assert!(
-            game.with_hand(lp, Hand::Main, |game, lp| {
-                game.use_hand(lp, Some(&hit))
-            })
-            .unwrap()
+            game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
+                .unwrap()
         );
         assert!(game.server.use_failed);
         assert_eq!(lp.common.pl.swings_started, swings);
