@@ -1407,13 +1407,13 @@ impl Title {
         use crate::multiplayer::{ParentScreen, Screen};
         match &self.mode {
             Mode::Multiplayer(screen @ Screen::List { .. }) => {
-                ParentScreen::Multiplayer(std::sync::Arc::new(screen.clone()))
+                ParentScreen::Multiplayer(std::rc::Rc::new(screen.clone()))
             }
             Mode::Multiplayer(_) => self
                 .multiplayer_parent
                 .clone()
                 .unwrap_or(ParentScreen::Title),
-            Mode::Realms(screen) => ParentScreen::Realms(std::sync::Arc::new(screen.clone())),
+            Mode::Realms(screen) => ParentScreen::Realms(std::rc::Rc::new(screen.clone())),
             _ => ParentScreen::Title,
         }
     }
@@ -1424,7 +1424,7 @@ impl Title {
             Mode::Realms(screen) => match screen.poll() {
                 crate::realms::Outcome::Connect(address) => Some((
                     address,
-                    crate::multiplayer::ParentScreen::Realms(std::sync::Arc::new(screen.clone())),
+                    crate::multiplayer::ParentScreen::Realms(std::rc::Rc::new(screen.clone())),
                 )),
                 _ => None,
             },
@@ -2520,7 +2520,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         name: None,
                         lan: false,
                         realm: true,
-                        parent: crate::multiplayer::ParentScreen::Realms(std::sync::Arc::new(
+                        parent: crate::multiplayer::ParentScreen::Realms(std::rc::Rc::new(
                             screen.clone(),
                         )),
                     },
@@ -3124,7 +3124,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         name: None,
                         lan: false,
                         realm: true,
-                        parent: crate::multiplayer::ParentScreen::Realms(std::sync::Arc::new(
+                        parent: crate::multiplayer::ParentScreen::Realms(std::rc::Rc::new(
                             screen.clone(),
                         )),
                     },
@@ -3638,7 +3638,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     fn open_multiplayer(&mut self, mut next: crate::multiplayer::Screen) {
         let parent = match &self.mode {
             Mode::Multiplayer(screen @ crate::multiplayer::Screen::List { .. }) => Some(
-                crate::multiplayer::ParentScreen::Multiplayer(std::sync::Arc::new(screen.clone())),
+                crate::multiplayer::ParentScreen::Multiplayer(std::rc::Rc::new(screen.clone())),
             ),
             _ => None,
         };

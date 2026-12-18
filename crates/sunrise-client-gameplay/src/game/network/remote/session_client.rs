@@ -215,13 +215,13 @@ impl crate::game::ClientGame<'_> {
         // createDisconnectScreen restores the ConnectScreen/RealmsConnect parent; fallbacks use the title or a fresh list.
         let parent = self.client.connection_parent.clone().unwrap_or_else(|| {
             if realm {
-                ParentScreen::Realms(std::sync::Arc::new(
+                ParentScreen::Realms(std::rc::Rc::new(
                     sunrise_client::realms::Screen::from_title(Some(saves.clone())),
                 ))
             } else if had_integrated {
                 ParentScreen::Title
             } else {
-                ParentScreen::Multiplayer(std::sync::Arc::new(
+                ParentScreen::Multiplayer(std::rc::Rc::new(
                     sunrise_client::multiplayer::Screen::list(&saves),
                 ))
             }

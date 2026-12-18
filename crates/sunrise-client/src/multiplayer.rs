@@ -206,9 +206,9 @@ pub enum ParentScreen {
     /// A world's own server (no `ServerData`): the title.
     Title,
     /// `JoinMultiplayerScreen` as it was when the join started.
-    Multiplayer(Arc<Screen>),
+    Multiplayer(std::rc::Rc<Screen>),
     /// `RealmsConnect`'s online screen as it was when the join started.
-    Realms(Arc<crate::realms::Screen>),
+    Realms(std::rc::Rc<crate::realms::Screen>),
 }
 impl ParentScreen {
     pub fn is_realm(&self) -> bool {
@@ -233,8 +233,10 @@ impl PartialEq for ParentScreen {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Title, Self::Title) => true,
-            (Self::Multiplayer(a), Self::Multiplayer(b)) => Arc::ptr_eq(a, b) || a.id() == b.id(),
-            (Self::Realms(a), Self::Realms(b)) => Arc::ptr_eq(a, b),
+            (Self::Multiplayer(a), Self::Multiplayer(b)) => {
+                std::rc::Rc::ptr_eq(a, b) || a.id() == b.id()
+            }
+            (Self::Realms(a), Self::Realms(b)) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -2634,7 +2636,7 @@ mod tests {
                 )),
                 bug_report_link: Some("https://example.net/bugs".into()),
             },
-            ParentScreen::Multiplayer(Arc::new(Screen::list(saves))),
+            ParentScreen::Multiplayer(std::rc::Rc::new(Screen::list(saves))),
         );
         let rows: Vec<(f32, f32, u8)> = lost
             .buttons(427.0, 253.0)
@@ -2670,8 +2672,9 @@ mod tests {
             bug_report_link: Some("https://example.net/bugs".into()),
         };
         let lost = |parent| Screen::disconnected(details(), parent);
-        let list = || ParentScreen::Multiplayer(Arc::new(Screen::list(saves)));
-        let realms = || ParentScreen::Realms(Arc::new(crate::realms::Screen::with_saves(None)));
+        let list = || ParentScreen::Multiplayer(std::rc::Rc::new(Screen::list(saves)));
+        let realms =
+            || ParentScreen::Realms(std::rc::Rc::new(crate::realms::Screen::with_saves(None)));
         // Tab walks Report to Server, then Back, and wraps; Shift+Tab walks back.
         let mut screen = lost(list());
         let ids: Vec<u8> = screen.buttons(size.0, size.1).iter().map(|b| b.5).collect();

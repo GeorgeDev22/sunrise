@@ -610,7 +610,7 @@ pub(in crate::game) fn accept_tcp(
 fn a_bundled_transfer_starts_the_next_session_before_later_members() {
     with_probe(|game, witness| {
         game.with_here(|game, lp| {
-            let parent = sunrise_client::multiplayer::ParentScreen::Multiplayer(Arc::new(
+            let parent = sunrise_client::multiplayer::ParentScreen::Multiplayer(std::rc::Rc::new(
                 sunrise_client::multiplayer::Screen::Direct {
                     address: "transfer-parent".into(),
                 },

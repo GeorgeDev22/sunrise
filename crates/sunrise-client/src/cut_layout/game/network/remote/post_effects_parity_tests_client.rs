@@ -499,7 +499,7 @@ pub(crate) fn disconnect_report_terminal_to_title_case(case_name: &str) {
         game.with_here(|game, lp| {
             game.client.title.0 = None;
             let (client, _server) = Pipe::pair();
-            let parent = multiplayer::ParentScreen::Multiplayer(std::sync::Arc::new(
+            let parent = multiplayer::ParentScreen::Multiplayer(std::rc::Rc::new(
                 multiplayer::Screen::Direct {
                     address: "parent-marker".into(),
                 },
