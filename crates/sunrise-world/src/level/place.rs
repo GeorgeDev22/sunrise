@@ -12,6 +12,7 @@ use super::{
 use crate::{fluid::FluidState, registry::BlockStateId};
 use sunrise_core::{
     geometry::{Axis, Direction, Vec3, trig},
+    mth,
     position::BlockPos,
     random::RandomSource,
 };
@@ -91,6 +92,7 @@ pub enum PlaceOutcome {
 #[derive(Debug)]
 pub struct AppliedPlacement {
     pub context: PlacementContext,
+    pub initial_state: BlockStateId,
     pub state: BlockStateId,
     /// Whether the block after the write belongs to the selected placement state.
     pub matches_candidate: bool,
@@ -212,13 +214,13 @@ pub(crate) fn ordered_by_nearest(yaw: f32, pitch: f32) -> [Direction; 6] {
 
 /// `Direction.fromYRot`.
 pub(crate) fn from_y_rot(yaw: f64) -> Direction {
-    let value = ((yaw / 90.0 + 0.5).floor() as i64 & 3) as i32;
+    let value = mth::floor(yaw / 90.0 + 0.5) & 3;
     super::query::from_2d(value)
 }
 
 /// `RotationSegment.convertToSegment(float)`.
 pub(crate) fn rotation_segment(degrees: f32) -> i32 {
-    ((degrees * (16.0 / 360.0) + 0.5).floor() as i32) & 15
+    mth::floor_f32(degrees * (16.0 / 360.0) + 0.5) & 15
 }
 /// `RotationSegment.convertToSegment(Direction)`.
 fn rotation_segment_of(direction: Direction) -> i32 {
@@ -2032,7 +2034,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.set_block(pos, primary, 11) {
             return None;
         }
-        let mut state = self.state(pos);
+        let initial_state = self.state(pos);
+        let mut state = initial_state;
         let matches_candidate = self.b.block(state) == self.b.block(primary);
         if matches_candidate {
             let adjusted = if state == primary {
@@ -2047,6 +2050,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         Some(AppliedPlacement {
             context,
+            initial_state,
             state,
             matches_candidate,
         })
@@ -2524,6 +2528,7 @@ mod placement_sound_tests {
                     item: "test:block_item".into(),
                     replace_clicked: true,
                 },
+                initial_state: state,
                 state,
                 matches_candidate: true,
             },

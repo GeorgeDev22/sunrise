@@ -5,9 +5,10 @@
 //! `Brain.tick`'s own order. A brain with no mod behaviors keeps an empty
 //! list: nothing of this module runs, and the species' random streams stay
 //! exactly as they were.
-use super::{Mob, MobWorld, Species, brain::Timed, part_goals::BehaviorOp};
+use super::{Mob, MobSyncedRef, MobWorld, Species, brain::Timed, part_goals::BehaviorOp};
+use crate::store::base::EntityBase;
 use mod_api::{BehaviorRegistrarBackend, RegisteredBehavior};
-use sunrise_core::random::LegacyRandom;
+use sunrise_core::random::RandomSource;
 
 /// One mod behavior, wrapped for a brain's list: the mod and part a panic in
 /// it names, its entry condition, and `Behavior`'s own bookkeeping (running,
@@ -69,11 +70,18 @@ impl ModBehavior {
     /// context and names the mod in a panic. A panic is contained (#824's
     /// review condition): the behavior is stopped and dropped, and the tick
     /// it panicked in goes on.
-    fn run(&mut self, m: &mut Mob, w: &MobWorld<'_>, op: BehaviorOp) -> Option<bool> {
+    fn run(
+        &mut self,
+        m: &mut Mob,
+        base: &mut EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld<'_>,
+        op: BehaviorOp,
+    ) -> Option<bool> {
         let behavior = self.behavior.as_mut()?;
         let host = w.goal_host?;
         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            host.run_behavior(behavior, m, w, op, self.mod_id, self.part)
+            host.run_behavior(behavior, m, base, synced, w, op, self.mod_id, self.part)
         }));
         match answer {
             Ok(answer) => answer,
@@ -91,39 +99,56 @@ impl ModBehavior {
     pub fn try_start(
         &mut self,
         m: &mut Mob,
+        base: &mut EntityBase,
+        synced: MobSyncedRef<'_>,
         w: &MobWorld<'_>,
-        lr: &mut LegacyRandom,
+        lr: &mut impl RandomSource,
         now: i64,
     ) -> bool {
         if !self.entry_met(m) {
             return false;
         }
         if !self
-            .run(m, w, BehaviorOp::CheckExtraStartConditions)
+            .run(m, base, synced, w, BehaviorOp::CheckExtraStartConditions)
             .unwrap_or(false)
         {
             return false;
         }
         self.t.begin(lr, now);
-        self.run(m, w, BehaviorOp::Start);
+        self.run(m, base, synced, w, BehaviorOp::Start);
         self.t.running
     }
     /// `BehaviorControl.tickOrStop`: while the duration holds and the mod's
     /// `can_still_use` answers yes, `tick`; else `doStop`.
-    pub fn tick_or_stop(&mut self, m: &mut Mob, w: &MobWorld<'_>, now: i64) {
-        let still =
-            !self.t.timed_out(now) && self.run(m, w, BehaviorOp::CanStillUse).unwrap_or(false);
+    pub fn tick_or_stop(
+        &mut self,
+        m: &mut Mob,
+        base: &mut EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld<'_>,
+        now: i64,
+    ) {
+        let still = !self.t.timed_out(now)
+            && self
+                .run(m, base, synced, w, BehaviorOp::CanStillUse)
+                .unwrap_or(false);
         if still {
-            self.run(m, w, BehaviorOp::Tick);
+            self.run(m, base, synced, w, BehaviorOp::Tick);
         } else {
-            self.do_stop(m, w);
+            self.do_stop(m, base, synced, w);
         }
     }
     /// `BehaviorControl.doStop`, and what `Brain.stopAll` reaches a brain's
     /// list with: `stop` unless the behavior is already gone.
-    pub fn do_stop(&mut self, m: &mut Mob, w: &MobWorld<'_>) {
+    pub fn do_stop(
+        &mut self,
+        m: &mut Mob,
+        base: &mut EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld<'_>,
+    ) {
         self.t.running = false;
-        self.run(m, w, BehaviorOp::Stop);
+        self.run(m, base, synced, w, BehaviorOp::Stop);
     }
     /// `Brain.resetIfStop`'s shape for a brain the mob grew out of: stopped
     /// without a callback, the behavior dropped.
@@ -164,13 +189,16 @@ fn memory_present(m: &Mob, memory: mod_api::BrainMemory) -> Option<bool> {
         | Species::CopperGolem
         | Species::Tadpole
         | Species::HappyGhast
-        | Species::Axolotl => {
+        | Species::Axolotl
+        | Species::Frog => {
             let mem = super::animal_brain::mem_ref(m)?;
             let present = match memory {
                 mod_api::BrainMemory::WalkTarget => mem.walk_target.present(),
                 mod_api::BrainMemory::LookTarget => mem.look_target.present(),
-                // Only the axolotl's brain registers an attack target.
-                mod_api::BrainMemory::AttackTarget if m.species() == Species::Axolotl => {
+                // Only the axolotl's and frog's brains register an attack target.
+                mod_api::BrainMemory::AttackTarget
+                    if matches!(m.species(), Species::Axolotl | Species::Frog) =>
+                {
                     mem.attack_target.present()
                 }
                 _ => return None,
@@ -237,7 +265,8 @@ pub fn walk_target(m: &Mob, w: &MobWorld<'_>) -> Option<mod_api::BrainWalkTarget
         | Species::CopperGolem
         | Species::Tadpole
         | Species::HappyGhast
-        | Species::Axolotl => {
+        | Species::Axolotl
+        | Species::Frog => {
             let walk = super::animal_brain::mem_ref(m)?.walk_target.value()?;
             let at = walk.target.position(w)?;
             Some(mod_api::BrainWalkTarget::new(
@@ -262,7 +291,7 @@ pub fn look_target(m: &Mob, w: &MobWorld<'_>) -> Option<[f64; 3]> {
         | Species::CopperGolem
         | Species::Tadpole
         | Species::HappyGhast
-        | Species::Axolotl => super::animal_brain::mem_ref(m)?
+        | Species::Axolotl | Species::Frog => super::animal_brain::mem_ref(m)?
             .look_target
             .value()?
             .position(w),
@@ -291,7 +320,8 @@ pub fn set_walk_target(m: &mut Mob, at: [i32; 3], speed: f64, close: i32) {
         | Species::CopperGolem
         | Species::Tadpole
         | Species::HappyGhast
-        | Species::Axolotl => {
+        | Species::Axolotl
+        | Species::Frog => {
             super::animal_brain::mem(m)
                 .walk_target
                 .set(super::animal_brain::WalkTarget {
@@ -337,6 +367,7 @@ pub fn has_brain(s: Species) -> bool {
             | Species::Tadpole
             | Species::HappyGhast
             | Species::Axolotl
+            | Species::Frog
             | Species::Breeze
             | Species::Creaking
             | Species::Warden
