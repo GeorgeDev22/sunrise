@@ -26,10 +26,7 @@ pub(super) enum FrogBehavior {
         next_ok: i64,
     },
     /// `TryFindLandNearLiquid.create(8, 1.0, FROG_TRIES_TO_FIND_LAND_NEAR)`.
-    TryFindLandNearLiquid {
-        running: bool,
-        next_ok: i64,
-    },
+    TryFindLandNearLiquid { running: bool, next_ok: i64 },
     /// `TryLaySpawnOnFluidNearLand.create(FROGSPAWN)`.
     TryLaySpawn { running: bool },
     /// `RandomStroll.swim(speed)`.
@@ -191,7 +188,9 @@ fn find_land_cell(
         if p[0] == at[0] && p[2] == at[2] {
             return false;
         }
-        if w.collision_bounds_in_context(m, base, p).is_some() {
+        if w.collision_bounds_in_context(m, base, p).is_some()
+            || w.fluid(p[0], p[1], p[2]) != Fluid::None
+        {
             return false;
         }
         let below = [p[0], p[1] - 1, p[2]];
@@ -205,10 +204,11 @@ fn find_land_cell(
                     && w.fluid(n[0], n[1] - 1, n[2]) == Fluid::Water
             })
         } else {
-            w.fluid(p[0], p[1], p[2]) == Fluid::None
-                && w.facts.get(w.world.block(below[0], below[1], below[2])).sturdy_full
-                    & (1 << Direction::Up as u8)
-                    != 0
+            w.facts
+                .get(w.world.block(below[0], below[1], below[2]))
+                .sturdy_full
+                & (1 << Direction::Up as u8)
+                != 0
         }
     })
 }
@@ -250,10 +250,7 @@ impl FrogBehavior {
                 *running = true;
                 true
             }
-            Self::TryFindLandNearLiquid {
-                running,
-                next_ok,
-            } => {
+            Self::TryFindLandNearLiquid { running, next_ok } => {
                 if mem(m).attack_target.present() || mem(m).walk_target.present() {
                     return false;
                 }
@@ -281,9 +278,8 @@ impl FrogBehavior {
             }
             Self::TryLaySpawn { running } => {
                 let mm = mem_ref(m);
-                if mm.is_some_and(|mm| {
-                    mm.attack_target.present() || !mm.walk_target.present()
-                }) || !frog::is_pregnant(m)
+                if mm.is_some_and(|mm| mm.attack_target.present() || !mm.walk_target.present())
+                    || !frog::is_pregnant(m)
                 {
                     return false;
                 }
@@ -294,10 +290,9 @@ impl FrogBehavior {
                     let below = [below[0], below[1] - 1, below[2]];
                     for d in HORIZONTAL {
                         let rel = [below[0] + d[0], below[1], below[2] + d[1]];
-                        let open_top = cx
-                            .w
-                            .collision_bounds(rel)
-                            .is_none_or(|b| b.max_position().y < 1.0);
+                        let open_top =
+                            cx.w.collision_bounds(rel)
+                                .is_none_or(|b| b.max_position().y < 1.0);
                         let supports = cx.w.fluid(rel[0], rel[1], rel[2]) == Fluid::Water
                             || cx.w.has_tag(
                                 "minecraft:supports_frogspawn",
@@ -306,10 +301,12 @@ impl FrogBehavior {
                         let spawn = [rel[0], rel[1] + 1, rel[2]];
                         if open_top
                             && supports
-                            && cx.w.facts.is_air(cx.w.world.block(spawn[0], spawn[1], spawn[2]))
+                            && cx
+                                .w
+                                .facts
+                                .is_air(cx.w.world.block(spawn[0], spawn[1], spawn[2]))
                         {
-                            if let Some(state) =
-                                cx.w.registry.default_state("minecraft:frogspawn")
+                            if let Some(state) = cx.w.registry.default_state("minecraft:frogspawn")
                             {
                                 cx.events.push(MobEvent::SetBlock { pos: spawn, state });
                                 cx.events.push(MobEvent::GameEvent {
@@ -341,9 +338,7 @@ impl FrogBehavior {
                 false
             }
             Self::SwimStroll { running, speed } => {
-                if mem(m).walk_target.present()
-                    || !cx.base.flags.contains(BaseFlags::IN_WATER)
-                {
+                if mem(m).walk_target.present() || !cx.base.flags.contains(BaseFlags::IN_WATER) {
                     return false;
                 }
                 let target = super::animal_brain::swim_stroll_target(m, cx.base, cx.w);
@@ -399,10 +394,10 @@ impl FrogBehavior {
                 };
                 let valid = match target {
                     Who::Mob(id) => cx.w.seen(id).is_some_and(|s| s.alive),
-                    Who::Player => cx
-                        .w
-                        .selected_player()
-                        .is_some_and(|p| p.alive && !p.spectator && !p.creative),
+                    Who::Player => {
+                        cx.w.selected_player()
+                            .is_some_and(|p| p.alive && !p.spectator && !p.creative)
+                    }
                 } && mem(m)
                     .cant_reach_walk_target_since
                     .value()
@@ -430,11 +425,7 @@ impl FrogBehavior {
                 let Some(t_seen) = cx.w.seen(id).filter(|s| s.alive) else {
                     return false;
                 };
-                let at = [
-                    t_seen.position.x,
-                    t_seen.position.y,
-                    t_seen.position.z,
-                ];
+                let at = [t_seen.position.x, t_seen.position.y, t_seen.position.z];
                 let can_reach = m
                     .create_path_to_entity(cx.base, cx.synced.read(), cx.w, at, 0)
                     .is_some_and(|p| f64::from(p.dist_to_target) < frog::EATING_DISTANCE);
@@ -523,9 +514,9 @@ impl FrogBehavior {
                 }
             }
             Self::ShootTongue { running, t } => {
-                let still = mem_ref(m).is_some_and(|mm| {
-                    mm.attack_target.present() && !mm.is_panicking.present()
-                }) && m.extra.frog.phase != frog::Phase::Done;
+                let still = mem_ref(m)
+                    .is_some_and(|mm| mm.attack_target.present() && !mm.is_panicking.present())
+                    && m.extra.frog.phase != frog::Phase::Done;
                 if *running && (t.timed_out(now) || !still) {
                     self.do_stop(m, cx);
                 } else if *running {
@@ -619,13 +610,7 @@ fn start_attacking(m: &mut Mob, cx: &mut Bx, target: Who) -> bool {
         target_world.player = cx.w.selected_player().cloned();
         target_world.player_identity = cx.w.selected_player_identity();
         target_world.player_selection = None;
-        target_world.change_target(
-            m,
-            cx.base,
-            cx.synced.read(),
-            true,
-            Some(Who::Mob(t.id)),
-        )
+        target_world.change_target(m, cx.base, cx.synced.read(), true, Some(Who::Mob(t.id)))
     };
     let super::TargetChange::Set(Some(Who::Mob(id))) = change else {
         return false;

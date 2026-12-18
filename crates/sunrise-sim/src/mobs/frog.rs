@@ -409,9 +409,9 @@ impl LongJump {
             };
             self.look = [centre.x, centre.y, centre.z];
             if m.extra.animal_brain.is_some() {
-                super::animal_brain::mem(m).look_target.set(
-                    super::animal_brain::Tracker::Block(target),
-                );
+                super::animal_brain::mem(m)
+                    .look_target
+                    .set(super::animal_brain::Tracker::Block(target));
             }
             let walkable = m
                 .create_path_raw(base, synced, w, &[target], 0, 8.0)
@@ -505,16 +505,11 @@ impl Goal for LongJump {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        // The activity: no cooldown, and for a frog out of water (a frog in
-        // water is in its swim activity; a goat has none, so its check below
-        // sets the cooldown instead). FrogAi.initJumpActivity also wants
-        // TEMPTING_PLAYER and BREED_TARGET absent, and the LAY_SPAWN activity
-        // (IS_PREGNANT) goes before LONG_JUMP. The tempting player and the
-        // breed target are not gated: Tempt and Breed hold MOVE at a better priority.
-        if jump_cooldown(m).is_some()
-            || m.species() == Species::Frog && is_pregnant(m)
-            || m.species() != Species::Goat && cx.base.flags.contains(BaseFlags::IN_WATER)
-        {
+        // LongJumpToRandomPos's entry condition: no cooldown. The activity's
+        // own conditions are checked by FrogAi/GoatAi.updateActivity; a
+        // behaviour still active for this tick runs checkExtraStartConditions
+        // and samples the cooldown even if the frog is in water.
+        if jump_cooldown(m).is_some() {
             return false;
         }
         // GoatAi.initLongJumpActivity's other memories, and the activity
@@ -767,13 +762,13 @@ mod tests {
                     } = &mut t;
                     register(m);
                     base.flags.insert(BaseFlags::ON_GROUND);
-                    super::animal_brain::init(m, 0);
-                    super::animal_brain::mem(m)
+                    crate::mobs::animal_brain::init(m, 0);
+                    crate::mobs::animal_brain::mem(m)
                         .nearest_attackable
                         .set(Who::Mob(2));
                     let mut events = Vec::new();
                     let mut fixture = crate::health::TestLevel::new(0);
-                    let mut bx = super::animal_brain::Bx {
+                    let mut bx = crate::mobs::animal_brain::Bx {
                         w: &world,
                         base,
                         synced,
@@ -781,7 +776,7 @@ mod tests {
                         events: &mut events,
                         now: world.game_time,
                     };
-                    let mut attack = super::frog_brain::FrogBehavior::start_attacking();
+                    let mut attack = crate::mobs::frog_brain::FrogBehavior::start_attacking();
                     assert_eq!(
                         attack.try_start(m, &mut bx),
                         expected.is_some(),
@@ -793,22 +788,16 @@ mod tests {
                     assert_eq!(selection.selected().unwrap().entity_id, 99);
                     assert!(!selection.has_switched());
                     if expected.is_some() {
-                        let mut tongue = super::frog_brain::FrogBehavior::shoot_tongue();
+                        let mut tongue = crate::mobs::frog_brain::FrogBehavior::shoot_tongue();
                         assert!(tongue.try_start(m, &mut bx), "the tongue starts");
                         assert_eq!(
-                            bx.synced
-                                .read()
-                                .species()
-                                .and_then(|s| s.tongue_target()),
+                            bx.synced.read().species().and_then(|s| s.tongue_target()),
                             Some(expected)
                         );
                         tongue.do_stop(m, &mut bx);
                         assert_eq!(attack_target(m), None);
                         assert_eq!(
-                            bx.synced
-                                .read()
-                                .species()
-                                .and_then(|s| s.tongue_target()),
+                            bx.synced.read().species().and_then(|s| s.tongue_target()),
                             Some(None)
                         );
                         assert_eq!(
@@ -1022,11 +1011,11 @@ mod tests {
                 } = &mut t;
                 register(m);
                 base.flags.insert(BaseFlags::ON_GROUND);
-                super::animal_brain::init(m, 0);
-                super::animal_brain::mem(m).hurt_by.set(true);
+                crate::mobs::animal_brain::init(m, 0);
+                crate::mobs::animal_brain::mem(m).hurt_by.set(true);
                 let mut events = Vec::new();
                 let mut fixture = crate::health::TestLevel::new(0);
-                super::animal_brain::tick(
+                crate::mobs::animal_brain::tick(
                     m,
                     base,
                     synced,
@@ -1036,7 +1025,7 @@ mod tests {
                 );
                 assert!(m.ai.panicking);
                 assert_eq!(
-                    super::animal_brain::mem_ref(m)
+                    crate::mobs::animal_brain::mem_ref(m)
                         .and_then(|mm| mm.walk_target.value())
                         .map(|walk| walk.speed),
                     Some(2.0)
@@ -1122,17 +1111,17 @@ mod tests {
                 m.set_position(Vec3::new(8.5, 64.0, 8.5));
                 m.base.flags.insert(BaseFlags::ON_GROUND);
                 set_pregnant(&mut m, true);
-                super::animal_brain::init(&mut m.mob, 0);
-                super::animal_brain::mem(&mut m.mob)
-                    .walk_target
-                    .set(super::animal_brain::WalkTarget {
-                        target: super::animal_brain::Tracker::Block([8, 63, 7]),
+                crate::mobs::animal_brain::init(&mut m.mob, 0);
+                crate::mobs::animal_brain::mem(&mut m.mob).walk_target.set(
+                    crate::mobs::animal_brain::WalkTarget {
+                        target: crate::mobs::animal_brain::Tracker::Block([8, 63, 7]),
                         speed: 1.0,
                         close: 0,
-                    });
+                    },
+                );
                 let mut lr = crate::health::TestLevel::new(3);
                 let mut events = Vec::new();
-                let mut bx = super::animal_brain::Bx {
+                let mut bx = crate::mobs::animal_brain::Bx {
                     w,
                     base: &mut m.base,
                     synced: &mut m.synced,
@@ -1140,7 +1129,7 @@ mod tests {
                     events: &mut events,
                     now: w.game_time,
                 };
-                let mut lay = super::frog_brain::FrogBehavior::try_lay_spawn();
+                let mut lay = crate::mobs::frog_brain::FrogBehavior::try_lay_spawn();
                 assert!(lay.try_start(&mut m.mob, &mut bx));
                 lay.tick_or_stop(&mut m.mob, &mut bx);
                 let spawn = w.registry.default_state("minecraft:frogspawn").unwrap();

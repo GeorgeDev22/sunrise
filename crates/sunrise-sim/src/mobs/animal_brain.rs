@@ -2754,11 +2754,7 @@ fn sense_is_in_water(m: &mut Mob, base: &EntityBase) {
 }
 /// `RandomStroll.getTargetSwimPos`: extend the first swimmable direction until
 /// the next distance tier would leave the fluid or the mob's restriction.
-pub(super) fn swim_stroll_target(
-    m: &mut Mob,
-    base: &EntityBase,
-    w: &MobWorld,
-) -> Option<Vec3> {
+pub(super) fn swim_stroll_target(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> Option<Vec3> {
     let mut fallback: Option<Vec3> = None;
     for (h, v) in [(1, 1), (3, 3), (5, 5), (6, 5), (7, 7), (10, 7)] {
         let at = base.position();
@@ -3585,7 +3581,7 @@ pub fn describe(m: &Mob) -> Option<(String, String)> {
             put("is_pregnant", "u".into(), NEVER);
         }
         if let Some(t) = super::frog::jump_cooldown(m) {
-            put("long_jump_cooldown_ticks", t.to_string(), NEVER);
+            put("long_jump_cooling_down", t.to_string(), NEVER);
         }
     }
     if b.kind == Kind::Sniffer && !m.extra.positions.is_empty() {

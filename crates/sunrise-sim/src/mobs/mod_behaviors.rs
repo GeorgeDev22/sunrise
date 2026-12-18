@@ -291,7 +291,8 @@ pub fn look_target(m: &Mob, w: &MobWorld<'_>) -> Option<[f64; 3]> {
         | Species::CopperGolem
         | Species::Tadpole
         | Species::HappyGhast
-        | Species::Axolotl | Species::Frog => super::animal_brain::mem_ref(m)?
+        | Species::Axolotl
+        | Species::Frog => super::animal_brain::mem_ref(m)?
             .look_target
             .value()?
             .position(w),

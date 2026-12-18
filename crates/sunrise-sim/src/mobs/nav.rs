@@ -345,8 +345,14 @@ impl Mob {
         let pm = self.path_mob(base, synced);
         let max_visited =
             (self.ai.nav.max_visited_nodes as f32 * self.ai.nav.max_visited_multiplier) as i32;
-        let finder = Finder::new(w, &pm, self.ai.nav.evaluator());
+        let evaluator = self.ai.nav.evaluator();
+        let finder = Finder::new(w, &pm, evaluator);
         let path = finder.find(targets, max_len, reach, max_visited);
+        // AmphibiousNodeEvaluator.prepare sets the mob's WATER malus to 0 and
+        // done() never restores it; a later random stroller sees water as free.
+        if matches!(evaluator, Evaluator::Amphibious { .. }) {
+            self.ai.malus[PathType::Water as usize] = Some(0.0);
+        }
         if let Some(p) = &path {
             self.ai.nav.target_pos = Some(p.target);
             self.ai.nav.reach_range = reach;
