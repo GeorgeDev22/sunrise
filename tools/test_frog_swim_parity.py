@@ -39,17 +39,14 @@ def scenarios():
             'fill -10 56 -10 10 72 10 minecraft:water',
             'mob minecraft:frog 0.5 64 0.5 -90 179 persistent',
         ]),
-        # Short swim: the route ends while the timed LookAtTargetSink still
-        # holds the shore in LOOK_TARGET.
+        # Short swim: the route ends while the timed LookAtTargetSink still holds the shore in LOOK_TARGET.
         ('frog_shore_short_gaze', 100, '', [
             floor,
             'fill -10 56 -10 2 63 10 minecraft:water',
             'fill 3 56 -10 10 63 10 minecraft:stone',
             frog,
         ]),
-        # A dry standable wall top the pool cannot path to: TryFindLand selects
-        # it, the route is unreachable, and MoveToTargetSink clears the partial
-        # route while the gaze timer runs out on its own.
+        # Unreachable dry wall top: TryFindLand picks it, MoveToTargetSink clears the partial route, and the gaze timer runs out on its own.
         ('frog_shore_stuck', 120, '', [
             floor, *pool, *bank,
             'fill 1 63 0 3 63 0 minecraft:stone',
@@ -60,11 +57,7 @@ def scenarios():
             'block 2 65 0 minecraft:stone',
             frog,
         ]),
-        # Sealed water chamber: no shore or random swim/land spot is valid
-        # before a route is computed, but a visible player in LOOK_TARGET lets
-        # the ordered fallback walk. The stone shell is thick enough that all
-        # random positions stay inside it, and its top water stops LandRandomPos
-        # from climbing out of the stone.
+        # Sealed water chamber: no shore or random swim/land spot is valid, so a visible player in LOOK_TARGET drives the ordered fallback walk.
         ('frog_swim_fallback_look', 120, '', [
             'fill -12 55 -12 12 75 12 minecraft:stone',
             'fill -12 76 -12 12 76 12 minecraft:water',
@@ -72,9 +65,7 @@ def scenarios():
             'player 2.5 67.0 2.5',
             'mob minecraft:frog 0.5 65 0.5 -90 179 persistent',
         ]),
-        # Dry scaffolding directly on stone above the frog's feet: its
-        # collision shape is empty for this context, so it is accepted before
-        # the bank.
+        # Dry scaffolding on stone above the frog's feet has an empty collision shape in this context, so it is picked before the bank.
         ('frog_shore_scaffold', 100, '', [
             floor,
             'fill -10 56 -10 6 62 10 minecraft:water',
@@ -83,9 +74,7 @@ def scenarios():
             'block 3 63 0 minecraft:scaffolding[bottom=true,distance=0,waterlogged=false]',
             frog,
         ]),
-        # A dry powder snow cell sealed from the pool below the frog's feet:
-        # with leather boots the collision shape is nonempty and rejected, so
-        # the bank is targeted; bare feet accept the cell.
+        # Sealed dry powder snow below the frog's feet is nonempty with leather boots (picking the bank) and empty with bare feet.
         ('frog_shore_powder_boots', 100, '', [
             floor, *pool, *bank,
             'block 3 60 0 minecraft:stone',
@@ -160,8 +149,7 @@ def main():
     assert actual == expected, (actual, expected)
     print(f'Frog swims toward the same shore block {actual[0]} at speed {mob.decode(actual[1])} and climbs out')
 
-    # With no standable shore or viable swim target, only the move control's
-    # buoyancy should affect motion. Compare every sampled position and velocity.
+    # With no standable shore or viable swim target, only buoyancy affects motion; compare every sampled position and velocity.
     def motion(trace, name):
         return [(tick['p'], tick['v']) for tick in frog_ticks(trace, name)]
 

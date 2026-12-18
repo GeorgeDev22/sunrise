@@ -3150,8 +3150,7 @@ fn frog_package(seed: i64) -> Vec<Entry> {
     let attack = || B::Frog(F::start_attacking());
     let find = |range: i32, speed: f32| B::Frog(F::try_find_land(range, speed));
     vec![
-        // Priority 0: core panic; each activity's look-at-player and love,
-        // the tongue's stop-attacking check, and lay-spawn's look.
+        // Priority 0: core panic, activity look-at-player/love, tongue stop-attacking, and lay-spawn look.
         e(
             0,
             Act::Core,
@@ -3173,22 +3172,19 @@ fn frog_package(seed: i64) -> Vec<Entry> {
         e(0, Act::Tongue, B::Frog(F::stop_attacking())),
         e(0, Act::LaySpawn, look_player()),
         e(0, Act::Swim, look_player()),
-        // Priority 1: the look sink, follow-temptation, tongue, lay-spawn's
-        // start-attacking and the long-jump activity.
+        // Priority 1: look sink, follow-temptation, tongue, lay-spawn start-attacking, and long-jump.
         e(1, Act::Core, B::LookAtTargetSink(Timed::new(45, 90))),
         e(1, Act::Idle, follow()),
         e(1, Act::Tongue, B::Frog(F::shoot_tongue())),
         e(1, Act::LaySpawn, attack()),
         e(1, Act::Swim, follow()),
         e(1, Act::LongJump, B::Frog(F::long_jump())),
-        // Priority 2: the move sink, idle/swim attacking and lay-spawn's land
-        // search.
+        // Priority 2: move sink, idle/swim attacking, and lay-spawn land search.
         e(2, Act::Core, move_to_target_sink(150, 250)),
         e(2, Act::Idle, attack()),
         e(2, Act::LaySpawn, B::Frog(F::try_find_land_near_liquid())),
         e(2, Act::Swim, attack()),
-        // Priority 3: the temptation countdown, idle/swim shore searches and
-        // laying frogspawn.
+        // Priority 3: temptation countdown, idle/swim shore searches, and laying frogspawn.
         e(3, Act::Core, B::CountDownTemptation(Timed::new(60, 60))),
         e(3, Act::Idle, find(6, 1.0)),
         e(3, Act::LaySpawn, B::Frog(F::try_lay_spawn())),

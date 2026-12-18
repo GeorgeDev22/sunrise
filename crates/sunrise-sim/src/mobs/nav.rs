@@ -348,8 +348,7 @@ impl Mob {
         let evaluator = self.ai.nav.evaluator();
         let finder = Finder::new(w, &pm, evaluator);
         let path = finder.find(targets, max_len, reach, max_visited);
-        // AmphibiousNodeEvaluator.prepare sets the mob's WATER malus to 0 and
-        // done() never restores it; a later random stroller sees water as free.
+        // AmphibiousNodeEvaluator.prepare sets WATER malus to 0 and done() never restores it, so later random strolls see water as free.
         if matches!(evaluator, Evaluator::Amphibious { .. }) {
             self.ai.malus[PathType::Water as usize] = Some(0.0);
         }

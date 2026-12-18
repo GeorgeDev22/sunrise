@@ -505,10 +505,7 @@ impl Goal for LongJump {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        // LongJumpToRandomPos's entry condition: no cooldown. The activity's
-        // own conditions are checked by FrogAi/GoatAi.updateActivity; a
-        // behaviour still active for this tick runs checkExtraStartConditions
-        // and samples the cooldown even if the frog is in water.
+        // LongJumpToRandomPos enters when off cooldown; an active behaviour still samples cooldown in checkExtraStartConditions even in water.
         if jump_cooldown(m).is_some() {
             return false;
         }
