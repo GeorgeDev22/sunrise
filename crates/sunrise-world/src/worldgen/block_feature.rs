@@ -25,16 +25,22 @@ pub type BoundBlockTags = (
 /// few dozen. A tag's blocks are checked when it is made, so binding it later
 /// cannot fail; once bound, reading it takes no lock.
 pub struct BoundTags {
-    blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>, // LOOKUP
+    // LOOKUP
     tags: BTreeMap<
         String,
         (
             Vec<String>,
-            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>,
+            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>, // LOOKUP
         ),
     >,
 }
 impl BoundTags {
+    /// The canonical block ids of the tag `name`, in tag order.
+    pub fn block_names(&self, name: &str) -> Option<&[String]> {
+        self.tags.get(name).map(|(blocks, _)| blocks.as_slice())
+    }
+
     /// The states of the tag `name`, bound on first use.
     pub fn get<Q: Ord + ?Sized>(&self, name: &Q) -> Option<&Arc<BTreeSet<BlockStateId>>>
     where
@@ -57,9 +63,9 @@ impl BoundTags {
     }
 }
 /// The registry-derived integer property classification used by feature block-state codecs.
-/// Shared by generator loading and bounded startup leaf validation.
-pub(super) fn integer_properties(registry: &BlockRegistry) -> BTreeSet<(String, String)> {
-    let mut values = BTreeMap::<(String, String), bool>::new();
+/// Shared by generator loading, bounded startup leaf validation and datapack state providers.
+pub fn integer_properties(registry: &BlockRegistry) -> BTreeSet<(String, String)> {
+    let mut values = BTreeMap::<(String, String), bool>::new(); // LOOKUP
     for i in 0..registry.len() {
         let state = registry.state(BlockStateId(i as u32)).unwrap();
         for (key, value) in &state.properties {
@@ -92,7 +98,7 @@ pub struct FeatureBlockBindings<'r> {
     biomes: Option<Arc<super::biome_predicate::BiomePredicateBindings>>,
     pub(crate) fluids: super::fluid_predicate::FluidPredicateBindings,
     pub(crate) codec: BlockStateJsonCodec<'r>,
-    pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>, // LOOKUP
     pub(crate) tags: Arc<BoundTags>,
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
@@ -119,12 +125,31 @@ impl<'r> FeatureBlockBindings<'r> {
     pub fn registry(&self) -> &'r BlockRegistry {
         self.registry
     }
-    /// BlockState.isSolid (legacy solidity), when block properties are bound.
-    pub(crate) fn solid(&self) -> Result<BoundBlockProperty, DecodeError> {
-        self.physical_properties
-            .as_ref()
-            .map(|p| p[0].clone())
-            .ok_or(DecodeError::Field("block properties"))
+    /// All bound states of a block by canonical id (e.g. `minecraft:stone`).
+    pub fn block_states(&self, name: &str) -> Option<&Arc<BTreeSet<BlockStateId>>> {
+        self.blocks.get(name)
+    }
+    /// All bound states of a block tag by canonical id (without leading `#`).
+    pub fn tag_states(&self, name: &str) -> Option<&Arc<BTreeSet<BlockStateId>>> {
+        self.tags.get(name)
+    }
+    /// Decode one vanilla block-state JSON value (a bare block ID or `{"id": ..., "properties": ...}`).
+    pub fn decode_block_state(&self, json: &str) -> Result<BlockStateId, DecodeError> {
+        self.codec
+            .decode(json, false)
+            .map_err(|e| DecodeError::Registry(e.to_string()))
+    }
+    /// Air states (`air`, `cave_air`, `void_air`).
+    pub fn air_states(&self) -> [BlockStateId; 3] {
+        self.air
+    }
+    /// Bound fluid-state table.
+    pub fn fluid_table(&self) -> &Arc<crate::fluid::FluidStateTable> {
+        self.fluids.table()
+    }
+    /// Bound `can_occlude` property table, when block properties were loaded.
+    pub fn can_occlude(&self) -> Option<&BoundBlockProperty> {
+        self.can_occlude.as_ref()
     }
 
     /// Bind provider resources and precompiled placement operations to this registry.
@@ -174,22 +199,22 @@ impl<'r> FeatureBlockBindings<'r> {
 
     pub fn with_fluid_tags(
         mut self,
-        tags: &BTreeMap<String, Vec<String>>,
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         self.fluids = self.fluids.with_resolved_tags(tags)?;
         Ok(self)
     }
     pub fn new(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         Self::with_tags(registry, integers, &BTreeMap::new())
     }
     /// Bind an immutable snapshot of already-resolved block tags.
     pub fn with_tags(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
-        tags: &BTreeMap<String, Vec<String>>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         let bound = Self::bind_tags(registry, tags)?;
         Self::with_bound_tags(registry, integers, bound)
@@ -198,9 +223,9 @@ impl<'r> FeatureBlockBindings<'r> {
     /// to share between the bindings made over the same registry and tags.
     pub fn bind_tags(
         registry: &BlockRegistry,
-        tags: &BTreeMap<String, Vec<String>>,
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<BoundBlockTags, DecodeError> {
-        let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new();
+        let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             blocks
@@ -208,7 +233,8 @@ impl<'r> FeatureBlockBindings<'r> {
                 .or_default()
                 .insert(id);
         }
-        let mut bound_tags = BTreeMap::new();
+        let mut bound_tags = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, entries) in tags {
             let mut tag_blocks = Vec::with_capacity(entries.len());
             for name in entries {
@@ -228,6 +254,7 @@ impl<'r> FeatureBlockBindings<'r> {
                 return Err(DecodeError::Field("duplicate block tag"));
             }
         }
+        // LOOKUP
         let blocks: Arc<BTreeMap<_, _>> = Arc::new(
             blocks
                 .into_iter()
@@ -246,7 +273,7 @@ impl<'r> FeatureBlockBindings<'r> {
     /// [`FeatureBlockBindings::bind_tags`].
     pub fn with_bound_tags(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
         (blocks, tags): BoundBlockTags,
     ) -> Result<Self, DecodeError> {
         let codec = BlockStateJsonCodec::new(registry, integers)
@@ -278,6 +305,9 @@ impl<'r> FeatureBlockBindings<'r> {
     }
 }
 impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings<'_> {
+    fn block_registry(&self) -> Option<&BlockRegistry> {
+        Some(self.registry)
+    }
     fn predicate_state(&self, json: &str) -> Result<BlockStateId, DecodeError> {
         self.codec
             .decode(json, false)
@@ -345,6 +375,9 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
     fn what(&self) -> &str {
         "block"
     }
+    fn registry_key(&self) -> Option<&str> {
+        Some("minecraft:block")
+    }
     fn entry(&self, id: &str) -> Result<Vec<BlockStateId>, String> {
         let name = identifier(id).map_err(|e| e.to_string())?;
         self.bindings
@@ -368,6 +401,28 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
             .values()
             .flat_map(|states| states.iter().copied())
             .collect())
+    }
+    fn entry_keys(&self) -> Option<Result<Vec<String>, String>> {
+        let mut seen = BTreeSet::new(); // LOOKUP
+        let mut ordered = Vec::with_capacity(self.bindings.blocks.len());
+        for i in 0..self.bindings.registry.len() {
+            if let Some(state) = self.bindings.registry.state(BlockStateId(i as u32))
+                && seen.insert(state.name.as_str())
+            {
+                ordered.push(state.name.clone());
+            }
+        }
+        Some(Ok(ordered))
+    }
+    fn defined_tag_keys(&self, tag: &str) -> Option<Result<Vec<String>, String>> {
+        let name = match super::tags::identifier(tag) {
+            Ok(name) => name,
+            Err(err) => return Some(Err(err.to_string())),
+        };
+        let Some(names) = self.bindings.tags.block_names(&name) else {
+            return self.unknown_tags_empty.then_some(Ok(Vec::new()));
+        };
+        Some(Ok(names.to_vec()))
     }
 }
 #[derive(Clone, Debug)]
@@ -465,7 +520,10 @@ impl ReplaceBlockFeature {
     ) -> Result<bool, BlockFeatureError<W::Error>> {
         for (rule, state) in &self.targets {
             let current = world.block(origin).map_err(BlockFeatureError::World)?;
-            if rule.test(current, origin, random) {
+            if rule
+                .test(current, origin, random)
+                .map_err(|e| BlockFeatureError::Query(PlacementQueryError::Failed(e)))?
+            {
                 world
                     .set_block(origin, *state, 2)
                     .map_err(BlockFeatureError::World)?;
@@ -619,5 +677,124 @@ mod bound_tag_tests {
             &tags(&[("minecraft:logs", &["minecraft:birch_log"])]),
         );
         assert!(matches!(unknown, Err(DecodeError::Registry(_))));
+    }
+
+    #[test]
+    fn custom_kind_in_block_and_processor_lookup_preserves_order_and_unknown_tag_policy() {
+        use crate::holder_set::{HolderLookup, HolderSetKinds, resolve_with_kinds};
+        use mod_api::{
+            __private::{ErasedHolderSetKind, RegisteredHolderSetKind, game::CallbackOwner},
+            DatapackValue, HolderSetError, HolderSetLookup, Identifier,
+        };
+
+        struct TagWithout;
+        impl ErasedHolderSetKind for TagWithout {
+            fn resolve_data(
+                &self,
+                data: &DatapackValue,
+                lookup: &dyn HolderSetLookup,
+            ) -> Result<Vec<Identifier>, HolderSetError> {
+                let tag = data
+                    .get("tag")
+                    .and_then(DatapackValue::as_text)
+                    .and_then(|s| Identifier::parse_namespaced(s.trim_start_matches('#')))
+                    .ok_or_else(|| HolderSetError::field("tag", "expected tag"))?;
+                let without = data
+                    .get("without")
+                    .ok_or_else(|| HolderSetError::field("without", "missing"))?;
+                let excluded: BTreeSet<Identifier> =
+                    lookup.resolve_nested(without)?.into_iter().collect();
+                Ok(lookup
+                    .tag(&tag)?
+                    .into_iter()
+                    .filter(|id| !excluded.contains(id))
+                    .collect())
+            }
+        }
+
+        let registry = registry();
+        let bindings = FeatureBlockBindings::with_tags(
+            &registry,
+            BTreeSet::new(),
+            &tags(&[("minecraft:base", &["minecraft:dirt", "minecraft:stone"])]),
+        )
+        .unwrap();
+
+        // Registry order (air, stone, oak_log, dirt, cave_air, void_air) and tag order (dirt, stone).
+        let strict = BlockSetLookup {
+            bindings: &bindings,
+            unknown_tags_empty: false,
+        };
+        assert_eq!(
+            strict.entry_keys().unwrap().unwrap(),
+            vec![
+                "minecraft:air",
+                "minecraft:stone",
+                "minecraft:oak_log",
+                "minecraft:dirt",
+                "minecraft:cave_air",
+                "minecraft:void_air",
+            ]
+        );
+        assert_eq!(
+            strict.defined_tag_keys("minecraft:base").unwrap().unwrap(),
+            vec!["minecraft:dirt", "minecraft:stone"]
+        );
+
+        let kinds = HolderSetKinds::from_slice(&[RegisteredHolderSetKind::new(
+            Identifier::parse_namespaced("test:tag_without").unwrap(),
+            "test",
+            CallbackOwner::for_mod("test"),
+            Arc::new(TagWithout),
+        )]);
+
+        // Structure-processor lookup (`unknown_tags_empty: true`): matches custom kind and
+        // treats undefined tags as empty, matching the built-in forms.
+        let processor_lookup = BlockSetLookup {
+            bindings: &bindings,
+            unknown_tags_empty: true,
+        };
+        let states = resolve_with_kinds(
+            &serde_json::json!({
+                "type": "test:tag_without",
+                "tag": "#minecraft:base",
+                "without": "minecraft:dirt"
+            }),
+            &processor_lookup,
+            &kinds,
+        )
+        .unwrap();
+        assert_eq!(
+            states,
+            vec![registry.default_state("minecraft:stone").unwrap()]
+        );
+
+        let missing_in_processor = resolve_with_kinds(
+            &serde_json::json!({
+                "type": "test:tag_without",
+                "tag": "#minecraft:no_such_tag",
+                "without": []
+            }),
+            &processor_lookup,
+            &kinds,
+        )
+        .unwrap();
+        assert!(missing_in_processor.is_empty());
+
+        // Strict block-predicate lookup (`unknown_tags_empty: false`) refuses undefined tags.
+        let missing_in_predicate = resolve_with_kinds(
+            &serde_json::json!({
+                "type": "test:tag_without",
+                "tag": "#minecraft:no_such_tag",
+                "without": []
+            }),
+            &strict,
+            &kinds,
+        )
+        .unwrap_err();
+        assert!(
+            missing_in_predicate.contains("Missing tag"),
+            "{missing_in_predicate}"
+        );
     }
 }

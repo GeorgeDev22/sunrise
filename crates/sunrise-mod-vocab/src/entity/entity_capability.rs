@@ -3,8 +3,8 @@
 //! `Capabilities.Item.ENTITY`). A player's inventory is the game's own answer for a player.
 use crate::{
     Capability, ComponentId, Direction, EnergyHandler, EntityRef, EquipmentSlot, FluidResource,
-    Host, ItemPlace, ItemResource, PREVENT_ARMOR_CHANGE, ProvidedBy, ResourceHandler, ServerHost,
-    Tag, Transaction, backend_of,
+    Host, ItemPlace, ItemResource, Overanswered, PREVENT_ARMOR_CHANGE, ResourceHandler, ServerHost,
+    Tag, TransactionContext, TransactionError, backend_of,
 };
 use std::marker::PhantomData;
 
@@ -35,19 +35,22 @@ impl<T: ?Sized + 'static, C: 'static> EntityCapabilityKey<T, C> {
 /// An entity's items, as NeoForge 26.3's `Capabilities.Item.ENTITY`. The game answers it for a
 /// player with their inventory (`PlayerInventoryWrapper`): indices as vanilla's `Inventory`
 /// numbers them, 0..36 the main inventory (0..9 the hotbar), 36..40 the armour from feet to
-/// head, 40 the off hand. For a chest or hopper minecart, a chest boat, or a chested donkey,
-/// mule or llama, it answers with their container's slots ([`ItemPlace::EntitySlot`]).
+/// head, 40 the off hand. Extracting a stack with the [`PREVENT_ARMOR_CHANGE`] effect from a
+/// player's armour slot returns `Ok(0)` unless the player is in creative mode
+/// (`ArmorSlot.mayPickup` checks `Player.isCreative`); the infinite-materials ability does not
+/// affect it. For a chest or hopper minecart, a chest boat, or a chested donkey, mule or llama,
+/// it answers with their container's slots ([`ItemPlace::EntitySlot`]).
 pub const ENTITY_ITEMS: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
     EntityCapabilityKey {
         name: "sunrise:entity_items",
         default: Some(|host, entity, ()| {
-            if !builtin_player_inventory_type(&entity.kind(host)?.id(host)) {
-                if let Some(size) = backend_of(host)?.entity_container_size(entity.id()) {
+            if !builtin_player_inventory_type(entity.kind(host)?.id(host)?.as_str()) {
+                if let Some(size) = backend_of(host)?.entity_container_size(entity.id().get()) {
                     return Some(Box::new(ContainerItems { entity, size }));
                 }
                 // A living entity without a container: its equipment (a mob's
                 // or an armor stand's).
-                let size = backend_of(host)?.entity_equipment_size(entity.id())?;
+                let size = backend_of(host)?.entity_equipment_size(entity.id().get())?;
                 return Some(Box::new(LivingEquipment { entity, size }));
             }
             let player = entity.uuid(host)?;
@@ -67,7 +70,7 @@ pub const ENTITY_AUTOMATION: EntityCapabilityKey<
 > = EntityCapabilityKey {
     name: "sunrise:entity_automation",
     default: Some(|host, entity, _| {
-        let size = backend_of(host)?.entity_automation_size(entity.id())?;
+        let size = backend_of(host)?.entity_automation_size(entity.id().get())?;
         Some(Box::new(ContainerItems { entity, size }))
     }),
     handler: PhantomData,
@@ -86,53 +89,48 @@ pub const ENTITY_FLUIDS: EntityCapabilityKey<
     Option<Direction>,
 > = EntityCapabilityKey::new("sunrise:entity_fluids");
 
+/// Every living entity type (`LivingEntity`): family id for `Registrar::entity_capability` covering mobs, players, and armor stands.
+pub const LIVING_ENTITY_FAMILY: &str = "minecraft:living_entity";
+/// Every entity type, living or not: family id for `Registrar::entity_capability` and `Registrar::entity_capability_all`.
+pub const ALL_ENTITY_FAMILY: &str = "minecraft:entity";
+
 /// The player inventory default's type domain, shared with registration-time coverage.
 pub(crate) fn builtin_player_inventory_type(kind: &str) -> bool {
     kind == "minecraft:player"
 }
 
 impl EntityRef {
-    /// `key`'s handler for this entity (`Entity.getCapability`), its providers given `context`
-    /// (`()` for [`ENTITY_ITEMS`], the side asked about for [`ENTITY_AUTOMATION`],
-    /// [`ENTITY_ENERGY`] and [`ENTITY_FLUIDS`]): the first provider to answer, of those mods registered for its type
-    /// `before_game`, the game's own, and the mods' others, each in registration order. None for
-    /// a stale handle and for an entity outside the level in place: no provider is asked for one.
-    /// Disabled mods' providers are skipped until their mod is re-enabled.
+    /// `key`'s handler for this entity (`Entity.getCapability`): runs `before_game`, game default, then ordinary providers (exact -> living -> all per tier); `None` if stale, answering in any open level, parked or not.
     pub fn capability<T: ?Sized + 'static, C: Copy + 'static>(
         self,
         host: &mut dyn ServerHost,
         key: &EntityCapabilityKey<T, C>,
         context: C,
     ) -> Option<Capability<T>> {
-        if !self.level(host)?.in_place(host) {
-            return None;
-        }
+        self.level(host)?;
+        let Some(providers) = crate::entity_providers(key, host, self, context) else {
+            return key.default.and_then(|default| {
+                default(host, self, context).map(|handler| Capability {
+                    handler,
+                    owner: None,
+                })
+            });
+        };
         let mut game = None;
-        let table = host.capability_providers();
-        let kind = table
-            .provided(ProvidedBy::Entity, key.name)
-            .then(|| self.kind(host).map(|kind| kind.id(host)))
-            .flatten();
         crate::answered(
-            crate::ask_providers(
-                host,
-                |index| table.entity_provider(key.name, kind.as_deref()?, index),
-                crate::EntityProviderOf::get::<T, C>,
-                |provider, host| provider.provide(host, self, context),
-                |host| {
-                    game = key.default.and_then(|default| default(host, self, context));
-                    game.is_some()
-                },
-            ),
+            providers.answer(host, |host| {
+                game = key.default.and_then(|default| default(host, self, context));
+                game.is_some()
+            }),
             game,
         )
     }
 }
 
-/// Whether `entity` is still there, in the level in place: a handler kept past the entity's
+/// Whether `entity` is still there, in an open level: a handler kept past the entity's
 /// removal or its world's close reaches nothing, as a new lookup would answer none.
 fn live(host: &dyn Host, entity: EntityRef) -> bool {
-    entity.level(host).is_some_and(|level| level.in_place(host))
+    entity.level(host).is_some()
 }
 
 /// The game's own [`ENTITY_ITEMS`] for a container entity: its `size` slots, each an
@@ -146,7 +144,7 @@ impl ContainerItems {
     /// Index `index` as the entity's slot, while the entity is there.
     fn place(&self, host: &dyn Host, index: usize) -> Option<ItemPlace> {
         (index < self.size && live(host, self.entity)).then_some(ItemPlace::EntitySlot {
-            entity: self.entity.id(),
+            entity: self.entity.id().get(),
             slot: index,
         })
     }
@@ -163,36 +161,47 @@ impl ResourceHandler<ItemResource> for ContainerItems {
         self.place(host, index)
             .map_or(0, |place| place.amount(host))
     }
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: &ItemResource) -> u32 {
+    fn capacity(
+        &self,
+        host: &mut dyn ServerHost,
+        index: usize,
+        resource: Option<&ItemResource>,
+    ) -> u32 {
         match self.place(host, index) {
-            Some(_) => max_stack(host, resource),
+            Some(_) => resource.map_or(u32::MAX, |item| max_stack(host, item)),
             None => 0,
         }
     }
-    fn insert(
+    fn insert_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let Some(place) = self.place(host, index) else {
-            return 0;
+            return Ok(0);
         };
         let limit = max_stack(host, resource);
         fill(host, tx, &place, resource, amount, limit)
     }
-    fn extract(
+    fn extract_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         self.place(host, index)
-            .map_or(0, |place| place.extract(host, tx, resource, amount))
+            .map_or(Ok(0), |place| place.extract(host, tx, resource, amount))
     }
 }
 
@@ -210,7 +219,7 @@ impl LivingEquipment {
     /// Index `index` as the entity's equipment slot, while the entity is there.
     fn place(&self, host: &dyn Host, index: usize) -> Option<ItemPlace> {
         Some(ItemPlace::Equipment {
-            entity: self.entity.id(),
+            entity: self.entity.id().get(),
             slot: self.slot(host, index)?,
         })
     }
@@ -245,51 +254,61 @@ impl ResourceHandler<ItemResource> for LivingEquipment {
         self.place(host, index)
             .map_or(0, |place| place.amount(host))
     }
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: &ItemResource) -> u32 {
+    fn capacity(
+        &self,
+        host: &mut dyn ServerHost,
+        index: usize,
+        resource: Option<&ItemResource>,
+    ) -> u32 {
         let Some(slot) = self.slot(host, index) else {
             return 0;
         };
         match Self::armour(slot) {
             // `Mob.canEquip`: only what its `equippable` names for this kind,
             // one of it (`ArmorSlot.getMaxStackSize`).
-            Some(slot) if !equips(host, resource, slot, &kind_of(host, self.entity)) => 0,
-            Some(_) => max_stack(host, resource).min(1),
-            None => max_stack(host, resource),
+            Some(slot)
+                if resource.is_some_and(|item| {
+                    let name = self.entity.kind(host).and_then(|kind| kind.id(host));
+                    !equips(host, item, slot, name.as_deref().unwrap_or_default())
+                }) =>
+            {
+                0
+            }
+            Some(_) => resource.map_or(1, |item| max_stack(host, item).min(1)),
+            None => resource.map_or(u32::MAX, |item| max_stack(host, item)),
         }
     }
-    fn insert(
+    fn insert_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let Some(place) = self.place(host, index) else {
-            return 0;
+            return Ok(0);
         };
-        let limit = self.capacity(host, index, resource);
+        let limit = self.capacity(host, index, Some(resource));
         fill(host, tx, &place, resource, amount, limit)
     }
-    fn extract(
+    fn extract_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         self.place(host, index)
-            .map_or(0, |place| place.extract(host, tx, resource, amount))
+            .map_or(Ok(0), |place| place.extract(host, tx, resource, amount))
     }
-}
-
-/// The entity type `entity` is (`minecraft:zombie`), empty where the handle no longer reads.
-fn kind_of(host: &dyn Host, entity: EntityRef) -> String {
-    entity
-        .kind(host)
-        .map(|kind| kind.id(host))
-        .unwrap_or_default()
 }
 
 /// The player inventory's slots, by `Inventory`'s numbers (`PlayerInventoryWrapper`).
@@ -329,18 +348,22 @@ impl PlayerItems {
 /// empty place or one with the same item, up to `limit`.
 fn fill(
     host: &mut dyn ServerHost,
-    tx: &Transaction,
+    tx: &TransactionContext,
     place: &ItemPlace,
     resource: &ItemResource,
     amount: u32,
     limit: u32,
-) -> u32 {
-    let held = match place.stack(host) {
-        Some(held) if !resource.matches(&held) => return 0,
-        held => held.map_or(0, |held| held.count()),
+) -> Result<u32, TransactionError<Overanswered>> {
+    let held = place.with_stack(host, |held| {
+        resource.matches_view(&held).then(|| held.count())
+    });
+    let held = match held {
+        Some(Some(count)) => count,
+        Some(None) => return Ok(0),
+        None => 0,
     };
     match amount.min(limit.saturating_sub(held)) {
-        0 => 0,
+        0 => Ok(0),
         room => place.insert(host, tx, resource, room),
     }
 }
@@ -390,49 +413,64 @@ impl ResourceHandler<ItemResource> for PlayerItems {
         self.place(host, index)
             .map_or(0, |place| place.amount(host))
     }
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: &ItemResource) -> u32 {
+    fn capacity(
+        &self,
+        host: &mut dyn ServerHost,
+        index: usize,
+        resource: Option<&ItemResource>,
+    ) -> u32 {
         match index
             .checked_sub(MAIN)
             .and_then(|armour| ARMOUR.get(armour))
         {
-            Some(slot) if !equips(host, resource, slot, "minecraft:player") => 0,
+            Some(slot)
+                if resource.is_some_and(|item| !equips(host, item, slot, "minecraft:player")) =>
+            {
+                0
+            }
             // `ArmorSlot.getMaxStackSize`.
-            Some(_) => max_stack(host, resource).min(1),
+            Some(_) => resource.map_or(1, |item| max_stack(host, item).min(1)),
             _ if index > OFF_HAND => 0,
-            _ => max_stack(host, resource),
+            _ => resource.map_or(u32::MAX, |item| max_stack(host, item)),
         }
     }
-    fn insert(
+    fn insert_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let Some(place) = self.place(host, index) else {
-            return 0;
+            return Ok(0);
         };
-        let limit = self.capacity(host, index, resource);
+        let limit = self.capacity(host, index, Some(resource));
         fill(host, tx, &place, resource, amount, limit)
     }
-    fn extract(
+    fn extract_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let Some(place) = self.place(host, index) else {
-            return 0;
+            return Ok(0);
         };
-        // `ArmorSlot.mayPickup`: bound armour stays on outside creative.
+        // `ArmorSlot.mayPickup`: bound armour stays on outside creative (`Player.isCreative`).
         let bound = resource.has_enchantment_effect(host, PREVENT_ARMOR_CHANGE);
         if (MAIN..OFF_HAND).contains(&index) && bound {
             let player = host.player(self.player);
-            if player.and_then(|player| player.has_infinite_materials(host)) != Some(true) {
-                return 0;
+            if player.and_then(|player| player.is_creative(host)) != Some(true) {
+                return Ok(0);
             }
         }
         place.extract(host, tx, resource, amount)
@@ -440,15 +478,18 @@ impl ResourceHandler<ItemResource> for PlayerItems {
     /// Where `Inventory.add` puts it: onto the same item in the selected slot, then in the off
     /// hand, then in the main inventory in order, then into its empty slots in order; never
     /// the armour.
-    fn insert_any(
+    fn insert(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         resource: &ItemResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         if !live(host, self.entity) {
-            return 0;
+            return Ok(0);
         }
         let limit = max_stack(host, resource);
         // The selected slot as a slot, not a hand: a creative player's hand takes anything.
@@ -462,19 +503,24 @@ impl ResourceHandler<ItemResource> for PlayerItems {
             .filter_map(|index| self.slot(index));
         let mut went = 0;
         for place in same {
-            if went < amount
-                && place
-                    .stack(host)
-                    .is_some_and(|held| resource.matches(&held))
-            {
-                went += fill(host, tx, &place, resource, amount - went, limit);
+            if went >= amount {
+                break;
+            }
+            if let Some(Some(count)) = place.with_stack(host, |held| {
+                resource.matches_view(&held).then(|| held.count())
+            }) {
+                let room = (amount - went).min(limit.saturating_sub(count));
+                went += place.insert(host, tx, resource, room)?;
             }
         }
         for place in (0..MAIN).filter_map(|index| self.slot(index)) {
-            if went < amount && place.stack(host).is_none() {
-                went += fill(host, tx, &place, resource, amount - went, limit);
+            if went >= amount {
+                break;
+            }
+            if place.with_stack(host, |_| ()).is_none() {
+                went += place.insert(host, tx, resource, (amount - went).min(limit))?;
             }
         }
-        went
+        Ok(went)
     }
 }

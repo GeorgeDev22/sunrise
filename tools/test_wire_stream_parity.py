@@ -10,10 +10,13 @@ SUNRISE_TICK_SCRIPT, game/world/tick_script.rs; vanilla: VanillaTickScript.java,
 keys pressed through KeyMapping). Both send /wire-mark on the scenario's first tick. tools/wire_stream.py
 cuts each scenario's stream into client ticks (ClientTickEnd ends one) and decodes the packets; every tick
 must hold the same packets, in the same order, with the same bytes (doubles and floats by their bits). In the
-replay the answers to the server (pong, teleport acceptance, chat acknowledgement) keep their place among a tick's
-packets, and the network thread's (keep-alive, chunk batch) compare by tick and bytes; a scenario whose delivery
-ticks the replay can't vouch for is inconclusive. Live, the answers compare by name and order, and must never fall
-between two packets of one tick; a live match is not an exact pass.
+replay each tick is one ordered stream: the answers to the server (pong, teleport acceptance, chat acknowledgement)
+and the network thread's (keep-alive, chunk batch) keep their place among the tick's packets. Where the network
+thread's answers sit, and a chunk batch's measured rate, are not verified when that is all that differs; a scenario
+whose delivery ticks the replay can't vouch for is inconclusive, and one a client didn't finish fails. Live, the
+answers compare by name and order, and must never fall between two packets of one tick. Neither is an exact pass:
+no client reports the tick it handled the server's packets on, so a run without differences is a `match`, a
+diagnostic (`verdict`).
 
 Vanilla plays the live server; Sunrise then gets vanilla's server stream replayed on the same scenario ticks
 (tools/wire_replay.py), so both clients answered the same server and a difference is the client's own. --live plays
@@ -23,11 +26,6 @@ to run).
   python3 tools/test_wire_stream_parity.py                      # the DEFAULT set
   python3 tools/test_wire_stream_parity.py --scenarios all      # every scenario
   python3 tools/test_wire_stream_parity.py --scenarios walk,bow --keep
-  python3 tools/test_wire_stream_parity.py --clients sunrise,sunrise-legacy   # Legacy (1.8.9) combat feel
-
-The second form plays the same scenarios with two Sunrise clients, the second set to the Legacy combat feel with
-every combat extra on (sunrise-extras.txt: `LEGACY_EXTRAS`), and compares their streams the same way: the feel
-changes what the player sees and hears, never what the client sends.
 
 Switches, in the environment: WIRE_STREAM_GRIM=DIR (Paper with Grim; WIRE_STREAM_VIA=VERSION an older Paper with
 ViaVersion), WIRE_STREAM_LATENCY=MS[~J] (a slow or changing connection), WIRE_STREAM_SERVER_TPS=N,
@@ -54,13 +52,11 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-import net_capture  # noqa: E402
-import test_rust_parity as base  # noqa: E402
-import wire_stream  # noqa: E402
-from server_pack_e2e import Game  # noqa: E402
-from test_dedicated_server_parity import Server, free_port  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, net_capture, test_rust_parity as base, wire_stream
+from tools.server_pack_e2e import Game, write_servers
+from tools.test_dedicated_server_parity import Server, free_port  # noqa: E402
 
 PLAYER = 'Steve'
 PROPERTIES = {
@@ -83,7 +79,9 @@ RESET = [
     f'fill -12 {FLOOR - 3} -12 12 {FLOOR - 3} 28 minecraft:bedrock',
     f'fill -12 {FLOOR - 2} -12 12 {FLOOR - 1} 28 minecraft:dirt',
     f'fill -12 {FLOOR} -12 12 {FLOOR} 28 minecraft:grass_block',
-    'kill @e[type=!minecraft:player]', f'clear {PLAYER}', f'effect clear {PLAYER}', f'gamemode survival {PLAYER}',
+    # Twice: a killed mob drops its loot and equipment (a saddled pig its saddle) during the first kill, after
+    # its selector has run, and the drops would land in the next scenario's hands after their pickup delay.
+    'kill @e[type=!minecraft:player]', 'kill @e[type=!minecraft:player]', f'clear {PLAYER}', f'effect clear {PLAYER}', f'gamemode survival {PLAYER}',
     f'effect give {PLAYER} minecraft:saturation 1 20 true', f'effect give {PLAYER} minecraft:instant_health 1 5 true',
     # What a scenario may have changed that the commands above don't undo: server-set attributes, the border.
     *[f'attribute {PLAYER} minecraft:{a} base reset' for a in ATTRIBUTES], 'worldborder set 59999968',
@@ -98,11 +96,8 @@ TARGET = ('summon minecraft:husk {x} {y} {z} {{NoAI:1b,Silent:1b,PersistenceRequ
 PRELUDE = 10
 # Client ticks between a reset's last teleport and the scenario: the player lands and stands still.
 SETTLE = 40
-# The Legacy client's sunrise-extras.txt (crates/sunrise-client-render/src/pvp.rs): the 1.8.9 feel, its
-# indicator and sounds.
-LEGACY_EXTRAS = 'combatFeel:legacy\ncombatIndicator:true\ncombatSounds:true\n'
 # The clients --clients may name: the first is the reference, the second must send what it sends.
-CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise', 'sunrise-legacy': 'Sunrise Legacy'}
+CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise'}
 
 
 def taps(key, ticks):
@@ -1083,17 +1078,16 @@ SCENARIOS = {
         setup=[TARGET.format(x=0.5, y=FLOOR + 1, z=6.5), SWORD], ticks=60,
         steps={0: ['key w down'], 10: ['key space down'], 12: ['key space up'], 20: ['key ctrl down'], 30: ['mouse left click'],
                36: ['key ctrl up'], 45: ['key w up'], 50: ['mouse left click']},
-        # The virtual pad is read at the start of the frame, before the tick's script lines: each line comes a
-        # tick ahead, as a real pad's state, read between ticks, reaches the tick after it.
-        sunrise_steps={-2: ['pad connection connected'], -1: ['pad stick left 0 1'], 9: ['pad south down'], 11: ['pad south up'],
-                       19: ['pad ls down'], 29: ['pad trigger right 1'], 30: ['pad trigger right 0'], 35: ['pad ls up'],
-                       44: ['pad stick left 0 0'], 49: ['pad trigger right 1'], 50: ['pad trigger right 0'],
-                       58: ['pad connection disconnected']}),
+        # The controllers mod's `/pad` chat command; the pad is read before the tick's script lines, so each comes a tick ahead.
+        sunrise_steps={-2: ['chat /pad connection connected'], -1: ['chat /pad stick left 0 1'], 9: ['chat /pad south down'], 11: ['chat /pad south up'],
+                       19: ['chat /pad ls down'], 29: ['chat /pad trigger right 1'], 30: ['chat /pad trigger right 0'], 35: ['chat /pad ls up'],
+                       44: ['chat /pad stick left 0 0'], 49: ['chat /pad trigger right 1'], 50: ['chat /pad trigger right 0'],
+                       58: ['chat /pad connection disconnected']}),
     # Half a tilt of the stick forward and to the side: on a server the keys it sets, at full speed.
     'pad_half_stick': dict(
         ticks=50, steps={0: ['key w down', 'key d down'], 30: ['key w up', 'key d up']},
-        sunrise_steps={-2: ['pad connection connected'], -1: ['pad stick left 0.45 0.45'], 29: ['pad stick left 0 0'],
-                       48: ['pad connection disconnected']}),
+        sunrise_steps={-2: ['chat /pad connection connected'], -1: ['chat /pad stick left 0.45 0.45'], 29: ['chat /pad stick left 0 0'],
+                       48: ['chat /pad connection disconnected']}),
     # Death and respawn: killed, keys and clicks on the death screen (which take no action),
     # the respawn button, then walking again.
     'death_respawn': dict(
@@ -1456,17 +1450,11 @@ DEFAULT = [
 ]
 
 
-def sunrise_lines(lines):
-    """A scenario's lines for Sunrise's tick script, which takes them as the vanilla driver does: click-slot names
-    the menu's own slot (game/world/tick_script.rs)."""
-    return list(lines)
-
-
 def script(name, spec, sunrise):
     steps = {0: ['key 1 tap', 'key w down'], 2: ['key w up']}
     # `sunrise_steps`: what Sunrise does instead (a controller), where vanilla has only the keyboard and mouse.
     for tick, lines in (spec.get('sunrise_steps', spec['steps']) if sunrise else spec['steps']).items():
-        steps.setdefault(tick + PRELUDE, []).extend(sunrise_lines(lines) if sunrise else lines)
+        steps.setdefault(tick + PRELUDE, []).extend(lines)
     return {'name': name, 'ticks': spec['ticks'] + PRELUDE, 'steps': {str(k): v for k, v in sorted(steps.items())}}
 
 
@@ -1539,7 +1527,7 @@ class VanillaClient:
     """The vanilla 26.3 client, VanillaTickScript as its main class, joined to `address`."""
 
     def __init__(self, address, work, log):
-        import vanilla_client
+        from tools import vanilla_client
         classes = work / 'classes'
         classes.mkdir(parents=True)
         jars = os.pathsep.join(map(str, vanilla_client.classpath()))
@@ -1550,6 +1538,7 @@ class VanillaClient:
         args = argparse.Namespace(name=PLAYER, join=address, world=None, game_dir=work / 'client', assets=None,
                                   heap='2G', width=854, height=480, lan_port=None, backend=None)
         args.game_dir.mkdir()
+        seed_pack_preference(args.game_dir, address)
         # 20 frames a second at least: a tick's lines then act in their own frame, as Sunrise's do. On a virtual
         # screen the frames are drawn on the CPU: the lightest graphics keep each well under a tick, or the client
         # runs its missed ticks in bursts and takes the server's packets on other ticks than a smooth one would.
@@ -1616,6 +1605,13 @@ def serve_resource_pack(folder):
             'resource-pack-sha1': hashlib.sha1(pack.read_bytes()).hexdigest(), 'require-resource-pack': 'true'}
 
 
+def seed_pack_preference(game_dir, address):
+    """WIRE_STREAM_RESOURCE_PACK=1: the server-list entry for `address` accepts its pack, so neither fresh client
+    stops at the Prompt (ClientCommonPacketListenerImpl.handleResourcePackPush) a required pack's configuration waits on."""
+    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
+        write_servers(game_dir / 'servers.dat', address, True)
+
+
 # What both clients tell the server in ClientboundClientInformation and the server acts on: the view distance
 # (how many chunks it sends) and the particle level. The vanilla client runs light (2, minimal) to keep its frames
 # short on a virtual screen; Sunrise starts with the same, or the two get different chunks.
@@ -1633,10 +1629,11 @@ class HeadlessGame(Game):
     """server_pack_e2e's game, `--headless`: no display, window or GPU; the frame and the ticks run as a
     window's do (game/runtime/headless.rs), and only the ticks' packets matter here."""
 
-    def __init__(self, bins, resources, work, scripts, extras=None):
+    def __init__(self, bins, resources, work, scripts, address, extras=None):
         self.home = work / 'home'
         for d in ('home', 'launcher', 'data', 'config'):
             (work / d).mkdir(parents=True)
+        seed_pack_preference(self.home, address)
         if extras:
             # The game folder is the home here (Game runs sunrise-ctl there): extras sit next to options.txt.
             (self.home / 'sunrise-extras.txt').write_text(extras)
@@ -1655,7 +1652,7 @@ class HeadlessGame(Game):
 class SunriseClient:
     def __init__(self, bins, resources, work, address, scripts, extras=None):
         self.scripts = scripts
-        self.game = HeadlessGame(bins, resources, work, scripts, extras)
+        self.game = HeadlessGame(bins, resources, work, scripts, address, extras)
         self.game('connect', address, PLAYER)
         self.game('wait-for', 'loaded', '--timeout', 180)
 
@@ -1776,7 +1773,7 @@ def play_all(client, server, scenarios, scripts, sunrise, capture):
         # The server's floating kick counts its own ticks (80): at a faster tick rate a smash's or Wind Burst's
         # airtime would end in it, so these runs set allow-flight (server-side only; the clients send the same).
         tps = os.environ.get('WIRE_STREAM_SERVER_TPS')
-        commands = ([f'tick rate {tps}'] if tps else []) + RESET + spec.get('setup', []) + [f'tp {PLAYER} {PLAYER}']
+        commands = RESET + ([f'tick rate {tps}'] if tps else []) + spec.get('setup', []) + [f'tp {PLAYER} {PLAYER}']
         accepted = counts.update().accepted + sum(c.startswith('tp ') for c in commands)
         for command in commands:
             server.console(command)
@@ -1903,7 +1900,7 @@ def run(args, out):
                     # WIRE_STREAM_EXTRAS=key:value,...: the Sunrise client's sunrise-extras.txt.
                     extras = os.environ.get('WIRE_STREAM_EXTRAS', '').replace(',', '\n') or None
                     client = SunriseClient(Path(args.bin).resolve(), resources, work / who, f'127.0.0.1:{listen}',
-                                           scripts, LEGACY_EXTRAS if who == 'sunrise-legacy' else extras)
+                                           scripts, extras)
                 else:
                     client = VanillaClient(f'127.0.0.1:{listen}', work / 'vanilla', out / 'vanilla-client.log')
                     if not client.ready.wait(900):
@@ -1947,18 +1944,58 @@ def anchored_diffs(v, h, ticks, anchor, problems, names=('vanilla', 'Sunrise')):
     return wire_stream.compare_answered(v, h, ticks, av, ah)
 
 
+def resource_pack_exchange(capture):
+    """A required pack's configuration exchange in one client's capture, in order: (direction, packet, the pack's
+    UUID, the action) of the server's push and the client's answers (ServerboundResourcePackPacket.Action: 3 is
+    accepted, 4 downloaded, 0 loaded); a packet without a body has None for what it lacks."""
+    exchange = []
+    for e in net_capture.load(capture):
+        if e.get('conn') != 1 or e.get('state') != 'configuration' or e['name'] not in RESOURCE_PACK_PACKETS:
+            continue
+        body = bytes.fromhex(e['data']) if 'data' in e else b''
+        uuid = body[:16].hex() if e['name'] != 'resource_pack_pop' and len(body) >= 16 else None
+        action = net_capture.read_varint(body, 16)[0] if e['dir'] == 'c2s' and len(body) > 16 else None
+        exchange.append((e['dir'], e['name'], uuid, action))
+    return exchange
+
+
+RESOURCE_PACK_PACKETS = ('resource_pack_push', 'resource_pack_pop', 'resource_pack')
+
+
+def check_resource_pack(exchanges, names):
+    """Both clients' resource-pack exchanges (`exchanges` and `names` in the order of the captures), equal action
+    for action, every answer for the UUID the server offered, each ending loaded (0). Failed otherwise."""
+    (first, second), (first_name, second_name) = list(exchanges.values()), names
+    if first != second:
+        raise Failed(f'the resource-pack configuration exchange differs: {first_name} {first}, {second_name} {second}')
+    for who, exchange in zip(names, (first, second)):
+        offered = {uuid for d, n, uuid, _ in exchange if d == 's2c' and n == 'resource_pack_push'}
+        answers = [(uuid, action) for d, n, uuid, action in exchange if d == 'c2s' and n == 'resource_pack']
+        if not offered or any(uuid not in offered for uuid, _ in answers):
+            raise Failed(f'{who} answered a resource pack the server did not offer: {exchange}')
+        if not answers or answers[-1][1] != 0:
+            raise Failed(f'a required resource pack was not loaded: {who} answered {answers}')
+
+
 def compare(captures, scenarios, replayed=False, uncertain=None):
     """Each scenario's problems, the second client's stream against the first's (`captures` in that order).
 
     `replayed`: both clients got the same server stream (wire_replay.py), checked here, so nothing is renumbered or
-    realigned: every tick's packets, the frame's answers in their place among them, compare byte for byte, and the
-    network thread's answers by tick and bytes (wire_stream's `exact`). `uncertain` is the replay's timing record
-    ({scenario: [why its delivery ticks are not known to be vanilla's]}, REPLAY_TIMING): such a scenario is
-    inconclusive, its differences listed; None (no record) leaves every scenario inconclusive.
+    realigned: each tick is one ordered stream, every packet in its place (the frame's and the network thread's
+    answers included), compared byte for byte (wire_stream's `exact`). A tick that differs only in where the
+    network thread's answers sit, or in a measured body, is not verified (inconclusive). `uncertain` is the
+    replay's timing record ({scenario: [why its delivery ticks are not known to be vanilla's]}, REPLAY_TIMING): such
+    a scenario is inconclusive, its differences listed; None (no record) leaves every scenario inconclusive.
+
+    Both: a client that didn't finish the scenario's measured window (a short capture) fails it.
 
     Live (not `replayed`): ids and sequences are renumbered per client, a scenario's answer tick is realigned
     (`anchor`) and the frame's answers compare by name and order only; a live match is not an exact pass."""
     (ref, ref_name), (new, new_name) = [(who, CLIENTS[who]) for who in captures]
+    if os.environ.get('WIRE_STREAM_RESOURCE_PACK'):
+        # Only the live path serves the required pack: the configuration answers prove that both clients loaded it.
+        check_resource_pack({who: resource_pack_exchange(capture) for who, capture in captures.items()},
+                            (ref_name, new_name))
     runs, inputs = {}, {}
     for who, capture in captures.items():
         entries = [e for e in net_capture.load(capture) if e.get('conn') == 1 and 'name' in e]
@@ -1976,7 +2013,9 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
     for name in scenarios:
         v, h = runs[ref][name], runs[new][name]
         ticks = SCENARIOS[name]['ticks'] + PRELUDE
-        problems = []
+        problems = [f'{INCOMPLETE} {who} ended {max(len(run) - 1, 0)} ticks into the {ticks + 1}-tick measured window: the '
+                    'capture is short' for who, run in ((ref_name, v), (new_name, h))
+                    if not wire_stream.complete(run, ticks)]
         if replayed:
             if uncertain is None:
                 problems.append(f'{INCONCLUSIVE} no delivery-timing record with the replay capture '
@@ -1988,9 +2027,15 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
             diffs = anchored_diffs(v, h, ticks, SCENARIOS[name].get('anchor'), problems, (ref_name, new_name))
         wire = lambda run, i: run[i]['wire'] if i < len(run) else None  # noqa: E731
         for i, vt, ht in diffs:
+            if replayed and wire_stream.interleaving_only(wire(v, i), wire(h, i)):
+                answers = [n for n, _ in wire(v, i) if n in wire_stream.NETWORK]
+                problems.append(f'{UNVERIFIED} tick {i}: the network thread\'s answers {answers} sit elsewhere '
+                                'among the tick\'s packets, which its own timing decides: this order is not verified')
+                continue
             problems.append(f'  tick {i}:\n  {ref_name}:\n{wire_stream.describe(vt)}\n  {new_name}:\n'
                             f'{wire_stream.describe(ht)}')
-            problems += wire_stream.field_diff(vt, ht, (ref_name, new_name), (wire(v, i), wire(h, i)))
+            problems += wire_stream.field_diff(vt, ht, (ref_name, new_name),
+                                                (wire(v, i), wire(h, i)) if replayed else None)
         if replayed:
             problems += network_answers(v, h, ticks, (ref_name, new_name))
         else:
@@ -2009,35 +2054,66 @@ def compare(captures, scenarios, replayed=False, uncertain=None):
     return results
 
 
-# The network thread's answer whose body is the client's own measurement: ChunkBatchReceived's rate comes from how
-# long the client took over the batch's chunks (ChunkBatchSizeCalculator), so the replay can't make it the same.
-MEASURED = {'chunk_batch_received'}
-
-
 def network_answers(v, h, ticks, names):
-    """Replay: the network thread's answers (keep-alive, chunk batch), which may land anywhere within a tick: their
-    ticks, names and bytes in order. A measured body that differs is reported as not verified (inconclusive)."""
+    """Replay: the measured bodies the ordered stream leaves out (wire_stream.MEASURED), answer by answer. Their
+    ticks and order are the stream's; a body that differs is each client's own measurement, not verified
+    (unverified)."""
     ref_name, new_name = names
-    answers = lambda run: [(i, n, b) for i, t in enumerate(run[:ticks + 1]) for n, b in t['frame_wire']]  # noqa: E731
-    a, b = answers(v), answers(h)
-    if [(i, n, d if n not in MEASURED else None) for i, n, d in a] != \
-            [(i, n, d if n not in MEASURED else None) for i, n, d in b]:
-        return [f'  network-thread answers (tick, packet, bytes): {ref_name} {a}, {new_name} {b}']
-    measured = [(x, y) for x, y in zip(a, b) if x[2] != y[2]]
-    return [f'{INCONCLUSIVE} {x[1]} at tick {x[0]} carries each client\'s own timing measurement, not verified: '
+    answers = lambda run: [(i, n, b) for i, t in enumerate(run[:ticks + 1]) for n, b in t['frame_wire']  # noqa: E731
+                           if n in wire_stream.MEASURED]
+    measured = [(x, y) for x, y in zip(answers(v), answers(h)) if x[2] != y[2]]
+    return [f'{UNVERIFIED} {x[1]} at tick {x[0]} carries each client\'s own timing measurement, not verified: '
             f'{ref_name} {x[2]}, {new_name} {y[2]}' for x, y in measured]
 
 
 # Beside a replay's sunrise.jsonl: its delivery-timing record (wire_replay.py), read again by --compare-only.
 REPLAY_TIMING = 'timing.json'
 INCONCLUSIVE = '  inconclusive:'
+UNVERIFIED = '  unverified:'
+INCOMPLETE = '  incomplete:'
 
 
-def verdict(problems, exact=True):
-    """`exact`: a replay's comparison; a live one without differences is a `match`, not a pass."""
+def verdict(problems, how):
+    """A scenario's verdict, `how` it was compared ('live' or 'replay'). Neither is an exact pass: a live comparison
+    realigns the server's answers, and a replay infers the tick each client handled a server packet on from the
+    proxy's timestamps; no client reports the tick it handled it on (an accepted-tick observation). So no
+    difference is a `match`, a diagnostic. A short capture is a FAIL whatever else is said. Doubt about the
+    delivery ticks (INCONCLUSIVE) reaches every difference, so it leaves them inconclusive; a diagnostic about one
+    tick's network answers (UNVERIFIED) reaches no other difference, so a plain difference is still a FAIL."""
     if not problems:
-        return 'pass' if exact else 'match (live)'
-    return 'INCONCLUSIVE' if any(p.startswith(INCONCLUSIVE) for p in problems) else 'FAIL'
+        return f'match ({how})'
+    starts = lambda prefix: any(p.startswith(prefix) for p in problems)  # noqa: E731
+    plain = any(not p.startswith((INCONCLUSIVE, UNVERIFIED, INCOMPLETE)) for p in problems)
+    if starts(INCOMPLETE) or (plain and not starts(INCONCLUSIVE)):
+        return 'FAIL'
+    return 'INCONCLUSIVE'
+
+
+def timing_record(path, scenarios):
+    """The replay's delivery-timing record at `path`, checked whole: written for exactly these scenarios, in their
+    order, each doubt a reason under one of them. Its {scenario: [why]}."""
+    try:
+        return wire_stream.timing_doubts(json.loads(path.read_text()), scenarios)
+    except (OSError, ValueError) as e:
+        raise Failed(f'{path}: {e}')
+
+
+def replay_evidence(out, scenarios):
+    """A replay's Sunrise capture and delivery-timing record, wherever they are: OUT/replay/ (this harness's
+    replay) or OUT itself (wire_replay.py run alone writes vanilla.jsonl, sunrise.jsonl and REPLAY_TIMING into its
+    --out). Captures whose clients got the same server play packets are a replay with or without the record:
+    (Sunrise's capture, {scenario: [why]} or None when the record is missing, which leaves every scenario
+    inconclusive). None for a live run's captures."""
+    nested = out / 'replay'
+    folder = nested if (nested / 'sunrise.jsonl').exists() else out
+    capture, timing = folder / 'sunrise.jsonl', folder / REPLAY_TIMING
+    if not capture.exists():
+        return None
+    inputs = lambda path: wire_stream.shared_input(  # noqa: E731
+        [e for e in net_capture.load(path) if e.get('conn') == 1 and 'name' in e])
+    if folder == out and not timing.exists() and inputs(out / 'vanilla.jsonl') != inputs(capture):
+        return None
+    return capture, timing_record(timing, scenarios) if timing.exists() else None
 
 
 def main():
@@ -2051,8 +2127,8 @@ def main():
                         help='compare Sunrise as it played against the live server, not the replay of vanilla\'s '
                              'server stream')
     parser.add_argument('--clients', default='vanilla,sunrise', type=lambda s: s.split(','),
-                        help='the reference client and the one compared with it, of vanilla, sunrise and '
-                             'sunrise-legacy; one alone is only captured (a loaded machine whose vanilla client fails '
+                        help='the reference client and the one compared with it, of vanilla and sunrise; '
+                             'one alone is only captured (a loaded machine whose vanilla client fails '
                              'to log in: rerun sunrise alone, copy an earlier vanilla.jsonl into --out, then '
                              '--compare-only)')
     parser.add_argument('--compare-only', action='store_true', help='compare the captures already in --out')
@@ -2078,15 +2154,13 @@ def main():
     replay_capture, uncertain = False, None
     if args.compare_only:
         captures = {who: out / f'{who}.jsonl' for who in args.clients}
-        if 'sunrise' in captures and not args.live and (out / 'replay' / 'sunrise.jsonl').exists():
-            captures['sunrise'] = out / 'replay' / 'sunrise.jsonl'
-            replay_capture = True
-            timing = out / 'replay' / REPLAY_TIMING
-            if timing.exists():
-                record = json.loads(timing.read_text())
-                if record.get('scenarios') != args.scenarios:
-                    sys.exit(f'FAIL: {timing} is for the scenarios {record.get("scenarios")}, not {args.scenarios}')
-                uncertain = record['uncertain']
+        if args.clients == ['vanilla', 'sunrise'] and not args.live:
+            try:
+                evidence = replay_evidence(out, args.scenarios)
+            except Failed as e:
+                sys.exit(f'FAIL: {e}')
+            if evidence is not None:
+                (captures['sunrise'], uncertain), replay_capture = evidence, True
     else:
         if out.exists() and (not out.is_dir() or any(out.iterdir())):
             sys.exit(f'FAIL: {out} is not an empty folder: give --out a new one, or remove it first (a run writes '
@@ -2123,13 +2197,13 @@ def main():
             for check, _ in violations:
                 counts[check] = counts.get(check, 0) + 1
             print(f'Grim violations, {CLIENTS[who]}: {len(violations)} {counts}')
-    exact = replayed or replay_capture
-    how = ('replayed vanilla server stream: exact' if exact
-           else 'live server: aligned to its answers, a match is not an exact pass')
-    print(f'\nserverbound play streams, {CLIENTS[args.clients[0]]} vs {CLIENTS[args.clients[1]]} ({how}); '
-          f'captures in {out}')
+    how = 'replay' if replayed or replay_capture else 'live'
+    detail = ('replayed vanilla server stream, compared byte for byte; delivery ticks inferred, not observed'
+              if how == 'replay' else 'live server: aligned to its answers')
+    print(f'\nserverbound play streams, {CLIENTS[args.clients[0]]} vs {CLIENTS[args.clients[1]]} ({detail}; a '
+          f'match is a diagnostic, not an exact pass); captures in {out}')
     for name, problems in results:
-        print(f'  {verdict(problems, exact and name != "transfer_back")}  {name}')
+        print(f'  {verdict(problems, "live" if name == "transfer_back" else how)}  {name}')
         for p in problems:
             print(p)
     if any(p for _, p in results):

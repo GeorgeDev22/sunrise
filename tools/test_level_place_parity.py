@@ -11,11 +11,12 @@ import json
 import os
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 # Items whose placement reads block-entity data or entities.
 SKIP = {'minecraft:lectern', 'minecraft:test_block', 'minecraft:moving_piston'}
@@ -105,7 +106,7 @@ def main():
     subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + dependencies,
                     'dev.sunriselab.parity.VanillaBlockPlacementOracle', str(resources), str(work / 'cases.jsonl'),
                     str(work / 'native.txt')], check=True)
-    subprocess.run(['cargo', 'run', '-q', '-j2', '--release', '-p', 'sunrise-world', '--example', 'world_probe', '--',
+    subprocess.run(['cargo', 'run', '-q', '-j2', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe', '--',
                     'level_place_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')], check=True, cwd=lab.ROOT)
     native = (work / 'native.txt').read_text().splitlines()
     rust = (work / 'rust.txt').read_text().splitlines()

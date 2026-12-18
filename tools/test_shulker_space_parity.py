@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import json
 import tempfile
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base, integration_env
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base, integration_env
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, integration_env
 
 
 def cases():
@@ -40,9 +41,9 @@ def main():
     sources = [Path(__file__), lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/oracle_harness.py',
                lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'tools/integration_env.py',
                lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/sunrise-client/src/mobs/shulker.rs',
-               lab.ROOT / 'crates/sunrise-client/src/mobs/shulker_space_tests.rs',
-               lab.ROOT / 'crates/sunrise-client-render/src/collisions.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/shulker.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/shulker_space_tests.rs',
+               lab.ROOT / 'crates/sunrise-level/src/collisions.rs',
                lab.ROOT / 'crates/sunrise-world/src/block_collision.rs',
                lab.ROOT / 'crates/sunrise-world/src/collision_context.rs',
                lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaShulkerSpaceOracle.java',
@@ -60,9 +61,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sunrise-shulker-space-parity-') as scratch:
         env = integration_env.game_environment(os.environ, scratch)
         env.update(SUNRISE_SHULKER_SPACE_INPUT=str(inputs), SUNRISE_SHULKER_SPACE_OUTPUT=str(build / 'rust.txt'))
-        harness.run_logged(['cargo', 'test', '--locked', '-p', 'sunrise-client-lib', '--lib',
+        harness.run_tests(['cargo', 'test', '--locked', '-p', 'sunrise-sim', '--lib',
                             'mobs::shulker::space_tests::shulker_space_parity_fixture',
-                            '--', '--exact', '--ignored'], build, 'rust', env=env)
+                            '--', '--exact', '--ignored'], build, 'rust', env=env,
+                           outputs=[build / 'rust.txt'])
     matched = harness.compare(build / 'client.txt', build / 'rust.txt', len(rows))
     base.ensure_sources_unchanged(sources, hashes)
     if lab.digest(inputs, 'sha256') != input_hash:

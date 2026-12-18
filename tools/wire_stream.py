@@ -13,10 +13,13 @@ acknowledgements are the exception: the network thread sends them (ClientCommonP
 ClientPacketListener.handleChunkBatchFinished), so they may land anywhere.
 
 `exact` (a replay, tools/wire_replay.py: both clients got the same server packets): nothing is renumbered. Each
-tick's `wire` holds its packets' bytes, the frame's answers among them in the order they were sent, and compares
-byte for byte (floats by their bits); entity ids are named through the shared server stream (`self`, then e1, e2...
-in the order the server added them), the same on both sides, for reading only. The network thread's answers stay
-in `frame` with their bytes in `frame_wire`.
+tick's `wire` is one ordered stream: every serverbound packet of the tick in the order it was sent, the frame's
+answers and the network thread's among them, compared byte for byte (floats by their bits). Only the chunk batch
+acknowledgement's body is left out of it: its rate is the client's own measurement (`MEASURED`). Entity ids are
+named through the shared server stream (`self`, then e1, e2... in the order the server added them), the same on
+both sides, for reading only. The network thread's answers are also kept in `frame`, their bytes in `frame_wire`.
+A tick that differs only in where the network thread's answers sit among the others (`interleaving_only`) is not
+the client's tick to decide.
 """
 import struct
 
@@ -25,6 +28,12 @@ FRAME = {'keep_alive', 'pong', 'chunk_batch_received', 'accept_teleportation', '
 # Answers to the server that also come from the frame; `misplaced` checks them. The network thread's own
 # answers are left out: they may come between two packets of a tick.
 ASYNC = FRAME - {'keep_alive', 'chunk_batch_received'}
+# The network thread's own answers (ClientCommonPacketListenerImpl.handleKeepAlive,
+# ClientPacketListener.handleChunkBatchFinished).
+NETWORK = FRAME - ASYNC
+# The network thread's answer whose body is the client's own measurement: ChunkBatchReceived's rate comes from how
+# long the client took over the batch's chunks (ChunkBatchSizeCalculator), so a replay can't make it the same.
+MEASURED = {'chunk_batch_received'}
 
 
 class Reader:
@@ -134,16 +143,6 @@ def decode(name, data):
     return {'raw': r.rest()} if data else {}
 
 
-def is_mark(name, data):
-    """Whether a serverbound play packet is the /wire-mark command itself (not its bytes inside another packet)."""
-    if name != 'chat_command':
-        return False
-    try:
-        return Reader(data).string() == 'wire-mark'
-    except (ValueError, UnicodeDecodeError):
-        return False
-
-
 def wire_key(name, data):
     """What of a serverbound packet two clients that got the same server packets must send alike: its bytes, but
     for a chat message's or signed command's timestamp (Instant.now) and salt (a random long)."""
@@ -178,10 +177,29 @@ def self_id(entries):
     return None
 
 
+def is_mark(command):
+    """Whether a chat command is a scenario marker: /wire-mark, or /wire-mark NN naming the scenario's number."""
+    if command is None:
+        return False
+    word, space, number = command.partition(' ')
+    return word == 'wire-mark' and (not space or number.isdigit())
+
+
+def mark_packet(name, data):
+    """Whether a serverbound play packet is a /wire-mark command itself (not its bytes inside another packet)."""
+    if name != 'chat_command':
+        return False
+    try:
+        return is_mark(Reader(data).string())
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
 def scenarios(entries, exact=False):
     """One list of ticks for each /wire-mark in the play stream, in order (the ticks after a mark run to the
     next mark); a tick is {'packets': [(name, fields)], 'wire': [(name, bytes)], 'frame': [(name, fields)],
-    'frame_wire': [(name, bytes)], 'misplaced': [name]}.
+    'frame_wire': [(name, bytes)], 'misplaced': [name], 'raw': [(where, name, payload hex)]}: 'raw' holds every
+    serverbound packet as it was on the wire, in order, before any of the rewrites below.
 
     Live (`exact` false):
 
@@ -205,7 +223,7 @@ def scenarios(entries, exact=False):
                 server_state[container] = r.varint()
             continue
         data = bytes.fromhex(e.get('data', ''))
-        if is_mark(name, data):
+        if mark_packet(name, data):
             current = [new_tick()]
             runs.append(current)
             continue
@@ -216,18 +234,23 @@ def scenarios(entries, exact=False):
             last = server_state.get(fields['container'], fields['state'])
             fields = {'container': fields['container'], 'stale': last - fields.pop('state'), **fields}
         tick = current[-1]
+        tick['raw'].append(('frame' if name in FRAME else 'packets', name, e.get('data', '')))
         if exact and isinstance(fields.get('entity'), int):
             fields['entity'] = shared.get(fields['entity'], fields['entity'])
         elif 'entity' in fields and fields['entity'] == me:
             fields['entity'] = 'self'
-        if name in FRAME and not (exact and name in ASYNC):
+        if name in FRAME and not exact:
             tick['frame'].append((name, fields))
             tick['frame_wire'].append((name, wire_key(name, data)))
             if name in ASYNC and tick['packets']:
                 tick['misplaced'].append(name)
             continue
+        if exact and name in NETWORK:
+            # In the stream in its place, and kept apart for its measured body.
+            tick['frame'].append((name, fields))
+            tick['frame_wire'].append((name, wire_key(name, data)))
         tick['packets'].append((name, fields))
-        tick['wire'].append((name, wire_key(name, data)))
+        tick['wire'].append((name, None if exact and name in MEASURED else wire_key(name, data)))
         if name == 'client_tick_end':
             current.append(new_tick())
     if not exact:
@@ -260,7 +283,7 @@ def first_frame(run, name):
 
 
 def new_tick():
-    return {'packets': [], 'wire': [], 'frame': [], 'frame_wire': [], 'misplaced': []}
+    return {'packets': [], 'wire': [], 'frame': [], 'frame_wire': [], 'misplaced': [], 'raw': []}
 
 
 def name_entities(run):
@@ -276,13 +299,42 @@ def name_entities(run):
 def compare(vanilla, sunrise, ticks, key='packets'):
     """The ticks 0..ticks where the two streams differ: [(tick, vanilla packets, Sunrise packets)]. Fields
     compare exactly, floats included: they are what vanilla's client sends. `key` 'wire': by the packets' bytes
-    (an exact scenarios()); the decoded packets are what is returned either way."""
+    (an exact scenarios()); the decoded packets are what is returned either way. A tick either stream doesn't
+    reach is a difference, even when both miss it: a short capture never matches."""
     out = []
     at = lambda run, i, k: run[i][k] if i < len(run) else None  # noqa: E731
     for i in range(ticks + 1):
-        if at(vanilla, i, key) != at(sunrise, i, key):
+        if i >= len(vanilla) or i >= len(sunrise) or at(vanilla, i, key) != at(sunrise, i, key):
             out.append((i, at(vanilla, i, 'packets'), at(sunrise, i, 'packets')))
     return out
+
+
+def complete(run, ticks):
+    """Whether `run` holds the whole measured window: ticks 0..ticks, each closed by its ClientTickEnd."""
+    return len(run) > ticks + 1
+
+
+def timing_doubts(record, scenarios):
+    """A replay's delivery-timing record (tools/wire_replay.py writes it), checked whole: made for exactly these
+    scenarios, in their order, each doubt a reason under one of them. Its {scenario: [why]}; ValueError otherwise."""
+    if not isinstance(record, dict) or record.get('scenarios') != scenarios:
+        found = record.get('scenarios') if isinstance(record, dict) else record
+        raise ValueError(f'the delivery-timing record is for the scenarios {found}, not {scenarios}')
+    doubts = record.get('uncertain')
+    if not isinstance(doubts, dict) or not set(doubts) <= set(scenarios) or not all(
+            isinstance(why, list) and all(isinstance(w, str) for w in why) for why in doubts.values()):
+        raise ValueError('the delivery-timing record has no whole {scenario: [reason]} list of its doubts')
+    return doubts
+
+
+def interleaving_only(a, b):
+    """Whether two ticks' exact `wire` streams differ only in where the network thread's answers sit among the
+    tick's other packets: the same packets in the same order without them, and the same answers in the same order.
+    That thread sends them whenever the server's packet arrives, so their place is no client's tick to decide."""
+    if a is None or b is None:
+        return False
+    split = lambda wire: ([p for p in wire if p[0] not in NETWORK], [p for p in wire if p[0] in NETWORK])  # noqa: E731
+    return split(a) == split(b)
 
 
 def compare_answered(vanilla, sunrise, ticks, av, ah):
@@ -342,6 +394,7 @@ def field_diff(v, h, names=('vanilla', 'Sunrise'), wire=None):
         fields = [k for k in sorted(set(vf) | set(hf)) if vf.get(k) != hf.get(k)]
         for k in fields:
             lines.append(f'    #{i} {vn}.{k}: {a} {vf.get(k)!r}, {b} {hf.get(k)!r}')
-        if not fields and wire and wire[0] and wire[1] and wire[0][i] != wire[1][i]:
+        if not fields and wire and wire[0] and wire[1] and i < len(wire[0]) and i < len(wire[1]) \
+                and wire[0][i] != wire[1][i]:
             lines.append(f'    #{i} {vn} bytes: {a} {wire[0][i][1]}, {b} {wire[1][i][1]}')
     return lines

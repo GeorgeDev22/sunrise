@@ -70,16 +70,11 @@ import tempfile
 import time
 import zlib
 
-try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
-    from .integration_env import game_environment, run_game
-    from .lab import free_port  # the other server harnesses import it from here
-except ImportError:
-    from integration_env import game_environment, run_game
-    import lab
-    import oracle_harness as oh
-    import test_rust_parity as base
-    from lab import free_port
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as oh, test_rust_parity as base
+from tools.integration_env import game_environment, run_game
+from tools.lab import free_port  # the other server harnesses import it from here
 
 NAME = 'dedicated-server-parity'
 SEED = 12345
@@ -96,6 +91,9 @@ PROPERTIES = {
     'motd': '\\u00a7aSunrise \\u00a7rparity \\u00e9t\\u00e9',
     'pause-when-empty-seconds': '-1',
 }
+# The client requests distance 2; ChunkTrackingView reaches three chunks from
+# the centre. Keep the existing five-chunk fixture radius for its fluid buffer.
+INITIAL_VIEW_RING = 80
 
 
 def icon_png():
@@ -125,12 +123,12 @@ def write_server_dir(directory, port, world=None):
 class Server:
     """A server process with its console on stdin and its log collected."""
 
-    def __init__(self, command, directory, log_name):
+    def __init__(self, command, directory, log_name, *, env=None):
         self.log_path = directory.parent / f'{log_name}.log'
         self.log = self.log_path.open('w', encoding='utf-8')
         self.lines = []
         self.scratch = tempfile.TemporaryDirectory(prefix='hz-server-')
-        env = game_environment(os.environ, self.scratch.name)
+        env = game_environment(os.environ if env is None else env, self.scratch.name)
         self.process = subprocess.Popen(list(map(str, command)), cwd=directory, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                         encoding='utf-8', errors='replace')
@@ -143,11 +141,11 @@ class Server:
             self.log.write(line)
             self.log.flush()
 
-    def wait_for(self, pattern, timeout=300):
+    def wait_for(self, pattern, timeout=300, *, after=0):
         deadline = time.time() + timeout
         regex = re.compile(pattern)
         while time.time() < deadline:
-            if any(regex.search(l) for l in self.lines):
+            if any(regex.search(l) for l in self.lines[after:]):
                 return
             if self.process.poll() is not None:
                 time.sleep(0.5)
@@ -177,7 +175,7 @@ def settle(server, ticks=600, timeout=600):
     """Waits until every force-loaded chunk is loaded, then for `ticks` game
     ticks, so their fluids have finished flowing however slow the machine."""
     deadline = time.time() + timeout
-    offsets = range(-80, 81, 16)
+    offsets = range(-INITIAL_VIEW_RING, INITIAL_VIEW_RING + 1, 16)
     for poll in range(1_000_000):
         start = len(server.lines)
         for dx in offsets:
@@ -321,6 +319,14 @@ def forced_chunk_barrier(server, label):
     server.console('forceload remove 20000 20000')
 
 
+def force_initial_view(server):
+    # Keep one more ring at FULL so the initial-view edges have published light too.
+    radius = INITIAL_VIEW_RING
+    start = len(server.lines)
+    server.console(f'forceload add ~-{radius} ~-{radius} ~{radius} ~{radius}')
+    server.wait_for(r'chunks in the Overworld are now force loaded|forceloaded|force loaded', timeout=120, after=start)
+
+
 def run_side(label, command, directory, client):
     server = Server(command, directory, label)
     try:
@@ -336,6 +342,7 @@ def run_side(label, command, directory, client):
         # each run, vanilla sends a different set of them already flowed. Frozen until the client
         # has its chunks, both servers send the world as saved; blocks tick again from the chat on.
         server.console('tick freeze')
+        force_initial_view(server)
         port = int(PROPERTIES_PORTS[label])
         legacy = legacy_ping(port)
         # The client asks to be made an operator once it has traded, runs /kill and respawns.
@@ -374,6 +381,71 @@ def run_side(label, command, directory, client):
     transcript = (directory.parent / f'{label}-client.txt').read_text(encoding='utf-8').splitlines()
     return (['legacy-ping ' + legacy] + transcript + ['console ' + l for l in console_lines(server.lines)]
             + ['file ' + l for l in server_files(directory)])
+
+
+CONVENTION_TAGS_PATH = ROOT / 'crates/sunrise-world/data/convention_tags.json'
+
+
+def convention_tag_sets(path=CONVENTION_TAGS_PATH):
+    """Built-in convention tag IDs per registry published by Sunrise (#7515)."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    result = {}
+    for entry in data['registries']:
+        registry = entry['registry']
+        if ':' not in registry:
+            registry = f'minecraft:{registry}'
+        result[registry] = {tag['id'] for tag in entry['tags']}
+    return result
+
+
+def check_convention_tags(sunrise, expected_tags=None):
+    """Verify Sunrise's non-minecraft: configuration tags match the built-in convention set exactly.
+
+    Returns (filtered_sunrise, errors) with verified `config-extra-tags` lines removed so the
+    remaining transcript (including every `minecraft:` tag hash in `config-tags`) compares
+    identically against vanilla.
+    """
+    if expected_tags is None:
+        expected_tags = convention_tag_sets()
+    synced_registries = set()
+    actual_extra = {}
+    errors = []
+    filtered = []
+    for line in sunrise:
+        if line.startswith('config-tags '):
+            parts = line.split(' ', 2)
+            if len(parts) >= 2:
+                synced_registries.add(parts[1])
+            filtered.append(line)
+        elif line.startswith('config-extra-tags '):
+            parts = line.split(' ')
+            registry = parts[1]
+            tags = set(parts[2:])
+            if registry in actual_extra:
+                errors.append(f'error: duplicate config-extra-tags line for {registry}')
+            else:
+                actual_extra[registry] = tags
+        else:
+            filtered.append(line)
+
+    if not synced_registries:
+        errors.append('error: transcript contains no config-tags rows')
+    expected_synced = {
+        reg: tags for reg, tags in expected_tags.items()
+        if reg in synced_registries and tags
+    }
+    if synced_registries and not expected_synced:
+        errors.append('error: no expected built-in convention tags matched synced config-tags registries')
+    for reg in sorted(set(actual_extra) | set(expected_synced)):
+        want = expected_synced.get(reg, set())
+        got = actual_extra.get(reg, set())
+        missing = sorted(want - got)
+        unexpected = sorted(got - want)
+        if missing:
+            errors.append(f'error: {reg} missing built-in convention tags: {", ".join(missing)}')
+        if unexpected:
+            errors.append(f'error: {reg} sent unexpected non-minecraft tags: {", ".join(unexpected)}')
+    return filtered, errors
 
 
 PROPERTIES_PORTS = {}
@@ -443,7 +515,7 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-sourcepath',
                    lab.ROOT / 'mods/sunrise/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client'], build,
+    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME], build,
                   'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
@@ -467,8 +539,7 @@ def main():
         # send the world as it was saved.
         server.console('gamerule random_tick_speed 0')
         server.wait_for(r'random_tick_speed', timeout=30)
-        server.console('forceload add ~-80 ~-80 ~80 ~80')
-        server.wait_for(r'chunks in the Overworld are now force loaded|forceloaded|force loaded', timeout=60)
+        force_initial_view(server)
         settle(server)
         server.console('forceload remove all')
         server.console('save-all flush')
@@ -494,14 +565,20 @@ def main():
         write_server_dir(directory, PROPERTIES_PORTS[label], world)
         results[label] = run_side(label, command, directory, client)
         (build / f'{label}.txt').write_text('\n'.join(results[label]) + '\n', encoding='utf-8')
+    for label, lines in results.items():
+        errors = [line for line in lines if line.startswith('error')]
+        if errors:
+            raise AssertionError(f'{label} protocol client failed:\n' + '\n'.join(errors))
     client_checks = sunrise_client_joins(vanilla_server, binary, world, build, results['vanilla'])
     vanilla, sunrise = results['vanilla'], results['sunrise']
-    # The one intended difference: MinecraftServer.getServerModName is "vanilla" there, and Sunrise's server names
-    # itself "sunrise" as a modded server does (#3756). Check that, then compare the rest as vanilla's.
+    # Intended differences: server brand "sunrise" (#3756) and built-in convention tags (#7515).
     brand = 'config minecraft:custom_payload BrandPayload[brand={}]'
     errors_brand = [] if brand.format('sunrise') in sunrise else ['error: Sunrise\'s server did not send the brand "sunrise"']
     sunrise = [brand.format('vanilla') if l == brand.format('sunrise') else l for l in sunrise]
-    errors = [l for l in vanilla + sunrise if l.startswith('error')] + [l for l in client_checks if not l.endswith(': ok')] + errors_brand
+    sunrise, errors_tags = check_convention_tags(sunrise)
+    errors = ([l for l in vanilla + sunrise if l.startswith('error')]
+              + [l for l in client_checks if not l.endswith(': ok')]
+              + errors_brand + errors_tags)
     for line in client_checks:
         print(line)
     differences = []
@@ -518,8 +595,8 @@ def main():
     if differences or errors:
         notes = [line for name in ('vanilla', 'vanilla-client', 'sunrise', 'sunrise-client')
                  for line in notable_lines(build / f'{name}.log')]
-        raise AssertionError(f'{len([d for d in differences if d[:1] in "+-" and d[:3] not in ("+++", "---")])} differing lines '
-                             f'(see {build}/vanilla.txt and sunrise.txt):\n' + '\n'.join(differences[:80] + notes))
+        raise AssertionError(f'{len([d for d in differences if d[:1] in "+-" and d[:3] not in ("+++", "---")])} differing lines, {len(errors)} errors '
+                             f'(see {build}/vanilla.txt and sunrise.txt):\n' + '\n'.join(errors + differences[:80] + notes))
     lab.write_json(report, dict(
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],

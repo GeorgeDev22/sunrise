@@ -7,6 +7,7 @@
 //! thus takes three ticks to show, and the rest follow it.
 
 use std::collections::VecDeque;
+use sunrise_core::mth;
 
 /// The start of `LivingEntity.aiStep` on a client for an entity it doesn't
 /// simulate (`canSimulateMovement` false), after this tick's `commonTick`
@@ -52,11 +53,11 @@ impl PosRot {
     /// ±90 (`setXRot`).
     pub fn set_rot(&mut self, yaw: f32, pitch: f32) {
         self.yaw = yaw % 360.0;
-        self.pitch = (pitch % 360.0 % 360.0).clamp(-90.0, 90.0);
+        self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
     }
     /// `PositionAndRotation.is`: the same rotation and `Vec3.equals`
     /// position (`Double.compare`, so -0.0 is not 0.0).
-    fn is(&self, position: [f64; 3], yaw: f32, pitch: f32) -> bool {
+    pub(crate) fn is(&self, position: [f64; 3], yaw: f32, pitch: f32) -> bool {
         self.yaw == yaw && self.pitch == pitch && same_position(self.position, position)
     }
 }
@@ -114,26 +115,9 @@ pub struct SteppedInterpolation {
     placed: PosRot,
 }
 
-/// `Mth.wrapDegrees(float)`.
-fn wrap_degrees(degrees: f32) -> f32 {
-    let mut wrapped = degrees % 360.0;
-    if wrapped >= 180.0 {
-        wrapped -= 360.0;
-    }
-    if wrapped < -180.0 {
-        wrapped += 360.0;
-    }
-    wrapped
-}
-
 /// `Mth.lerp(float, float, float)`.
 fn lerp(a: f32, from: f32, to: f32) -> f32 {
     from + a * (to - from)
-}
-
-/// `Mth.rotLerp`.
-fn rot_lerp(a: f32, from: f32, to: f32) -> f32 {
-    from + a * wrap_degrees(to - from)
 }
 
 impl SteppedInterpolation {
@@ -233,11 +217,8 @@ impl SteppedInterpolation {
         self.advance(1.0);
         // setLastPositionAndRotation: the rotation setRot applied (setXRot clamps the
         // pitch), so only the entity's own turns move the steps later.
-        self.placed = PosRot {
-            yaw: at.yaw % 360.0,
-            pitch: (at.pitch % 360.0).clamp(-90.0, 90.0),
-            ..at
-        };
+        self.placed = at;
+        self.placed.set_rot(at.yaw, at.pitch);
         Some(at)
     }
     /// `adjustInterpolationTargetFromDeltas`, at the start of `interpolate`:
@@ -258,7 +239,7 @@ impl SteppedInterpolation {
         }
         // The client's yaw may be a whole turn from the handler's.
         self.add_rotation(
-            wrap_degrees(entity.yaw - self.placed.yaw),
+            mth::wrap_degrees_f32(entity.yaw - self.placed.yaw),
             entity.pitch - self.placed.pitch,
         );
     }
@@ -323,7 +304,7 @@ impl SteppedInterpolation {
                     let a = offset as f32 / total as f32;
                     let step = PosRot {
                         position: *p,
-                        yaw: rot_lerp(a, from_yaw, yaw),
+                        yaw: mth::rot_lerp_f32(a, from_yaw, yaw),
                         pitch: lerp(a, from_pitch, pitch),
                     };
                     self.add_step(step, *ticks);
@@ -340,7 +321,7 @@ impl SteppedInterpolation {
                 let (from, to) = (self.last.position, step.position);
                 return PosRot {
                     position: [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * t),
-                    yaw: rot_lerp(a, self.last.yaw, step.yaw),
+                    yaw: mth::rot_lerp_f32(a, self.last.yaw, step.yaw),
                     pitch: lerp(a, self.last.pitch, step.pitch),
                 };
             }

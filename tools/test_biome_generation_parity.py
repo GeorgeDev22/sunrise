@@ -7,12 +7,11 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-try:
-    from . import lab,test_rust_parity as base,test_worldgen_parity as worldgen
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_worldgen_parity as worldgen
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_worldgen_parity as worldgen
 
 
 def corpus(bundle):
@@ -76,9 +75,9 @@ def main():
     registries=build/'registries.json';registries.write_text(json.dumps(bundle,separators=(',',':')),encoding='utf-8')
     fixtures=list(corpus(bundle));inputs=build/'inputs.txt';inputs.write_text(''.join(json.dumps(f,separators=(',',':'))+'\n' for f in fixtures),encoding='utf-8')
     fixture_paths=[inputs,registries,*exports];tested_fixtures=base.source_hashes(fixture_paths)
-    run(["cargo","build","--release","-p","sunrise-world","--example","world_probe"],"compile-rust")
+    run(["cargo","build","--profile","fast","-p","sunrise-world","--example","world_probe"],"compile-rust")
     metadata=json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],cwd=lab.ROOT,text=True))
-    binary=Path(metadata["target_directory"])/"release/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
+    binary=Path(metadata["target_directory"])/"fast/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
     run([binary,"biome_generation_fixture",build],"rust")
     references=[]
     for side,jar in jars.items():

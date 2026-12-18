@@ -124,10 +124,27 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     /// `BlockState.onPlace`.
     pub fn on_place(&mut self, state: BlockStateId, pos: BlockPos, old: BlockStateId, moved: bool) {
+        self.level
+            .observe_on_place(self.ticks, pos, state, old, moved);
         let b = self.b;
         let block = b.block(state);
         let same = b.block(old) == block;
         let chain = &b.data(state).chain;
+        // `sunrise:golem_heads`: a block outside CarvedPumpkinBlock's class that counts as its
+        // head asks for the same golem check, and then runs its own class's onPlace below.
+        if !same
+            && self
+                .level
+                .golem_heads()
+                .is_some_and(|set| set.contains(block))
+            && !b.data(state).is(Class::CarvedPumpkin)
+        {
+            self.emit(LevelEvent::BlockEvent {
+                pos,
+                state,
+                kind: "golem",
+            });
+        }
         for &class in chain.iter() {
             match class {
                 Class::Fire => {
@@ -577,8 +594,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `entityInside` for entity-sensing blocks.
     pub(crate) fn entity_inside(&mut self, pos: BlockPos) {
-        let b = self.b;
         let state = self.state(pos);
+        self.entity_inside_state(pos, state);
+    }
+    /// `entityInside` for entity-sensing blocks when `state` was already read at `pos`.
+    pub(crate) fn entity_inside_state(&mut self, pos: BlockPos, state: BlockStateId) {
+        let b = self.b;
         let data = b.data(state);
         if data.is(Class::BasePressurePlate) {
             let signal = self.plate_signal_for_state(state);
@@ -652,10 +673,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     fn sponge_remove_water(&mut self, start: BlockPos) -> bool {
-        use std::collections::{HashSet, VecDeque};
+        use std::collections::VecDeque;
+        use sunrise_core::fast_hash::FxHashSet;
         let b = self.b;
         let mut queue = VecDeque::from([(start, 0)]);
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default(); // LOOKUP
         let mut count = 0;
         while let Some((pos, depth)) = queue.pop_front() {
             if !visited.insert(pos) {

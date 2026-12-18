@@ -61,16 +61,7 @@ impl FluidData {
             .looks
             .iter()
             .flat_map(|look| {
-                // The load's `resolved` already warned about bad sprite ids.
-                let model = resolve_look(look, &self.registered, false);
-                let tint = match model.tint {
-                    FluidTint::Fixed(rgb) => (0xFF00_0000 | rgb) as i32,
-                    FluidTint::Biome => WATER_ITEM_TINT,
-                };
-                let appearance = FluidAppearance {
-                    still: model.still,
-                    tint,
-                };
+                let appearance = look_appearance(look, &self.registered);
                 [
                     (look.flowing_id(), appearance.clone()),
                     (look.id.clone(), appearance),
@@ -80,16 +71,9 @@ impl FluidData {
         // A tank-only fluid has no registered model (a model naming one is reported as naming
         // no world fluid), so its look alone decides, by the same rule as a world fluid's.
         for look in &self.tank_looks {
-            let model = resolve_look(look, &[], false);
-            let tint = match model.tint {
-                FluidTint::Fixed(rgb) => (0xFF00_0000 | rgb) as i32,
-                FluidTint::Biome => WATER_ITEM_TINT,
-            };
-            let appearance = FluidAppearance {
-                still: model.still,
-                tint,
-            };
-            items.entry(look.id.clone()).or_insert(appearance);
+            items
+                .entry(look.id.clone())
+                .or_insert_with(|| look_appearance(look, &[]));
         }
         for (fluid, block) in [
             ("minecraft:water", "minecraft:water"),
@@ -144,6 +128,19 @@ pub fn set_world_looks<'a>(looks: impl IntoIterator<Item = &'a FluidLook>) {
     DATA.write()
         .unwrap_or_else(|e| e.into_inner())
         .set_looks(looks);
+}
+
+/// The name of the flat white sprite [`insert_flat`](crate::sprites::Sprites::insert_flat) makes
+/// for fluids whose look names no sprite.
+pub const FLAT_SPRITE: &str = "sunrise:flat_color";
+
+/// Whether some fluid's look names no sprite, so a box of it draws its tint flat.
+pub fn any_flat_look() -> bool {
+    let data = data();
+    data.looks
+        .iter()
+        .chain(&data.tank_looks)
+        .any(|look| look.sprite.is_none())
 }
 
 /// Replaces the models recollected before each resource bake, including reloads.
@@ -211,6 +208,23 @@ fn resolve_look(look: &FluidLook, registered: &[FluidModel], warn: bool) -> Reso
     }
 }
 
+/// What a mod fluid with `look` draws as an item's fluid layer and on a GUI canvas, `registered`
+/// being the models mods register ([`item_appearance`]'s rule for one look): its world model's
+/// still sprite, the look's sprite when no model names one, else water's; its fixed tint made
+/// opaque, white for a sprite with no tint, or water's item colour when it takes the biome's.
+/// Bad sprite ids are not logged again: the load's [`resolved`] already did.
+pub fn look_appearance(look: &FluidLook, registered: &[FluidModel]) -> FluidAppearance {
+    let model = resolve_look(look, registered, false);
+    let tint = match model.tint {
+        FluidTint::Fixed(rgb) => (0xFF00_0000 | rgb) as i32,
+        FluidTint::Biome => WATER_ITEM_TINT,
+    };
+    FluidAppearance {
+        still: model.still,
+        tint,
+    }
+}
+
 /// Water's colour as an item: NeoForge's `FluidTintSources.water()`, whose `color(FluidState)`
 /// is the constant `-12618012` (`FluidTintSources$3`), the default biome water colour opaque.
 /// `FluidContentsTint` reaches it through `colorAsStack`, so an item's water has no biome.
@@ -258,6 +272,8 @@ mod tests {
             sprite: sprite.map(Into::into),
             tint,
             world: Some(WorldFluid::default()),
+            bucket_item: None,
+            measures: Default::default(),
         }
     }
     fn model(fluid: &str) -> FluidModel {

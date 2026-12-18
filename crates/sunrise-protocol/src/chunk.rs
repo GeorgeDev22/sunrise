@@ -3,10 +3,11 @@
 //! entities) and ClientboundLightUpdatePacketData (sky/block DataLayers).
 use crate::{
     Error, Result,
-    buf::{BitSet, Bytes, Codec, Longs, Reader, VarInt, Writer},
+    buf::{BitSet, Bytes, Codec, Longs, Reader, VarInt},
     packet,
 };
 use sunrise_core::nbt::Tag;
+use sunrise_core::vanilla_bytes::Writer;
 
 /// Blocks: 16^3 entries; biomes: 4^3 entries per section.
 pub const BLOCKS: usize = 4096;
@@ -100,6 +101,17 @@ impl Paletted {
             (0..n).map(|_| r.varint()).collect::<Result<_>>()?
         };
         let data = r.fixed_longs(storage_len(bits, strategy.entries()))?;
+        if has_palette && bits != 0 && palette.len() < 1usize << bits {
+            for i in 0..strategy.entries() {
+                let index = storage_get(&data, bits, i);
+                if index as usize >= palette.len() {
+                    return Err(Error::new(format!(
+                        "palette index {index} past the {} palette entries",
+                        palette.len()
+                    )));
+                }
+            }
+        }
         Ok(Self {
             bits,
             palette,
@@ -120,16 +132,16 @@ impl Paletted {
             w.i64(l);
         }
     }
-    /// The registry id at entry `i` ((y * 16 + z) * 16 + x for blocks).
+    /// The registry id at entry `i` ((y * 16 + z) * 16 + x for blocks); `read` refuses an index past the palette, as vanilla's `MissingPaletteEntryException` does.
     pub fn get(&self, i: usize) -> i32 {
         if self.bits == 0 {
-            return self.palette.first().copied().unwrap_or(0);
+            return self.palette[0];
         }
         let v = storage_get(&self.data, self.bits, i);
         if self.palette.is_empty() {
             v as i32
         } else {
-            self.palette.get(v as usize).copied().unwrap_or(0)
+            self.palette[v as usize]
         }
     }
     /// Pack values the way the server's container would have grown:
@@ -274,7 +286,7 @@ packet!(
         packed_xz: i8 => crate::buf::Byte,
         y: i16 => crate::buf::Short,
         kind: i32 => VarInt,
-        tag: Tag => crate::buf::Nbt,
+        tag: Tag => crate::buf::OptionalCompoundTag,
     }
 );
 /// Heightmap type id with its packed long array.

@@ -139,7 +139,7 @@ fn frame(
         .collect();
     particles.decide(
         device,
-        queue,
+        || queue,
         (FORMAT, linear),
         (&lightmap, &sampler),
         &requests,
@@ -568,8 +568,13 @@ struct OnDevice<'a> {
 impl GpuParticleRenderer for OnDevice<'_> {
     fn decide_polytone_shaders(&mut self, requests: &[ShaderRequest]) {
         let lightmap = (&self.lightmap, &self.sampler);
-        self.particles
-            .decide(self.device, self.queue, (FORMAT, false), lightmap, requests);
+        self.particles.decide(
+            self.device,
+            || self.queue,
+            (FORMAT, false),
+            lightmap,
+            requests,
+        );
     }
 
     fn polytone_fallback_quads(&self) -> usize {
@@ -700,4 +705,38 @@ fn the_entity_buffer_grows_within_the_device() {
     assert_eq!(grow(5, 1 << 30), 8);
     assert_eq!(grow(1000, 1000 * vertex), 1000, "not 1024");
     assert_eq!(grow(1100, 1000 * vertex), 1100, "the frame's own");
+}
+
+/// A block the type's uniforms don't give refuses the shader at its declaration; given, it is
+/// the pipeline's.
+#[test]
+fn a_block_no_uniform_gives_is_named_at_its_declaration() {
+    let refused = others(&shader(&[])).err();
+    assert_eq!(
+        refused,
+        Some(sunrise_glsl::Location {
+            file: "minecraft:shaders/core/core.fsh".into(),
+            line: 3,
+        })
+    );
+    assert!(others(&shader(&["Brightness"])).is_ok());
+}
+
+#[test]
+#[ignore = "daily"]
+fn empty_shader_decision_does_not_acquire_the_submit_queue() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut particles = CoreParticles::new(&device, &queue, (FORMAT, false));
+    let lightmap = lightmap(&device, &queue, 200);
+    let sampler = device.create_sampler(&Default::default());
+    particles.decide(
+        &device,
+        || panic!("acquiring this queue would wait for the outstanding submission"),
+        (FORMAT, false),
+        (&lightmap, &sampler),
+        &[],
+    );
 }

@@ -40,6 +40,7 @@ to players. Players still prepare their own copy from their official launcher (`
   | --- | --- | --- |
   | `crates/sunrise-core/src/version.rs` | `gen_version_consts.py` | the client jar's `version.json` |
   | `crates/sunrise-protocol/src/ids.rs` | `generate_packet_ids.py` | `packets.json` report |
+  | `crates/sunrise-world/src/component_value/component.rs` | `generate_component_ids.py` | `registries.json` report (`minecraft:data_component_type`) |
   | `crates/sunrise-client/src/lan/tracking.rs` | `generate_entity_tracking.py` | decompiled `EntityTypes` |
   | `crates/sunrise-client/src/lan/command_suggestions.rs` | `generate_command_suggestions.py` | `VanillaCommandSuggestionsExporter` |
   | `crates/sunrise-client/src/lan/command_order.rs` | `generate_lan_command_order.py` | vanilla's command tree |
@@ -301,17 +302,17 @@ on each run (`tools/ci/version-port-daily.sh`):
 It never runs `publish --yes`, never pushes and never changes `shared-local/`. `SUNRISE_PORT_VERSION=V` ports V at
 once (by hand, or to replay a version); `SUNRISE_PORT_REF` checks out another ref than `origin/main`.
 
-To turn it on, on the Mac mini (as Ludovic, once approved):
+To turn it on (once approved by the maintainers):
 
 ```sh
 # 1. The label publish files issues under (once):
-gh label create version-port --repo horizon-rust/horizon --color 5319e7 \
+gh label create version-port --repo sunrise-org/sunrise --color 5319e7 \
   --description "Work to port Sunrise to a new Minecraft release (tools/version_port.py publish)"
 # 2. The script, as a copy from main (it updates its own worktree, so it never runs from a checkout):
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/tools/ci/version-port-daily.sh \
+curl -fsSL https://raw.githubusercontent.com/sunrise-org/sunrise/main/tools/ci/version-port-daily.sh \
   -o ~/code/sunrise-parity/version-port-daily.sh
 # 3. The agent:
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/tools/ci/dev.sunrise.version-port.plist \
+curl -fsSL https://raw.githubusercontent.com/sunrise-org/sunrise/main/tools/ci/dev.sunrise.version-port.plist \
   | sed "s|@HOME@|$HOME|g" > ~/Library/LaunchAgents/dev.sunrise.version-port.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sunrise.version-port.plist
 # A run now, to see it work (log: ~/Library/Logs/sunrise-version-port.log):

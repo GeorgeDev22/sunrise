@@ -9,17 +9,17 @@ use std::{
 use sunrise_core::{
     geometry::{Direction, Vec3},
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
 };
 use sunrise_world::{
-    level::{Behaviours, LevelAccess, PlaceContext, Ticks, data::load_registry},
+    level::{Behaviours, LevelAccess, PlaceContext, PlacementSource, Ticks, data::load_registry},
     registry::BlockStateId,
 };
 
 struct Cells {
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     obstructed: bool,
 }
 impl sunrise_world::level::BlockEntityNeighbors for Cells {}
@@ -33,7 +33,7 @@ impl LevelAccess for Cells {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -72,7 +72,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut level = Cells {
             cells,
             air,
-            random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
+            random: LevelRandom::for_level(LegacyRandom::new(case["seed"].as_i64().unwrap())),
             obstructed: case["obstructed"].as_bool().unwrap_or(false),
         };
         let mut ticks = Ticks::new(0);
@@ -98,9 +98,12 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             face: Direction::ALL[case["face"].as_u64().unwrap() as usize],
             hit: Vec3::new(h[0], h[1], h[2]),
             inside: false,
-            yaw: case["yaw"].as_f64().unwrap() as f32,
-            pitch: case["pitch"].as_f64().unwrap() as f32,
-            sneaking: case["sneak"].as_bool().unwrap(),
+            source: PlacementSource::Player {
+                yaw: case["yaw"].as_f64().unwrap() as f32,
+                pitch: case["pitch"].as_f64().unwrap() as f32,
+                sneaking: case["sneak"].as_bool().unwrap(),
+                rotation: None,
+            },
             item: case["item"].as_str().unwrap().to_owned(),
             can_use_game_master_blocks: false,
         };

@@ -1,155 +1,125 @@
 //! Engine-owned tag reads passed only while evaluating custom loot kinds.
+use crate::tag_layers::TagLayers;
+use std::collections::HashMap;
+use std::{io, sync::Arc};
+use sunrise_core::fast_hash::FxHashSet;
+use sunrise_core::identifier::{Identifier, IdentifierError};
+
+pub(super) type BoundTags = HashMap<String, HashMap<String, Vec<String>>>;
+
+/// Typed names for one generation of bound item tags. The original spelling
+/// lets enumeration reuse that generation's membership lookup without formatting.
+#[derive(Clone)]
+pub struct ItemTagNames(Arc<[(String, Result<Identifier, IdentifierError>)]>);
+
+impl ItemTagNames {
+    pub fn bind(tags: &super::RegistryTags) -> Self {
+        Self(
+            tags.keys()
+                .map(|name| (name.clone(), Identifier::parse(name)))
+                .collect(),
+        )
+    }
+
+    /// Whether `other` is this same generation (one `bind`, and its clones), not only equal
+    /// names: what a reader holding one knows the tags were not bound again by.
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Clone the matching names, or refuse the query if a matching name is invalid.
+    pub fn matching(&self, mut matches: impl FnMut(&str) -> bool) -> Option<Vec<Identifier>> {
+        self.0
+            .iter()
+            .filter(|(name, _)| matches(name))
+            .map(|(_, id)| id.as_ref().ok().cloned())
+            .collect()
+    }
+}
 
 /// Authoritative tag reads without a game or registry borrow.
 /// Registry names are vanilla directory names (`item`, `block`, `fluid`).
 pub trait LootTags {
-    /// Members of one tag in its resolved order. Unknown tags are empty.
-    fn members(&self, registry: &str, tag: &str) -> Vec<String>;
+    /// Members of a loaded tag in its resolved order, or `None` if absent.
+    fn members(&self, registry: &str, tag: &str) -> Option<Vec<String>>;
+    /// The bound item tags, including empty tags, or `None` before the registry binds.
+    fn item_tag_names(&self) -> Option<&ItemTagNames>;
+    #[doc = "The names of every bound tag in `registry` (`item`, `block`, `fluid`) that contains `id`, excluding reserved engine-generated `sunrise:class/*` block tags (direct `contains` still supports them), or `None` if that registry's authoritative tags are unavailable or a matching tag name is not a valid identifier."]
+    fn tags_containing(&self, _registry: &str, _id: &str) -> Option<Vec<Identifier>> {
+        None
+    }
     /// Whether one registry value belongs to a tag.
     fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.members(registry, tag)
-            .iter()
-            .any(|member| member == id)
+            .is_some_and(|members| members.iter().any(|member| member == id))
+    }
+    /// `DamageSource.is(TagKey)`: whether `damage_type` is in the bound damage type tag `tag`.
+    /// An unbound tag is false; a damage type the bound registry lacks, or no bound damage
+    /// type registry, answer None.
+    fn damage_type_in_tag(&self, _damage_type: &str, _tag: &str) -> Option<bool> {
+        None
+    }
+}
+
+impl super::LootData {
+    /// One registry's bound tags in their resolved order (`TagLoader.build`), if it was bound.
+    pub fn registry_tags(&self, registry: &str) -> Option<&super::RegistryTags> {
+        self.tags.get(registry)
     }
 }
 
 impl LootTags for super::LootData {
-    fn members(&self, registry: &str, tag: &str) -> Vec<String> {
-        self.tag(registry, tag)
+    fn members(&self, registry: &str, tag: &str) -> Option<Vec<String>> {
+        self.tags.get(registry)?.get(tag).cloned()
+    }
+
+    fn item_tag_names(&self) -> Option<&ItemTagNames> {
+        self.item_tag_names.as_ref()
+    }
+
+    fn tags_containing(&self, registry: &str, id: &str) -> Option<Vec<Identifier>> {
+        let tags = self.tags.get(registry)?;
+        tags.iter()
+            .filter(|(name, members)| {
+                !(registry == "block" && crate::level::classes::is_generated_tag(name))
+                    && members.iter().any(|member| member == id)
+            })
+            .map(|(name, _)| Identifier::parse(name).ok())
+            .collect()
+    }
+
+    fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
+        self.tags
+            .get(registry)
+            .and_then(|tags| tags.get(tag))
+            .is_some_and(|members| members.iter().any(|member| member == id))
     }
 }
 
-#[cfg(test)]
-thread_local! { static STEP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
-
-/// Build a requested tag iteratively, each tag it names (adding or removing)
-/// built once before it, without a depth limit. A cycle builds nothing.
-pub(super) fn members(
-    tags: &std::collections::HashMap<(String, String), crate::tag_layers::TagLayers>,
-    registry: &str,
-    name: &str,
-) -> Vec<String> {
-    enum Step<'a> {
-        Enter(&'a str),
-        Exit(&'a str),
-    }
-    let layers = |name: &str| tags.get(&(registry.to_owned(), name.to_owned()));
-    let mut pending = vec![Step::Enter(name)];
-    let mut active = std::collections::HashSet::new();
-    let mut built: std::collections::HashMap<&str, Vec<String>> = Default::default();
-    while let Some(step) = pending.pop() {
-        #[cfg(test)]
-        STEP_BUDGET.with(|budget| {
-            if let Some(remaining) = budget.get() {
-                budget.set(Some(
-                    remaining
-                        .checked_sub(1)
-                        .expect("tag traversal repeated a completed subgraph"),
-                ));
-            }
-        });
-        match step {
-            Step::Enter(name) => {
-                if built.contains_key(name) {
-                    continue;
-                }
-                if !active.insert(name) {
-                    return Vec::new();
-                }
-                pending.push(Step::Exit(name));
-                if let Some(layers) = layers(name) {
-                    pending.extend(layers.tags().map(Step::Enter));
-                }
-            }
-            Step::Exit(name) => {
+/// Unlike registry tags, cycles in a loot predicate or modifier tag are invalid.
+pub(super) fn check_cycles(registry: &str, tags: &HashMap<String, TagLayers>) -> io::Result<()> {
+    let mut active = FxHashSet::default(); // LOOKUP
+    let mut done = FxHashSet::default(); // LOOKUP
+    let mut pending = Vec::new();
+    for name in tags.keys().map(String::as_str) {
+        pending.push((name, false));
+        while let Some((name, ready)) = pending.pop() {
+            if ready {
                 active.remove(name);
-                let members = layers(name).map_or_else(Vec::new, |layers| {
-                    layers.build(|tag| built.get(tag).cloned().unwrap_or_default())
-                });
-                built.insert(name, members);
+                done.insert(name);
+            } else if !done.contains(name)
+                && let Some(layers) = tags.get(name)
+            {
+                if !active.insert(name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("tags/{registry} {name}: reference cycle"),
+                    ));
+                }
+                pending.push((name, true));
+                pending.extend(layers.tags().map(|tag| (tag, false)));
             }
         }
     }
-    built.remove(name).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tag_layers::TagLayers;
-    use serde_json::json;
-
-    fn layers(values: Vec<serde_json::Value>) -> TagLayers {
-        TagLayers::from_file(&json!({ "values": values }))
-    }
-
-    #[test]
-    fn a_removal_takes_out_an_entry_or_a_nested_tags_members() {
-        let mut tags = std::collections::HashMap::new();
-        let mut things = layers(vec![json!("minecraft:stone"), json!("#test:other")]);
-        things.push(&json!({"values": [], "remove": ["minecraft:stone"]}));
-        tags.insert(("item".into(), "test:things".into()), things);
-        tags.insert(
-            ("item".into(), "test:other".into()),
-            layers(vec![json!("minecraft:dirt"), json!("minecraft:sand")]),
-        );
-        let mut gone = layers(vec![json!("#test:things")]);
-        gone.push(&json!({"values": [], "remove": ["#test:other"]}));
-        tags.insert(("item".into(), "test:gone".into()), gone);
-        assert_eq!(
-            members(&tags, "item", "test:things"),
-            ["minecraft:dirt", "minecraft:sand"]
-        );
-        assert!(members(&tags, "item", "test:gone").is_empty());
-    }
-    #[test]
-    fn repeated_shared_subtags_are_visited_once_without_exponential_work() {
-        let mut tags = std::collections::HashMap::new();
-        for index in 0..128 {
-            let next = json!(format!("#test:{}", index + 1));
-            tags.insert(
-                ("item".into(), format!("test:{index}")),
-                layers(vec![next.clone(), next]),
-            );
-        }
-        tags.insert(
-            ("item".into(), "test:128".into()),
-            layers(vec![json!("minecraft:stick")]),
-        );
-        // A deterministic test-only work budget kills repeated traversal without a
-        // timing assertion or allowing an exponential mutant to hang the suite.
-        STEP_BUDGET.with(|budget| budget.set(Some(4096)));
-        let result = members(&tags, "item", "test:0");
-        STEP_BUDGET.with(|budget| budget.set(None));
-        assert_eq!(result, ["minecraft:stick"]);
-    }
-
-    #[test]
-    fn nested_members_preserve_order_deduplicate_and_do_not_truncate_at_sixteen() {
-        let mut tags = std::collections::HashMap::new();
-        for index in 0..64 {
-            tags.insert(
-                ("item".into(), format!("test:{index}")),
-                layers(vec![json!(format!("#test:{}", index + 1))]),
-            );
-        }
-        tags.insert(
-            ("item".into(), "test:64".into()),
-            layers(vec![
-                json!("minecraft:stick"),
-                json!({"id":"minecraft:potion"}),
-                json!("minecraft:stick"),
-            ]),
-        );
-        assert_eq!(
-            members(&tags, "item", "test:0"),
-            ["minecraft:stick", "minecraft:potion"]
-        );
-        assert!(members(&tags, "item", "test:missing").is_empty());
-        tags.insert(
-            ("item".into(), "test:64".into()),
-            layers(vec![json!("#test:0")]),
-        );
-        assert!(members(&tags, "item", "test:0").is_empty());
-    }
+    Ok(())
 }

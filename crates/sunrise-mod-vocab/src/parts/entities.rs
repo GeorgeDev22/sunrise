@@ -18,82 +18,74 @@ where
 /// An entity capability provider, as the registrar keeps it.
 pub type EntityProvider<T, C = ()> = dyn EntityCapabilityProvider<T, C>;
 
-/// Whether any mod attached an entity part, so `Mob` construction asks for
-/// goals, the mob tick builds a goal read view, and the general entity tick
-/// asks its dispatch.
-pub fn has_entity_parts() -> bool {
-    !crate::mods().is_empty()
-        && installed().is_some_and(|installed| !installed.keys.entities.is_empty())
+/// Entity type family selected by a reserved family id in place of one entity type id.
+// hidden: the registrar's reading of a reserved id; mods name a family by its id const
+// exhaustive: the closed set of families the game classifies entity types into
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityCapabilityFamily {
+    /// Every living entity type (`LivingEntity`) as classified by the resolved entity-type table.
+    Living,
+    /// Every entity type, living or not.
+    All,
 }
 
-/// The entity parts attached to entity type `id` (`minecraft:zombie`,
-/// `mymod:robot`), in dispatch order, for the goal registration at every
-/// `Mob` construction.
-pub fn entity_parts() -> PartsRef {
-    let Some(installed) = installed() else {
-        return PartsRef::Shared(&NO_PARTS);
-    };
-    let (game_parts, game_thread) =
-        GAME_PARTS.with_borrow(|lookup| (lookup.parts.clone(), lookup.game_thread));
-    if let Some(parts) = game_parts {
-        return PartsRef::Game(parts);
+impl EntityCapabilityFamily {
+    /// Every family, in the order a lookup asks their rows.
+    pub const ALL: [Self; 2] = [Self::Living, Self::All];
+
+    /// The family `id` names, or none for an id that names one entity type.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|family| family.id() == id)
     }
-    if !game_thread {
-        let thread = std::thread::current();
-        let thread = thread.name().unwrap_or("unnamed");
-        if crate::dispatch_scope::backend()
-            .is_none_or(|backend| (backend.diagnostics.first_off_thread_warning)())
-        {
-            log::warn!(
-                "Native entity parts asked off a game thread ({thread}): a mob built there keeps no mod goals"
-            );
+
+    /// The reserved id that names this family.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Living => crate::LIVING_ENTITY_FAMILY,
+            Self::All => crate::ALL_ENTITY_FAMILY,
         }
     }
-    PartsRef::Shared(&installed.keys)
-}
 
-impl Parts {
-    /// The entity parts attached to entity type `id` (`minecraft:zombie`), in
-    /// dispatch order, for the goal registration at every `Mob` construction
-    ///.
-    pub fn entity_parts(&self, id: &str) -> &[Attached<dyn EntityPart>] {
-        self.entities.get(id).map_or(&[], Vec::as_slice)
+    /// Whether `kind` belongs to this family; `Living` is false until entity types resolve.
+    pub fn contains(self, kind: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Living => {
+                crate::content::registry_keys::resolved_entity_types()
+                    .get()
+                    .and_then(|types| types.is_living(kind))
+                    == Some(true)
+            }
+        }
     }
 }
 
 impl HookParts {
-    pub(crate) fn entity<'k>(
+    pub(crate) fn entity_key(
         &self,
-        id: impl FnOnce() -> Option<&'k str>,
+        key: Option<crate::EntityTypeKey>,
     ) -> &[Attached<dyn EntityPart>] {
-        attached(&self.entities, id)
+        key.and_then(|key| self.entity_keys.get(key.0 as usize))
+            .map_or(&[], Vec::as_slice)
     }
 }
 
-/// The refusal a wasm mod's entity part earns by overriding a native-only
-/// method: hooks such as [`general_entity_tick`] and [`can_rider_interact`] cross,
-/// but native-only overrides would be silently never called. The subscription macro
-/// records the overrides as [`EntityPart::entity_native_only`] capability
-/// metadata; the generated wasm attach wrapper consults it where the real part
-/// lives, and delivers this refusal through the registration refusal channel.
-// hidden: the generated wasm boundary's refusal, not a mod authoring surface.
-#[doc(hidden)]
-pub fn entity_part_native_only_refusal(part: &dyn EntityPart) -> Option<String> {
-    let native_only = part.entity_native_only();
-    let first = *native_only.first()?;
-    Some(format!(
-        "EntityPart::{first}: a wasm entity part cannot override native-only methods"
-    ))
-}
-
-/// Whether any mod registered a provider of entity capability `key`, for any entity type: one
-/// table lookup, no allocation, so the game's own lookups skip all their work where none did.
+/// Whether any mod registered a provider for this typed capability, for any entity type.
+/// The game's own lookups skip work when no mod registered one.
 pub fn has_entity_providers<T: ?Sized + 'static, C: 'static>(
     key: &EntityCapabilityKey<T, C>,
 ) -> bool {
-    installed()
-        .and_then(|installed| installed.keys.entity_capabilities.get(key.name))
-        .is_some_and(|by_kind| !by_kind.is_empty())
+    installed().is_some_and(|installed| {
+        let keys = &installed.keys;
+        (keys.entity_capabilities.contains_key(key.name)
+            || keys.entity_living_capabilities.contains_key(key.name)
+            || keys.entity_all_capabilities.contains_key(key.name))
+            && keys
+                .entity_capability_metadata
+                .get(key.name)
+                .is_some_and(|known| known.binding.0 == key.binding().0)
+    })
 }
 
 /// The providers mods registered for `key` and the type of `entity`, for the game's own
@@ -106,13 +98,36 @@ pub fn entity_providers<T: ?Sized + 'static, C: Copy + 'static>(
     entity: EntityRef,
     context: C,
 ) -> Option<EntityProviders<T, C>> {
-    let parts = installed()?
-        .keys
-        .entity_capabilities
-        .get(key.name)?
-        .get(entity.kind(host)?.id(host).as_str())?;
+    let keys = &installed()?.keys;
+    let by_kind = keys.entity_capabilities.get(key.name);
+    let living = keys.entity_living_capabilities.get(key.name);
+    let all = keys.entity_all_capabilities.get(key.name);
+    if by_kind.is_none() && living.is_none() && all.is_none() {
+        return None;
+    }
+    let kind = entity
+        .kind(host)
+        .and_then(crate::content::registry_keys::entity_type_name)?;
+    let parts = by_kind
+        .and_then(|rows| rows.get(kind))
+        .map_or(&[][..], Vec::as_slice);
+    // Family rows live in disjoint storage and apply only when the type belongs to the family.
+    let families = EntityCapabilityFamily::ALL.map(|family| {
+        let row = match family {
+            EntityCapabilityFamily::Living => living,
+            EntityCapabilityFamily::All => all,
+        };
+        match row {
+            Some(row) if family.contains(kind) => row.as_slice(),
+            _ => &[],
+        }
+    });
+    if parts.is_empty() && families.iter().all(|row| row.is_empty()) {
+        return None;
+    }
     Some(EntityProviders {
         parts,
+        families,
         entity,
         context,
         handler: PhantomData,
@@ -123,27 +138,57 @@ pub fn entity_providers<T: ?Sized + 'static, C: Copy + 'static>(
 /// An entity's providers of one capability ([`entity_providers`]).
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct EntityProviders<T: ?Sized + 'static, C: 'static> {
-    pub(crate) parts: &'static [CapabilityPart<EntityProviderOf>],
+    pub(crate) parts: &'static [CapabilityPart<NativeCapabilityProvider>],
+    /// The rows of the families the entity's type is in, beside its own type's row.
+    pub(crate) families:
+        [&'static [CapabilityPart<NativeCapabilityProvider>]; EntityCapabilityFamily::ALL.len()],
     pub(crate) entity: EntityRef,
     pub(crate) context: C,
     pub(crate) handler: PhantomData<fn() -> Box<T>>,
 }
 
 impl<T: ?Sized + 'static, C: Copy + 'static> EntityProviders<T, C> {
-    /// A mod's handler where the game would answer with its own unless a mod comes first: one
-    /// registered `before_game`, else, where the game has no answer (`game`), the first mod's.
-    pub fn ask(self, host: &mut dyn ServerHost, game: bool) -> Option<Capability<T>> {
+    pub(crate) fn answer<'host>(
+        self,
+        host: &mut (dyn ServerHost + 'host),
+        game: impl FnOnce(&mut (dyn ServerHost + 'host)) -> bool,
+    ) -> Answer<Box<T>> {
         let (entity, context) = (self.entity, self.context);
-        match ask_providers(
+        // Destructure the closed family set so adding a variant fails to compile here.
+        let [living, all] = self.families;
+        let split = |row: &'static [CapabilityPart<NativeCapabilityProvider>]| {
+            row.split_at(row.partition_point(|part| part.before_game))
+        };
+        let (exact_before, exact_after) = split(self.parts);
+        let (living_before, living_after) = split(living);
+        let (all_before, all_after) = split(all);
+        // Within each phase (before_game, then ordinary), run exact -> living -> all.
+        let providers = [
+            exact_before,
+            living_before,
+            all_before,
+            exact_after,
+            living_after,
+            all_after,
+        ]
+        .into_iter()
+        .flatten();
+        ask_providers(
             host,
-            |index| next_provider(self.parts, index),
-            EntityProviderOf::get::<T, C>,
-            |provider, host| provider.provide(host, entity, context),
-            |_| game,
-        ) {
-            Answer::Mod(found) => Some(found),
-            Answer::Game | Answer::Nobody => None,
-        }
+            providers,
+            ("capability provider", "capability_provider"),
+            |provider, host| {
+                provider
+                    .get::<Arc<EntityProvider<T, C>>>()?
+                    .provide(host, entity, context)
+            },
+            game,
+        )
+    }
+
+    /// Runs `before_game`, game default, then ordinary providers (exact -> living -> all per tier).
+    pub fn ask(self, host: &mut dyn ServerHost, game: bool) -> Option<Capability<T>> {
+        answered(self.answer(host, |_| game), None)
     }
 }
 
@@ -152,20 +197,17 @@ impl dyn Registrar + '_ {
     /// [`EntityPart::register_goals`] runs at every `Mob` construction of that
     /// type, spawning or loading, and its goals join the mob's selectors
     /// beside vanilla's. Its `general_entity_tick` runs for one general row
-    /// of the type (#792). Wasm parts can implement `general_entity_tick`
-    /// and `can_rider_interact`.
+    /// of the type (#792).
     pub fn entity_part<P: EntityPart>(&mut self, entity: &str, part: P) {
         self.attach_entity_part(entity, type_name::<P>(), Arc::new(part));
     }
     /// [`Self::entity_part`] for a Part with typed state (`EntityPartState`): each entity
-    /// of type `entity` keeps one `P::Data`, under `P::DATA`. Refused, and reported as the
-    /// mod's registration refusal, when `P::DATA` syncs, copies on death, holds a resource
-    /// handle, is outside the mod's namespaces, or names a key this mod already declared with
-    /// another type. The entity type is checked once every type is known, when the game
-    /// loads: only mob types (vanilla and mod) and mod general entity types keep Part state,
-    /// and `minecraft:player`, any other vanilla family and an unknown id refuse the load,
-    /// naming the type. `entity_part` itself checks no type.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// of type `entity` keeps one `P::Data`, under `part.state_key()`. Refused, and reported
+    /// as the mod's registration refusal, when the key syncs, copies on death, or was not
+    /// issued in this registration pass. The entity type is checked once every type is known,
+    /// when the game loads: only mob types (vanilla and mod) and mod general entity types keep
+    /// Part state, and `minecraft:player`, any other vanilla family and an unknown id refuse
+    /// the load, naming the type. `entity_part` itself checks no type.
     pub fn entity_part_with_state<P: crate::EntityPartState>(
         &mut self,
         entity: &str,
@@ -174,41 +216,53 @@ impl dyn Registrar + '_ {
         self.declare_entity_part_state(
             entity,
             type_name::<P>(),
-            crate::PartStateDeclaration::of(P::DATA),
+            crate::PartStateDeclaration::of(part.state_key()),
         )?;
         self.entity_part(entity, part);
         Ok(())
     }
-    /// Answer entity capability `key` for entity type `kind` (`mymod:robot`,
-    /// `minecraft:player`) with `provider`, which gives a handler for one entity, or none:
-    /// `r.entity_capability(&ENTITY_ITEMS, "mymod:robot", |_, robot, ()| Some(Box::new(Cargo(robot))))`.
-    /// Asked as `block_entity_capability`'s are.
+    /// Answer entity capability `key` for concrete `kind` or reserved family id ([`LIVING_ENTITY_FAMILY`](crate::LIVING_ENTITY_FAMILY), [`ALL_ENTITY_FAMILY`](crate::ALL_ENTITY_FAMILY)), running exact -> living -> all per phase.
     pub fn entity_capability<T: ?Sized + 'static, C: 'static>(
         &mut self,
         key: &EntityCapabilityKey<T, C>,
         kind: &str,
         provider: impl Fn(&mut dyn ServerHost, EntityRef, C) -> Option<Box<T>> + Send + Sync + 'static,
     ) {
+        let provider: Arc<EntityProvider<T, C>> = Arc::new(provider);
         self.provide_entity_capability(
             key.name,
             kind,
             false,
-            EntityProviderOf::of(Arc::new(provider)),
+            NativeCapabilityProvider::of::<T, _>(provider),
         );
     }
-    /// `entity_capability`, asked ahead of the game's own provider,
-    /// as a mod that replaces how a player's inventory is reached.
+    /// Registers an ordinary entity capability provider for every entity type (`ALL_ENTITY_FAMILY`).
+    pub fn entity_capability_all<T: ?Sized + 'static, C: 'static>(
+        &mut self,
+        key: &EntityCapabilityKey<T, C>,
+        provider: impl Fn(&mut dyn ServerHost, EntityRef, C) -> Option<Box<T>> + Send + Sync + 'static,
+    ) {
+        let provider: Arc<EntityProvider<T, C>> = Arc::new(provider);
+        self.provide_entity_capability(
+            key.name,
+            crate::ALL_ENTITY_FAMILY,
+            false,
+            NativeCapabilityProvider::of::<T, _>(provider),
+        );
+    }
+    /// Registers an entity capability provider ahead of the game's default for concrete `kind` or a family id.
     pub fn entity_capability_before_game<T: ?Sized + 'static, C: 'static>(
         &mut self,
         key: &EntityCapabilityKey<T, C>,
         kind: &str,
         provider: impl Fn(&mut dyn ServerHost, EntityRef, C) -> Option<Box<T>> + Send + Sync + 'static,
     ) {
+        let provider: Arc<EntityProvider<T, C>> = Arc::new(provider);
         self.provide_entity_capability(
             key.name,
             kind,
             true,
-            EntityProviderOf::of(Arc::new(provider)),
+            NativeCapabilityProvider::of::<T, _>(provider),
         );
     }
 }
@@ -218,18 +272,12 @@ pub trait EntitiesRegistrar {
     /// Attach `part`, of kind `kind`, to the entity type `entity`
     /// (`minecraft:zombie`, `mymod:golem`): its `register_goals` runs at every
     /// `Mob` construction of that type, and its `general_entity_tick` for one
-    /// general row's authoritative tick (#792). A wasm mod's part crosses
-    /// here as a handler the host calls back; the part's goal, behavior,
-    /// spawn-size and shear methods stay off wasm, as their docs say.
+    /// general row's authoritative tick (#792).
     fn attach_entity_part(&mut self, entity: &str, kind: &'static str, part: Arc<dyn EntityPart>);
 
     /// Record the state declaration of entity Part `part` on entity type `entity`, or refuse
-    /// it (as the mod's registration refusal too): see `PartStateDeclaration::check`, a key
-    /// outside this mod's namespaces, or one it declared with another Rust type name. Mods reach
-    /// it through `entity_part_with_state`.
-    ///
-    /// Not on wasm: entity parts and their state declarations are registered only by native mods.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// it (as the mod's registration refusal too): see `PartStateDeclaration::check` and
+    /// `PartStateRefusal::StaleKey`. Mods reach it through `entity_part_with_state`.
     fn declare_entity_part_state(
         &mut self,
         entity: &str,
@@ -244,95 +292,6 @@ pub trait EntitiesRegistrar {
         name: &'static str,
         kind: &str,
         before_game: bool,
-        provider: EntityProviderOf,
+        provider: NativeCapabilityProvider,
     );
-
-    /// Tell `entity_tick_pre` and `entity_tick_post` for each entity of type `entity`
-    /// (`minecraft:zombie`, `mymod:golem`) alone, right before and right after its own tick
-    /// (NeoForge's `EntityTickEvent` timing), instead of once with its family. Every mod that
-    /// hooks them hears those entities alone. Name only the types that need their own moment:
-    /// each entity of a named type costs a call of its own every tick. A type that is not a
-    /// namespaced lowercase id refuses the mod's registration.
-    fn entity_tick_each(&mut self, entity: &str);
-
-    /// [`Self::entity_tick_each`] for every entity type the tick hooks observe,
-    /// as a port of a NeoForge mod that listens to `EntityTickEvent` needs.
-    fn entity_tick_each_entity(&mut self);
-}
-
-/// The entity types whose ticks are told one entity at a time, from every mod's
-/// [`EntitiesRegistrar::entity_tick_each`], resolved when the mods are installed.
-// hidden: the game reads it once at load to mark its entity types.
-// no wire: resolved on the host from the registrar's `entity_tick_each` calls, which cross on
-// their own; the set itself is never sent to a mod.
-// exhaustive: its fields are private, so mods cannot build or destructure it
-#[doc(hidden)]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct EntityTickEach {
-    all: bool,
-    /// Sorted, without repeats.
-    kinds: Vec<String>,
-}
-
-impl EntityTickEach {
-    /// The set the declarations name, in any order: `None` names every type.
-    pub fn of(declarations: &[Option<String>]) -> Self {
-        let all = declarations.iter().any(Option::is_none);
-        let mut kinds: Vec<String> = if all {
-            Vec::new()
-        } else {
-            declarations.iter().flatten().cloned().collect()
-        };
-        kinds.sort_unstable();
-        kinds.dedup();
-        Self { all, kinds }
-    }
-    /// Whether a mod named any type.
-    pub fn any(&self) -> bool {
-        self.all || !self.kinds.is_empty()
-    }
-    /// Whether a mod named every type.
-    pub fn all(&self) -> bool {
-        self.all
-    }
-    /// Whether entities of type `kind` are told one at a time.
-    pub fn names(&self, kind: &str) -> bool {
-        self.all
-            || self
-                .kinds
-                .binary_search_by(|k| k.as_str().cmp(kind))
-                .is_ok()
-    }
-}
-
-/// The installed mods' [`EntityTickEach`], or `None` before the mods are installed, when no type
-/// is named.
-// hidden: the game reads it once at load.
-#[doc(hidden)]
-pub fn entity_tick_each() -> Option<&'static EntityTickEach> {
-    installed().map(|parts| &parts.entity_tick_each)
-}
-
-/// CapabilityProviders operations for entities.
-// hidden: per-kind lookup implementation, exposed for generated provider bindings
-#[doc(hidden)]
-pub trait EntitiesCapabilityProviders {
-    /// The next enabled provider of entity capability `name` for entity type `kind`, advancing `index`.
-    fn entity_provider(
-        &self,
-        name: &str,
-        kind: &str,
-        index: &mut u32,
-    ) -> Option<(EntityProviderOf, &'static str, bool)>;
-}
-
-impl EntitiesCapabilityProviders for InstalledProviders {
-    fn entity_provider(
-        &self,
-        name: &str,
-        kind: &str,
-        index: &mut u32,
-    ) -> Option<(EntityProviderOf, &'static str, bool)> {
-        next(&installed()?.keys.entity_capabilities, name, kind, index)
-    }
 }

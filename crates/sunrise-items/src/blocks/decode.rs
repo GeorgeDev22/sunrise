@@ -7,12 +7,13 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 use std::{
-    collections::{HashMap, hash_map::Entry as MapEntry},
+    collections::hash_map::Entry as MapEntry,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
     sync::Arc,
 };
+use sunrise_core::fast_hash::FxHashMap;
 
 // RawValue skips numeric range and depth checks. A non-allocating validation pass
 // keeps the original Value loader's JSON errors, even in overwritten/unused fields.
@@ -145,6 +146,7 @@ impl<'de> Deserialize<'de> for Entries<'de> {
 object!(Gameplay<'a> { states: Entries<'a> = Entries::default() => typed });
 object!(SoundId<'a> { id: Option<String> = None => value(text) });
 object!(Sound<'a> {
+    identity: Option<String> = None => value(text),
     volume: f64 = 1.0 => value(|v: Value| v.as_f64().unwrap_or(1.0)),
     pitch: f64 = 1.0 => value(|v: Value| v.as_f64().unwrap_or(1.0)),
     r#break: SoundId<'a> = SoundId::default() => typed,
@@ -188,6 +190,7 @@ object!(Entry<'a> {
     ignited_by_lava: bool = false => value(flag),
     push: Option<String> = None => value(text),
     render_shape: Option<String> = None => value(text),
+    spawn_terrain_particles: Option<bool> = None => value(|v: Value| v.as_bool()),
     no_destroy_overlay: bool = false => value(flag),
     full_collision: bool = false => value(flag),
     friction: f64 = 0.0 => value(number),
@@ -262,8 +265,8 @@ impl Hash for ShapeKey {
 }
 #[derive(Default)]
 pub(super) struct Shapes<'a> {
-    raw: HashMap<&'a str, usize>,
-    canonical: HashMap<ShapeKey, usize>,
+    raw: FxHashMap<&'a str, usize>,        // LOOKUP
+    canonical: FxHashMap<ShapeKey, usize>, // LOOKUP
     values: Vec<Arc<[[f64; 6]]>>,
 }
 impl<'a> Shapes<'a> {

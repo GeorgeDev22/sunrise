@@ -1,9 +1,49 @@
 //! The players fake: who is online, their inventories, and what the game told them.
 use super::FAKE_EPOCH;
 use crate::{
-    EntityRef, Hand, ItemPlace, ItemStack, LevelRef, PlayerRef, Players, Text, WorldEpoch,
+    EntityId, GameMode, GameProfile, Hand, Incarnation, ItemPlace, ItemStack, LevelRef,
+    PlayerBodyRef, PlayerRecord, PlayerRef, Players, Text, WorldEpoch,
+    entity::types::profile_adapter::game_profile,
 };
 use std::collections::BTreeMap;
+use sunrise_core::profile::AccountProperty;
+
+// no wire: owned test data backing a borrowed profile, not a transported value.
+/// Owned login data that a custom test host can lend from its player-profile read.
+// exhaustive: all fields are private.
+pub struct GameProfileFixture {
+    uuid: u128,
+    name: String,
+    properties: Vec<AccountProperty>,
+}
+
+impl GameProfileFixture {
+    /// Set up a profile with `(name, value, signature)` tuples in login order.
+    /// Pass `[]` for a profile with no login properties.
+    pub fn new(
+        uuid: u128,
+        name: impl Into<String>,
+        properties: impl IntoIterator<Item = (String, String, Option<String>)>,
+    ) -> Self {
+        Self {
+            uuid,
+            name: name.into(),
+            properties: properties
+                .into_iter()
+                .map(|(name, value, signature)| AccountProperty {
+                    name,
+                    value,
+                    signature,
+                })
+                .collect(),
+        }
+    }
+
+    /// Lend the profile to the code under test without copying its login data.
+    pub fn profile(&self) -> GameProfile<'_> {
+        game_profile(self.uuid, &self.name, &self.properties)
+    }
+}
 
 /// The off hand's inventory slot (`ItemPlace::PlayerSlot`).
 const OFF_HAND: i32 = -106;
@@ -29,7 +69,10 @@ impl FakePlayers {
             selected_slot: 0,
             given: Vec::new(),
             action_bar: Vec::new(),
+            game_mode: GameMode::Survival,
+            record: PlayerRecord::new(u64::from(entity).max(1)).expect("a nonzero record"),
             infinite_materials: false,
+            permission_level: 0,
         })
     }
     /// Player `uuid`, if online.
@@ -42,11 +85,15 @@ impl FakePlayers {
     }
 
     pub(super) fn handle(&self, uuid: u128) -> Option<PlayerRef> {
-        let player = self.players.get(&uuid)?;
-        Some(PlayerRef {
-            entity: EntityRef::new(WorldEpoch::new(FAKE_EPOCH), player.entity),
-            uuid,
-        })
+        Some(self.get(uuid)?.handle(uuid))
+    }
+    pub(super) fn resolve(&self, player: PlayerRef) -> Option<&FakePlayer> {
+        let uuid = player.uuid();
+        let online = self.get(uuid)?;
+        (online.handle(uuid) == player).then_some(online)
+    }
+    pub(super) fn resolve_body(&self, player: PlayerRef) -> Option<PlayerBodyRef> {
+        self.resolve(player)?.body_handle(player.uuid())
     }
     pub(super) fn handles(&self) -> Vec<PlayerRef> {
         self.players
@@ -79,8 +126,9 @@ impl FakePlayers {
 }
 
 // no wire: in-process testing harness state, not a mod boundary payload.
-/// An online player: their entity and level, their name, their inventory by
-/// `ItemPlace::PlayerSlot` number, and what the game handed or showed them.
+/// An online player: their identity, inventory, game mode, and permission level,
+/// and what the game handed or showed them. A new player is in survival with no
+/// infinite materials and permission level 0.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct FakePlayer {
@@ -100,12 +148,39 @@ pub struct FakePlayer {
     pub given: Vec<ItemStack>,
     /// The lines shown above their hotbar, in order.
     pub action_bar: Vec<Text>,
-    /// Whether they have infinite materials (`Player.hasInfiniteMaterials`, creative's
-    /// `instabuild`).
+    pub(super) game_mode: GameMode,
+    record: PlayerRecord,
+    /// The `instabuild` ability (`Player.hasInfiniteMaterials`). Set it after
+    /// [`Self::set_game_mode`] to override the mode's default independently.
     pub infinite_materials: bool,
+    /// Their live command permission level. `PlayerRef::can_use_game_master_blocks`
+    /// requires level 2 or higher and `infinite_materials`, regardless of game mode.
+    /// Use levels 0 through 4 to model a real player; the fixture returns the configured
+    /// value unchanged.
+    pub permission_level: u8,
 }
 
 impl FakePlayer {
+    fn handle(&self, uuid: u128) -> PlayerRef {
+        PlayerRef::new(WorldEpoch::new(FAKE_EPOCH), self.record, uuid)
+    }
+
+    fn body_handle(&self, uuid: u128) -> Option<PlayerBodyRef> {
+        let id = EntityId::new(self.entity)?;
+        Some(PlayerBodyRef::new(
+            self.handle(uuid),
+            id,
+            Incarnation::ENTITY,
+        ))
+    }
+
+    /// Set the fixture's game mode and reset `instabuild` to the mode's default:
+    /// true only in creative (`GameType.updatePlayerAbilities`). Leaves permission unchanged.
+    pub fn set_game_mode(&mut self, mode: GameMode) {
+        self.game_mode = mode;
+        self.infinite_materials = mode == GameMode::Creative;
+    }
+
     /// The stack in their main hand.
     pub fn main_hand(&self) -> Option<&ItemStack> {
         self.slots.get(&(self.selected_slot as i32))

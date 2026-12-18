@@ -8,10 +8,11 @@ import platform
 import random
 import struct
 import subprocess
-try:
-    from . import lab, test_rust_parity as base, test_model_baking_parity as baking
-except ImportError:
-    import lab, test_rust_parity as base, test_model_baking_parity as baking
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_model_baking_parity as baking
 
 def bits(value):return struct.pack('>f',value).hex()
 def corpus():
@@ -44,9 +45,10 @@ def main():
     classes=build/'classes';classes.mkdir(exist_ok=True)
     dependencies=os.pathsep.join(map(str,[jars['client'],*libraries]))
     run(['javac','--release',lock['minecraft']['java_major'],'-proc:none','-sourcepath',str(lab.ROOT/'mods/sunrise/src/test/java'),'-cp',dependencies,'-d',classes,oracle],'compile-java')
-    run(['cargo','build','--locked','-p','sunrise-client-lib','--example','client_probe'],'compile-rust')
+    # Match the parity job's client_probe prebuild rather than compiling a second profile.
+    run(['cargo','build','--locked','--profile','fast','-p','sunrise-client-lib','--example', 'client_probe'],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT))
-    binary=Path(metadata['target_directory'])/'debug/examples'/('client_probe.exe' if os.name=='nt' else 'client_probe')
+    binary=Path(metadata['target_directory'])/'fast/examples'/('client_probe.exe' if os.name=='nt' else 'client_probe')
     run([binary,'input_probe',inputs,build/'rust.txt'],'rust')
     run(['java','-Xmx768M','-cp',str(classes)+os.pathsep+dependencies,'dev.sunriselab.parity.VanillaLocalInputOracle',inputs,build/'client.txt'],'client')
     matched=base.compare(build/'client.txt',build/'rust.txt')

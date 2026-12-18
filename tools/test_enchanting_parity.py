@@ -13,11 +13,11 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 
 def corpus(items, components=True):
@@ -58,7 +58,8 @@ def main():
     oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaEnchantingOracle.java'
     sources = [oracle, Path(__file__), lab.ROOT / 'crates/sunrise-client/examples/probe/enchanting_fixture.rs',
                *sorted((lab.ROOT / 'crates/sunrise-client/src').glob('*.rs')),
-               *sorted((lab.ROOT / 'crates/sunrise-client-render/src').glob('*.rs'))]
+               *sorted((lab.ROOT / 'crates/sunrise-client-render/src').glob('*.rs')),
+               *sorted((lab.ROOT / 'crates/sunrise-client-render/src/mod_pipelines').glob('*.rs'))]
     tested = base.source_hashes(sources)
     inputs = build / 'inputs.txt'
     fixtures = list(corpus(items, not args.no_components))

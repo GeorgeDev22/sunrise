@@ -6,11 +6,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 RESOURCES = lab.RESOURCES
 PARITY = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity'
@@ -46,14 +46,13 @@ class Vanilla:
                         'dev.sunriselab.parity.' + oracle, *map(str, args)], check=True)
 
 
+PROBE_PACKAGES = {'sunrise-client': 'sunrise-client-lib'}  # the client's probe lives in its reusable library package
+
+
 def cargo_example(package, example, *args, profile=None):
-    command = ['cargo', 'run', '-q', '-j3']
-    if profile:
-        command += ['--profile', profile]
     probe = package.removeprefix('sunrise-') + '_probe'  # each crate's probe example: client_probe, world_probe
-    if package == 'sunrise-client':
-        package = 'sunrise-client-lib'
-    command += ['-p', package, '--example', probe, '--', example, *map(str, args)]
+    command = ['cargo', 'run', '-q', '-j3', *(['--profile', profile] if profile else []),
+               '-p', PROBE_PACKAGES.get(package, package), '--example', probe, '--', example, *map(str, args)]
     subprocess.run(command, check=True, cwd=lab.ROOT)
 
 

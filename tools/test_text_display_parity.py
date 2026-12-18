@@ -3,12 +3,11 @@
 import json
 import os
 from pathlib import Path
-try:
-    from . import lab, test_rust_parity as base, oracle_harness as harness
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import oracle_harness as harness
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, oracle_harness as harness
 
 
 def main():
@@ -30,7 +29,7 @@ def main():
     classes.mkdir(exist_ok=True)
     source = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaTextDisplayOracle.java'
     sources = [Path(__file__).resolve(), source,
-        lab.ROOT / 'crates/sunrise-client/src/text_display.rs',
+        lab.ROOT / 'crates/sunrise-client/src/display_render.rs',
         lab.ROOT / 'crates/sunrise-protocol/src/entity_data.rs', lab.ROOT / 'Cargo.lock']
     tested = base.source_hashes(sources)
     cp = os.pathsep.join(map(str, [jars['server'], *libraries]))

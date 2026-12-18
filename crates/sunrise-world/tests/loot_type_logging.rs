@@ -1,124 +1,173 @@
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    sync::{Arc, Once},
-};
+use sunrise_core::identifier::Identifier;
 use sunrise_world::loot::{
-    self,
-    types::{Registry, RollRandom, Types},
+    access::{LootRegisteredCondition, LootRegisteredFunction},
+    bind::{
+        BindError, BindErrorKind, DecodedRule, GenerationSources, LootGeneration, LootRegistry,
+        NamedFamily, NamedValues,
+    },
+    kinds::RegistryKind,
 };
+use sunrise_world::rows::{RegistryRows, RowRegistry};
 
-thread_local! {
-    static RECORDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-struct Capture;
-impl log::Log for Capture {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
+struct NoRows;
+
+impl RegistryRows for NoRows {
+    fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+        None
     }
-    fn log(&self, record: &log::Record<'_>) {
-        RECORDS.with_borrow_mut(|records| records.push(record.args().to_string()));
+
+    fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
     }
-    fn flush(&self) {}
-}
-static CAPTURE: Capture = Capture;
-static INSTALL: Once = Once::new();
-fn capture() {
-    INSTALL.call_once(|| {
-        log::set_logger(&CAPTURE).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
-    });
-    RECORDS.with_borrow_mut(Vec::clear);
 }
 
-#[test]
-fn callback_refusals_warn_once_per_registry_type_and_data_generation() {
-    capture();
-    let generation = Types::default();
-    for _ in 0..3 {
-        generation.warn_once("test:broken", true, "function refused");
-        generation
-            .clone()
-            .warn_once("test:broken", true, "function refused");
-        generation.warn_once("test:broken", false, "condition refused");
-    }
-    Types::default().warn_once("test:broken", true, "new generation refused");
-    RECORDS.with_borrow(|records| {
-        assert_eq!(
-            records.as_slice(),
-            [
-                "loot function type test:broken: function refused",
-                "loot condition type test:broken: condition refused",
-                "loot function type test:broken: new generation refused",
-            ]
-        )
-    });
+struct Sources<'a> {
+    registry: &'a dyn LootRegistry,
 }
 
-struct NeedsAttacker;
-impl Registry for NeedsAttacker {
-    fn contains(&self, kind: &str, function: bool) -> bool {
-        !function && kind == "test:condition"
+impl GenerationSources for Sources<'_> {
+    fn rows(&self) -> &dyn RegistryRows {
+        &NoRows
     }
-    fn validate(&self, _: &str, _: &Value, _: bool) -> Result<Vec<String>, String> {
-        Ok(vec!["minecraft:attacking_entity".into()])
+
+    fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
     }
+
+    fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+
+    fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+
+    fn registered(&self) -> Option<&dyn LootRegistry> {
+        Some(self.registry)
+    }
+}
+
+/// A mod registry whose `test:broken` kind is known and refuses its data at decode.
+struct Refusing;
+
+impl LootRegistry for Refusing {
+    fn contains(&self, kind: &str, _: bool) -> bool {
+        kind == "test:broken"
+    }
+
     fn conditional(&self, _: &str) -> bool {
-        true
+        false
     }
-    fn apply(
+
+    fn decode_function(
         &self,
         _: &str,
         _: &Value,
-        _: &loot::LootContext<'_>,
-        _: &mut dyn RollRandom,
-        _: &dyn loot::LootTags,
-        stack: &loot::LootStack,
-    ) -> Result<loot::LootStack, String> {
-        Ok(stack.clone())
+    ) -> Result<DecodedRule<dyn LootRegisteredFunction>, String> {
+        Err("mod test: function refused".into())
     }
-    fn test(
+
+    fn decode_condition(
         &self,
         _: &str,
         _: &Value,
-        _: &loot::LootContext<'_>,
-        _: &mut dyn RollRandom,
-        _: &dyn loot::LootTags,
-    ) -> Result<bool, String> {
-        Ok(true)
+    ) -> Result<DecodedRule<dyn LootRegisteredCondition>, String> {
+        Err("mod test: condition refused".into())
+    }
+}
+
+/// A mod registry that knows no kind at all.
+struct Unregistered;
+
+impl LootRegistry for Unregistered {
+    fn contains(&self, _: &str, _: bool) -> bool {
+        false
+    }
+
+    fn conditional(&self, _: &str) -> bool {
+        false
+    }
+
+    fn decode_function(
+        &self,
+        _: &str,
+        _: &Value,
+    ) -> Result<DecodedRule<dyn LootRegisteredFunction>, String> {
+        Err("unregistered".into())
+    }
+
+    fn decode_condition(
+        &self,
+        _: &str,
+        _: &Value,
+    ) -> Result<DecodedRule<dyn LootRegisteredCondition>, String> {
+        Err("unregistered".into())
+    }
+}
+
+fn refusal(family: NamedFamily, id: &str, value: Value, registry: &dyn LootRegistry) -> BindError {
+    let mut named = NamedValues::default();
+    named.insert(family, &Identifier::parse(id).unwrap(), value);
+    match LootGeneration::bind(&named, &Sources { registry }) {
+        Ok(_) => panic!("{id} must not bind"),
+        Err(error) => error,
     }
 }
 
 #[test]
-fn referenced_tables_keep_the_referring_context_and_stop_at_cycles() {
-    capture();
-    let types = Types::new(Arc::new(NeedsAttacker));
-    let reference =
-        |id: &str| json!({"pools":[{"entries":[{"type":"minecraft:loot_table","value":id}]}]});
-    let mut block = reference("test:generic");
-    block["type"] = json!("minecraft:block");
-    let mut generic = reference("test:block");
-    generic["type"] = json!("minecraft:generic");
-    generic["modifier"] =
-        json!({"type":"minecraft:set_count","count":1,"condition":{"type":"test:condition"}});
-    let empty = HashMap::new();
-    types
-        .validate(
-            [("test:block", &block), ("test:generic", &generic)].into_iter(),
-            &empty,
-            &empty,
-        )
-        .unwrap();
-    RECORDS.with_borrow(|records| {
-        assert_eq!(records.len(), 1, "{records:?}");
-        let warning = &records[0];
-        assert!(
-            warning.contains("loot_table test:block")
-                && warning.contains("loot_table test:generic")
-                && warning.contains("test:condition")
-                && warning.contains("minecraft:attacking_entity"),
-            "{warning}"
-        );
-    });
+fn refused_registered_modifier_names_its_entry_kind_and_reason() {
+    let error = refusal(
+        NamedFamily::Modifier,
+        "test:mod",
+        json!({"type": "test:broken"}),
+        &Refusing,
+    );
+    assert!(error.path.contains("test:mod"), "{error:?}");
+    assert_eq!(
+        error.kind,
+        BindErrorKind::Registered {
+            kind: "test:broken".into(),
+            reason: "mod test: function refused".into(),
+        }
+    );
+}
+
+#[test]
+fn refused_registered_predicate_names_its_entry_kind_and_reason() {
+    let error = refusal(
+        NamedFamily::Predicate,
+        "test:pred",
+        json!({"type": "test:broken"}),
+        &Refusing,
+    );
+    assert!(error.path.contains("test:pred"), "{error:?}");
+    assert_eq!(
+        error.kind,
+        BindErrorKind::Registered {
+            kind: "test:broken".into(),
+            reason: "mod test: condition refused".into(),
+        }
+    );
+}
+
+#[test]
+fn unknown_registered_predicate_type_names_the_condition_label() {
+    let error = refusal(
+        NamedFamily::Predicate,
+        "test:pred",
+        json!({"type": "test:broken"}),
+        &Unregistered,
+    );
+    assert_eq!(
+        error.kind,
+        BindErrorKind::UnknownKind {
+            registry: "loot condition type",
+            id: "test:broken".into(),
+        }
+    );
 }

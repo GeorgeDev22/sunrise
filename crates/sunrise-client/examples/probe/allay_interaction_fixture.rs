@@ -4,15 +4,14 @@ use sunrise_client::{
     Result,
     items::ItemStack,
     mobs::{
-        Anim, Brain, Flags, Mob, MobType, Part, Species,
+        Anim, Brain, Flags, Mob, MobSyncedWork, MobType, Species,
         allay::interaction::{Interaction, predict},
     },
 };
-use sunrise_core::geometry::Vec3;
 
 fn kind() -> Arc<MobType> {
     Arc::new(MobType {
-        shadow: None,
+        type_key: mod_api::__private::entity_types::ALLAY,
         id: "minecraft:allay".into(),
         species: Species::Allay,
         width: 0.6,
@@ -45,14 +44,6 @@ fn kind() -> Arc<MobType> {
         max_head_y_rot: 75.0,
         ambient_interval: 120,
         flags: Flags::default(),
-        model: Arc::new(Part {
-            name: "root".into(),
-            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            polygons: Vec::new(),
-            children: Vec::new(),
-        }),
-        layers: Default::default(),
-        texture: String::new(),
         brain: Brain::Passive,
         anim: Anim::Allay,
         sounds: [""; 3],
@@ -82,7 +73,8 @@ pub fn main() -> Result<()> {
                     for dancing in [false, true] {
                         for ready in [false, true] {
                             for creative in [false, true] {
-                                let mut mob = Mob::new(37, kind(), Vec3::ZERO, 0.0);
+                                let mut mob = Mob::new(kind(), 0.0);
+                                let synced = MobSyncedWork::for_mob(&mob, None);
                                 mob.extra.flag = dancing;
                                 mob.extra.egg_time = i32::from(!ready);
                                 if holding {
@@ -100,6 +92,7 @@ pub fn main() -> Result<()> {
                                     });
                                     let result = predict(
                                         &mut mob,
+                                        synced.read(),
                                         offer.as_ref(),
                                         main,
                                         duplicates,

@@ -19,12 +19,40 @@ impl HolderSetBinding {
     ) -> crate::Result<Self> {
         enchantments.sort();
         enchantments.dedup();
+        use sunrise_world::tag_layers;
+        let item_tags = tag_layers::load(root, "item", overlay, |id| {
+            defaults.entries().contains_key(id)
+        })?;
+        let enchantment_tags = tag_layers::load(root, "enchantment", overlay, |id| {
+            enchantments
+                .binary_search_by(|key| key.as_str().cmp(id))
+                .is_ok()
+        })?;
         Ok(Self {
             items: defaults.entries().keys().cloned().collect(),
             enchantments,
-            item_tags: crate::items::load_tag_lists(root, "item", overlay)?,
-            enchantment_tags: crate::items::load_tag_lists(root, "enchantment", overlay)?,
+            item_tags,
+            enchantment_tags,
         })
+    }
+    /// Construct a binding directly from server-synchronized registries and tags
+    /// (used by Sunrise clients when binding custom holder-set objects from `RegistryData`).
+    pub fn from_synced(
+        mut items: Vec<String>,
+        mut enchantments: Vec<String>,
+        item_tags: HashMap<String, Vec<String>>,
+        enchantment_tags: HashMap<String, Vec<String>>,
+    ) -> Self {
+        items.sort();
+        items.dedup();
+        enchantments.sort();
+        enchantments.dedup();
+        Self {
+            items,
+            enchantments,
+            item_tags,
+            enchantment_tags,
+        }
     }
     /// Whether a definition needs binding; plain vanilla forms remain untouched.
     pub fn needed(value: &Value) -> bool {
@@ -50,12 +78,18 @@ impl HolderSetBinding {
                     .cloned()
                     .unwrap_or_default())
             };
+            let defined_tag = |tag: &str| {
+                tags.get(&crate::recipe_sources::qualified(tag))
+                    .cloned()
+                    .map(Ok)
+            };
             let entry = |id: &str| Ok(vec![crate::recipe_sources::qualified(id)]);
             let lookup = sunrise_world::holder_set::StringLookup {
                 what: registry,
                 ids: Some(&universe),
                 tag: &tag,
                 entry: &entry,
+                defined_tag: Some(&defined_tag),
             };
             let resolved = sunrise_world::holder_set::resolve(&value[field], &lookup)
                 .map_err(|error| format!("enchantment {id} {field}: {error}"))?;
@@ -69,6 +103,7 @@ impl HolderSetBinding {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sunrise_core::fast_hash::FxHashMap;
 
     fn binding() -> HolderSetBinding {
         HolderSetBinding {
@@ -98,9 +133,13 @@ mod tests {
             json!(["test:tool", "minecraft:stick"])
         );
         assert_eq!(definition["exclusive_set"], json!(["test:b", "test:c"]));
-        let entry =
-            super::super::parse_entry("test:a", &definition, &HashMap::new(), &HashMap::new())
-                .unwrap();
+        let entry = super::super::parse_entry(
+            "test:a",
+            &definition,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
+        .unwrap();
         let items = crate::items::Items::for_tests(HashMap::new());
         assert!(super::super::Enchantments::item_in(
             &items,

@@ -13,12 +13,14 @@ mod traversal;
 pub mod trig;
 use crate::position::BlockPos;
 pub use movement::{
-    block_floor_height, candidate_step_heights, entity_collision_bounds, resolve_shape_movement,
-    resolve_step_movement, try_resolve_step_movement, try_resolve_step_movement_oriented,
+    MovementCollider, block_floor_height, candidate_step_heights, entity_collision_bounds,
+    resolve_shape_movement, resolve_step_movement, try_resolve_step_movement,
+    try_resolve_step_movement_colliders_into, try_resolve_step_movement_oriented,
+    try_resolve_step_movement_oriented_into,
 };
-pub use shape::{ShapeError, ShapeOp, VoxelShape};
-pub use sweep::sweep_intersected_blocks;
-pub use traversal::{TraversalError, traverse_blocks};
+pub use shape::{ShapeError, ShapeOp, ShapeRotation, VoxelShape};
+pub use sweep::{SweepCursor, sweep_intersected_blocks};
+pub use traversal::{TraversalError, traverse_blocks, traverse_blocks_window};
 
 pub const COLLISION_EPSILON: f64 = 1.0e-7;
 
@@ -32,13 +34,6 @@ pub enum Axis {
 
 impl Axis {
     pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
-    pub fn step_order(movement: Vec3) -> [Self; 3] {
-        if movement.x.abs() < movement.z.abs() {
-            [Self::Y, Self::Z, Self::X]
-        } else {
-            [Self::Y, Self::X, Self::Z]
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -283,9 +278,16 @@ impl Vec3 {
     }
     /// Return vanilla's (pitch, yaw) float pair in degrees.
     pub fn rotation(self) -> [f32; 2] {
-        let yaw = ((-self.x).atan2(self.z) as f32) * trig::RAD_TO_DEG;
-        let pitch = ((-self.y / self.length()).asin() as f32) * trig::RAD_TO_DEG;
+        let yaw = (crate::jmath::atan2(-self.x, self.z) as f32) * trig::RAD_TO_DEG;
+        let pitch = (crate::jmath::asin(-self.y / self.length()) as f32) * trig::RAD_TO_DEG;
         [pitch, yaw]
+    }
+    pub fn step_order(self) -> [Axis; 3] {
+        if self.x.abs() < self.z.abs() {
+            [Axis::Y, Axis::Z, Axis::X]
+        } else {
+            [Axis::Y, Axis::X, Axis::Z]
+        }
     }
 }
 
@@ -660,19 +662,7 @@ pub(crate) fn clamp(value: f64, min: f64, max: f64) -> f64 {
         java_min(value, max)
     }
 }
-/// `Mth.floor`, which is `(int) Math.floor(v)`: truncate, then step down for
-/// negative fractions. A truncating conversion and a compare, where
-/// `f64::floor` is a libm call on baseline x86-64. Both casts saturate (NaN is
-/// 0), so the step down saturates too: below `i32::MIN` stays `i32::MIN`.
-#[inline]
-pub(crate) fn floor_i32(value: f64) -> i32 {
-    let truncated = value as i32;
-    if value < f64::from(truncated) {
-        truncated.saturating_sub(1)
-    } else {
-        truncated
-    }
-}
+pub(crate) use crate::mth::floor as floor_i32;
 fn lerp(amount: f64, start: f64, end: f64) -> f64 {
     start + amount * (end - start)
 }

@@ -287,8 +287,7 @@ public final class VanillaTickScript {
                     return;
                 }
                 if (down && w[1].equals("esc")) {
-                    // KeyboardHandler.keyPress: Escape with no screen open pauses (Minecraft.pauseGame), which
-                    // opens the pause screen; Escape is no key mapping.
+                    // Escape is no key mapping: KeyboardHandler.keyPress pauses with no screen open.
                     mc.pauseGame(false);
                     return;
                 }
@@ -326,8 +325,7 @@ public final class VanillaTickScript {
                 pick.invoke(mc, 1.0F);
             }
             case "menu-button" -> {
-                // A station screen's button (a stonecutter's recipe, a loom's pattern): the screen asks the menu
-                // (clickMenuButton) and, when it took the press, handleInventoryButtonClick sends it.
+                // A station button: clickMenuButton, then handleInventoryButtonClick when the menu took it.
                 int button = Integer.parseInt(w[1]);
                 AbstractContainerMenu menu = mc.player.containerMenu;
                 if (menu.clickMenuButton(mc.player, button)) {
@@ -335,10 +333,7 @@ public final class VanillaTickScript {
                 }
             }
             case "mouse-move" -> {
-                // MouseHandler.onMove with the pointer grabbed in an active window: the frame's
-                // handleAccumulatedMovement turns the player (turnPlayer: the sensitivity's scale, then
-                // Entity.turn), after the tick, as a real mouse's motion between frames does. Under Xvfb the
-                // window may not hold the focus or the grab, so the script gives it both.
+                // MouseHandler.onMove needs a grabbed pointer in an active window, which Xvfb may not give, so the script sets both.
                 MouseHandler mouse = mc.mouseHandler;
                 for (String name : new String[] {"accumulatedDX", "accumulatedDY"}) {
                     Field field = MouseHandler.class.getDeclaredField(name);
@@ -354,8 +349,7 @@ public final class VanillaTickScript {
                 focused.setBoolean(mc.getWindow(), true);
             }
             case "click-slot" -> {
-                // click-slot SLOT [right] [shift] [INPUT] [bBUTTON]: INPUT a ContainerInput name, slot -999
-                // outside the menu.
+                // click-slot SLOT [right] [shift] [INPUT] [bBUTTON]; slot -999 is outside the menu.
                 int slot = Integer.parseInt(w[1]);
                 List<String> rest = List.of(w).subList(2, w.length);
                 ContainerInput input = rest.contains("shift") ? ContainerInput.QUICK_MOVE : ContainerInput.PICKUP;
@@ -394,8 +388,7 @@ public final class VanillaTickScript {
                 }
             }
             case "select-trade" -> {
-                // A merchant screen's offer button (MerchantScreen.postButtonClick): the shown offer, then the
-                // menu's setSelectionHint and tryMoveItems on this client, then ServerboundSelectTradePacket.
+                // MerchantScreen.postButtonClick: setSelectionHint and tryMoveItems, then ServerboundSelectTradePacket.
                 int offer = Integer.parseInt(w[1]);
                 if (screen instanceof net.minecraft.client.gui.screens.inventory.MerchantScreen) {
                     java.lang.reflect.Field shop = screen.getClass().getDeclaredField("shopItem");
@@ -407,7 +400,7 @@ public final class VanillaTickScript {
                 }
             }
             case "beacon" -> {
-                // BeaconScreen's confirm button with primary power `w[1]` and no secondary (BeaconConfirmButton.onPress).
+                // BeaconConfirmButton.onPress with primary power `w[1]` and no secondary.
                 if (screen instanceof net.minecraft.client.gui.screens.inventory.BeaconScreen) {
                     var effect = net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT
                         .get(net.minecraft.resources.Identifier.withDefaultNamespace(w[1])).orElseThrow();
@@ -418,8 +411,7 @@ public final class VanillaTickScript {
                 }
             }
             case "open-stats" -> {
-                // PauseScreen's Statistics button: the StatsScreen over the pause menu, whose init asks the server
-                // for the stats; Escape goes back to the pause menu.
+                // PauseScreen's Statistics button; Escape goes back to the pause menu.
                 Screen back = screen != null ? screen : new net.minecraft.client.gui.screens.PauseScreen(true);
                 mc.gui.setScreen(new net.minecraft.client.gui.screens.achievement.StatsScreen(back, mc.player.getStats()));
             }

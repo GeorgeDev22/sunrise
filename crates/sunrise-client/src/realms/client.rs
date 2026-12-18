@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use sunrise_core::version;
+use sunrise_core::{fast_hash::FxHashMap, java_string, version};
 
 /// `RealmsClient.Environment.PRODUCTION`'s base URL.
 pub const DEFAULT_REALMS_HOST: &str = "https://pc.realms.minecraft.net";
@@ -81,7 +81,7 @@ pub struct RealmServer {
     pub players: Vec<PlayerInfo>,
     /// The world slots by id: only in the detail answer too (`RealmsServer.slots`).
     #[serde(default = "empty_slots", deserialize_with = "slots")]
-    pub slots: std::collections::HashMap<i32, RealmSlot>,
+    pub slots: FxHashMap<i32, RealmSlot>, // LOOKUP
     /// The settings tab's region preference (`RealmsServer.regionSelectionPreference`).
     #[serde(default)]
     pub region_selection_preference: Option<RegionSelectionPreferenceDto>,
@@ -150,9 +150,8 @@ pub struct RealmSlot {
 /// `RealmsServer.finalizeSlots`: the JSON's `slots` list (`slotList`) by slot id, each slot's
 /// options a JSON string of their own (`RealmsSlot.RealmsWorldOptionsJsonAdapter`), and the
 /// world slots 1 to 3 it lacks empty (`RealmsSlot.defaults`).
-fn slots<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<std::collections::HashMap<i32, RealmSlot>, D::Error> {
+fn slots<'de, D: Deserializer<'de>>(d: D) -> Result<FxHashMap<i32, RealmSlot>, D::Error> {
+    // LOOKUP
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
     struct Raw {
@@ -184,7 +183,8 @@ fn slots<'de, D: Deserializer<'de>>(
 }
 
 /// `RealmsSlot.defaults` for world slots 1 to 3: empty, not hardcore.
-fn empty_slots() -> std::collections::HashMap<i32, RealmSlot> {
+fn empty_slots() -> FxHashMap<i32, RealmSlot> {
+    // LOOKUP
     (1..=3)
         .map(|slot_id| {
             let slot = RealmSlot {
@@ -284,7 +284,7 @@ pub struct RealmTierRange {
 
 impl RealmTierRange {
     /// `RealmsSettingsTab.currentOrDefault`.
-    pub fn current_or_default(&self) -> i32 {
+    pub(crate) fn current_or_default(&self) -> i32 {
         self.current.unwrap_or(self.default_value)
     }
 
@@ -295,7 +295,7 @@ impl RealmTierRange {
 }
 
 /// `RealmsRegion`: each region's `nameId` and its translation key.
-pub fn region_translation_key(name_id: &str) -> Option<&'static str> {
+pub(crate) fn region_translation_key(name_id: &str) -> Option<&'static str> {
     const REGIONS: [(&str, &str); 27] = [
         (
             "AustraliaEast",
@@ -678,7 +678,7 @@ impl RealmsNotification {
 
     /// `VisitUrl.getMessage`: the message's translation, or its default line when the
     /// language has no such key (`RealmsText.createComponent`'s null).
-    pub fn visit_message(&self) -> String {
+    pub(crate) fn visit_message(&self) -> String {
         text_or(
             self.message.as_ref(),
             "mco.notification.visitUrl.message.default",
@@ -686,7 +686,7 @@ impl RealmsNotification {
     }
 
     /// `VisitUrl.buildOpenLinkButton`'s label, with its default too.
-    pub fn visit_button_text(&self) -> String {
+    pub(crate) fn visit_button_text(&self) -> String {
         text_or(
             self.button_text.as_ref(),
             "mco.notification.visitUrl.buttonText.default",
@@ -695,7 +695,7 @@ impl RealmsNotification {
 
     /// `InfoPopup.buildScreen`'s title: `None` when the language has no translation, which
     /// makes vanilla skip the popup (`title.createComponent()`).
-    pub fn info_title(&self) -> Option<String> {
+    pub(crate) fn info_title(&self) -> Option<String> {
         let title = self.title.as_ref()?;
         crate::lang::has(&title.translation_key).then(|| translate_text(title))
     }
@@ -709,7 +709,7 @@ impl RealmsNotification {
     }
 
     /// `InfoPopup`'s URL button: its URL and `urlText` (the default label when missing).
-    pub fn info_url_button(&self) -> Option<(String, String)> {
+    pub(crate) fn info_url_button(&self) -> Option<(String, String)> {
         let button = self.url_button.as_ref()?;
         Some((
             button.url.clone(),
@@ -824,7 +824,13 @@ impl WorldTemplateList {
             .map(|list| {
                 list.iter()
                     .filter_map(|template| {
-                        serde_json::from_value::<WorldTemplate>(template.clone()).ok()
+                        match serde_json::from_value::<WorldTemplate>(template.clone()) {
+                            Ok(template) => Some(template),
+                            Err(error) => {
+                                log::error!("Realms: could not parse a world template: {error}");
+                                None
+                            }
+                        }
                     })
                     .collect()
             })
@@ -857,10 +863,29 @@ fn option_string_or<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
     })
 }
 
-/// `JsonUtils.getUriNullable`: absent, null or an empty string is no link (the service
-/// sends `""` for a template without a publisher page or trailer).
+/// `JsonUtils.getUriNullable`: absent, null or `""` is no link, any other text must be a `URI.create` URI.
 fn uri_or<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(option_string_or(d)?.filter(|text| !text.is_empty()))
+    let Some(text) = option_string_or(d)?.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    sunrise_core::java_uri::parse(&text).map_err(<D::Error as serde::de::Error>::custom)?;
+    Ok(Some(text))
+}
+
+/// `RealmsNews.parse`: a page or `newsLink` that does not read leaves no link and is logged.
+fn parse_news_link(json: &str) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    struct News {
+        #[serde(rename = "newsLink", default, deserialize_with = "uri_or")]
+        news_link: Option<String>,
+    }
+    match serde_json::from_str::<News>(json) {
+        Ok(news) => news.news_link,
+        Err(error) => {
+            log::error!("Realms: could not parse the news: {error}");
+            None
+        }
+    }
 }
 
 /// `JsonUtils.getIntOr`: a number or the decimal text of one.
@@ -1095,7 +1120,6 @@ impl RealmsError {
     }
     /// `RealmsError.parse` of a non-2xx answer.
     fn from_answer(status: u16, body: &str, html: bool) -> Self {
-        let body = body.trim();
         let service = |code, reason, message| Self::Service {
             status,
             code,
@@ -1111,7 +1135,7 @@ impl RealmsError {
                 .find("<body>")
                 .zip(body.find("</body>"))
                 .filter(|(a, b)| b > a)
-                .map(|(a, b)| body[a + 6..b].trim().to_owned());
+                .map(|(a, b)| java_string::java_trim(&body[a + 6..b]).to_owned());
             return service(None, None, inner);
         }
         if let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(body) {
@@ -1235,7 +1259,7 @@ impl RealmsClient {
         if status == 503 || status == 277 {
             let pause = response
                 .header("Retry-After")
-                .and_then(|s| s.trim().parse().ok())
+                .and_then(|s| s.trim().parse().ok()) // java-string: HTTP header value, not Java text
                 .unwrap_or(5);
             return Err(RealmsError::Retry(pause));
         }
@@ -1274,14 +1298,14 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.agreeToTos`: `POST mco/tos/agreed`, an empty body.
-    pub fn agree_to_tos(&self) -> Result<(), RealmsError> {
+    pub(crate) fn agree_to_tos(&self) -> Result<(), RealmsError> {
         let url = self.url("mco/tos/agreed");
         Self::execute(self.request("POST", &url, READ_TIMEOUT), Some(""))?;
         Ok(())
     }
 
     /// `RealmsClient.backupsFor`: `GET worlds/{id}/backups`.
-    pub fn backups_for(&self, realm_id: i64) -> Result<Vec<Backup>, RealmsError> {
+    pub(crate) fn backups_for(&self, realm_id: i64) -> Result<Vec<Backup>, RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}/backups"));
         let json = Self::execute(self.request("GET", &url, READ_TIMEOUT), None)?;
         serde_json::from_str::<BackupListResponse>(&json)
@@ -1291,7 +1315,7 @@ impl RealmsClient {
 
     /// `RealmsClient.restoreWorld`: `PUT worlds/{id}/backups?backupId={backupId}`, with
     /// vanilla's 40 s/600 s request timeouts.
-    pub fn restore_world(&self, realm_id: i64, backup_id: &str) -> Result<(), RealmsError> {
+    pub(crate) fn restore_world(&self, realm_id: i64, backup_id: &str) -> Result<(), RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}/backups"));
         let query = format!("backupId={}", urlencoded(backup_id)?);
         Self::execute(
@@ -1302,7 +1326,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.requestDownloadInfo`: `GET worlds/{id}/slot/{slot}/download`.
-    pub fn request_download_info(
+    pub(crate) fn request_download_info(
         &self,
         realm_id: i64,
         slot: i32,
@@ -1313,7 +1337,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.pendingInvites`.
-    pub fn pending_invites(&self) -> Result<Vec<PendingInviteDto>, RealmsError> {
+    pub(crate) fn pending_invites(&self) -> Result<Vec<PendingInviteDto>, RealmsError> {
         let json = Self::execute(
             self.request("GET", &self.url("invites/pending"), READ_TIMEOUT),
             None,
@@ -1326,7 +1350,9 @@ impl RealmsClient {
     /// `RealmsClient.getLiveStats`: each Realm's online players, by realm id. The
     /// `playerList` is a JSON string inside the JSON (`LenientJsonParser`), each entry a
     /// profile with `playerId`.
-    pub fn live_players(&self) -> Result<std::collections::HashMap<i64, Vec<String>>, RealmsError> {
+    pub(crate) fn live_players(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, Vec<String>>, RealmsError> {
         let json = Self::execute(
             self.request("GET", &self.url("activities/liveplayerlist"), READ_TIMEOUT),
             None,
@@ -1355,64 +1381,64 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.acceptInvitation`.
-    pub fn accept_invite(&self, invitation_id: &str) -> Result<(), RealmsError> {
+    pub(crate) fn accept_invite(&self, invitation_id: &str) -> Result<(), RealmsError> {
         let url = self.url(&format!("invites/accept/{}", path_segment(invitation_id)?));
         Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some("")).map(drop)
     }
 
     /// `RealmsClient.rejectInvitation`.
-    pub fn reject_invite(&self, invitation_id: &str) -> Result<(), RealmsError> {
+    pub(crate) fn reject_invite(&self, invitation_id: &str) -> Result<(), RealmsError> {
         let url = self.url(&format!("invites/reject/{}", path_segment(invitation_id)?));
         Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some("")).map(drop)
     }
 
     /// `RealmsClient.uninviteMyselfFrom`: leaves someone else's Realm.
-    pub fn uninvite_myself(&self, realm_id: i64) -> Result<(), RealmsError> {
+    pub(crate) fn uninvite_myself(&self, realm_id: i64) -> Result<(), RealmsError> {
         let url = self.url(&format!("invites/{realm_id}"));
         Self::execute(self.request("DELETE", &url, READ_TIMEOUT), None).map(drop)
     }
 
     /// `RealmsClient.open`.
-    pub fn open_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
+    pub(crate) fn open_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}/open"));
         Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some("")).map(drop)
     }
 
     /// `RealmsClient.close`.
-    pub fn close_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
+    pub(crate) fn close_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}/close"));
         Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some("")).map(drop)
     }
 
     /// `RealmsClient.subscriptionFor`: `GET subscriptions/{id}` (no `worlds/` prefix).
-    pub fn subscription_for(&self, realm_id: i64) -> Result<Subscription, RealmsError> {
+    pub(crate) fn subscription_for(&self, realm_id: i64) -> Result<Subscription, RealmsError> {
         let url = self.url(&format!("subscriptions/{realm_id}"));
         let json = Self::execute(self.request("GET", &url, READ_TIMEOUT), None)?;
         serde_json::from_str(&json).map_err(|_| RealmsError::Parse)
     }
 
     /// `RealmsClient.deleteRealm` (`Request.delete`).
-    pub fn delete_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
+    pub(crate) fn delete_realm(&self, realm_id: i64) -> Result<(), RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}"));
         Self::execute(self.request("DELETE", &url, READ_TIMEOUT), None).map(drop)
     }
 
     /// `RealmsClient.getOwnRealm`: the detail answer with the slots and the players.
-    pub fn get_own_realm(&self, realm_id: i64) -> Result<RealmServer, RealmsError> {
+    pub(crate) fn get_own_realm(&self, realm_id: i64) -> Result<RealmServer, RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}"));
         let json = Self::execute(self.request("GET", &url, READ_TIMEOUT), None)?;
         serde_json::from_str(&json).map_err(|_| RealmsError::Parse)
     }
 
     /// `RealmsClient.op`: `POST ops/{id}/{uuid}` with an empty body, then the ops.
-    pub fn op_player(&self, realm_id: i64, uuid: &str) -> Result<Ops, RealmsError> {
+    pub(crate) fn op_player(&self, realm_id: i64, uuid: &str) -> Result<Ops, RealmsError> {
         let url = self.url(&format!("ops/{realm_id}/{}", undashed(uuid)?));
         let json = Self::execute(self.request("POST", &url, READ_TIMEOUT), Some(""))?;
         serde_json::from_str(&json).map_err(|_| RealmsError::Parse)
     }
 
     /// `RealmsClient.deop`: `DELETE ops/{id}/{uuid}`, then the ops.
-    pub fn deop_player(&self, realm_id: i64, uuid: &str) -> Result<Ops, RealmsError> {
+    pub(crate) fn deop_player(&self, realm_id: i64, uuid: &str) -> Result<Ops, RealmsError> {
         let url = self.url(&format!("ops/{realm_id}/{}", undashed(uuid)?));
         let json = Self::execute(self.request("DELETE", &url, READ_TIMEOUT), None)?;
         serde_json::from_str(&json).map_err(|_| RealmsError::Parse)
@@ -1420,7 +1446,11 @@ impl RealmsClient {
 
     /// `RealmsClient.invite`: `POST invites/{id}` with `{"name": ...}`; the answer is the
     /// Realm as `RealmsServer.parse` reads it, and its `players` are the invited list.
-    pub fn invite_player(&self, realm_id: i64, name: &str) -> Result<Vec<PlayerInfo>, RealmsError> {
+    pub(crate) fn invite_player(
+        &self,
+        realm_id: i64,
+        name: &str,
+    ) -> Result<Vec<PlayerInfo>, RealmsError> {
         let body = serde_json::json!({"name": name}).to_string();
         let url = self.url(&format!("invites/{realm_id}"));
         let json = Self::execute(self.request("POST", &url, READ_TIMEOUT), Some(&body))?;
@@ -1430,28 +1460,28 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.uninvite`: `DELETE invites/{id}/invite/{uuid}`.
-    pub fn uninvite_player(&self, realm_id: i64, uuid: &str) -> Result<(), RealmsError> {
+    pub(crate) fn uninvite_player(&self, realm_id: i64, uuid: &str) -> Result<(), RealmsError> {
         let url = self.url(&format!("invites/{realm_id}/invite/{}", undashed(uuid)?));
         Self::execute(self.request("DELETE", &url, READ_TIMEOUT), None).map(drop)
     }
 
     /// `RealmsClient.updateSlot`: `POST worlds/{id}/slot/{slotId}` with
     /// `RealmsSlotUpdateDto`'s JSON.
-    pub fn update_slot(&self, realm_id: i64, slot: &RealmSlot) -> Result<(), RealmsError> {
+    pub(crate) fn update_slot(&self, realm_id: i64, slot: &RealmSlot) -> Result<(), RealmsError> {
         let body = slot_update(slot).to_string();
         let url = self.url(&format!("worlds/{realm_id}/slot/{}", slot.slot_id));
         Self::execute(self.request("POST", &url, READ_TIMEOUT), Some(&body)).map(drop)
     }
 
     /// `RealmsClient.switchSlot`: `PUT worlds/{id}/slot/{slotId}`, the service's yes or no.
-    pub fn switch_slot(&self, realm_id: i64, slot_id: i32) -> Result<bool, RealmsError> {
+    pub(crate) fn switch_slot(&self, realm_id: i64, slot_id: i32) -> Result<bool, RealmsError> {
         let url = self.url(&format!("worlds/{realm_id}/slot/{slot_id}"));
         let json = Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some(""))?;
         json.trim().parse::<bool>().map_err(|_| RealmsError::Parse)
     }
 
     /// `RealmsClient.getPreferredRegionSelections`: every region and its quality.
-    pub fn preferred_regions(&self) -> Result<Vec<RegionDataDto>, RealmsError> {
+    pub(crate) fn preferred_regions(&self) -> Result<Vec<RegionDataDto>, RealmsError> {
         let json = Self::execute(
             self.request("GET", &self.url("regions/preferredRegions"), READ_TIMEOUT),
             None,
@@ -1465,7 +1495,7 @@ impl RealmsClient {
     /// `RealmsConfigurationDto`'s JSON: the active slot's `RealmsSlotUpdateDto` as `options`,
     /// its settings, the region preference (its id and the region's `nameId`) and the
     /// name and description.
-    pub fn update_configuration(
+    pub(crate) fn update_configuration(
         &self,
         realm_id: i64,
         name: &str,
@@ -1480,7 +1510,7 @@ impl RealmsClient {
 
     /// `RealmsClient.getRealmTierConfiguration`: `GET worlds/{id}/configuration/tier`. A range
     /// the answer lacks is a configuration error, as `getRealmTierConfiguration`'s parse makes it.
-    pub fn get_tier_configuration(
+    pub(crate) fn get_tier_configuration(
         &self,
         realm_id: i64,
     ) -> Result<RealmTierConfiguration, RealmsError> {
@@ -1496,7 +1526,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.updateRenderDistance`: `PUT worlds/{id}/configuration/renderDistance/{n}`.
-    pub fn update_render_distance(
+    pub(crate) fn update_render_distance(
         &self,
         realm_id: i64,
         render_distance: i32,
@@ -1508,7 +1538,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.updateSimulationDistance`: `PUT worlds/{id}/configuration/simDistance/{n}`.
-    pub fn update_simulation_distance(
+    pub(crate) fn update_simulation_distance(
         &self,
         realm_id: i64,
         simulation_distance: i32,
@@ -1521,7 +1551,7 @@ impl RealmsClient {
 
     /// `RealmsClient.fetchWorldTemplates`: `GET worlds/templates/{type}?page={page}&pageSize={size}`.
     /// `WorldTemplatePaginatedList.parse` leaves a page it can't read empty rather than failing.
-    pub fn fetch_world_templates(
+    pub(crate) fn fetch_world_templates(
         &self,
         page: i32,
         page_size: i32,
@@ -1537,7 +1567,7 @@ impl RealmsClient {
 
     /// `RealmsClient.resetWorldWithTemplate`: `POST worlds/{id}/reset` with
     /// `RealmsWorldResetDto` as `resetWorldWithTemplate` builds it (no seed, level type -1).
-    pub fn reset_world_with_template(
+    pub(crate) fn reset_world_with_template(
         &self,
         realm_id: i64,
         template_id: i64,
@@ -1569,12 +1599,12 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.notificationsSeen`: `POST notifications/seen` with the UUIDs.
-    pub fn notifications_seen(&self, uuids: &[String]) -> Result<(), RealmsError> {
+    pub(crate) fn notifications_seen(&self, uuids: &[String]) -> Result<(), RealmsError> {
         self.notification_answer("notifications/seen", uuids)
     }
 
     /// `RealmsClient.notificationsDismiss`: `POST notifications/dismiss` with the UUIDs.
-    pub fn notifications_dismiss(&self, uuids: &[String]) -> Result<(), RealmsError> {
+    pub(crate) fn notifications_dismiss(&self, uuids: &[String]) -> Result<(), RealmsError> {
         self.notification_answer("notifications/dismiss", uuids)
     }
 
@@ -1586,24 +1616,17 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.getNews`: `GET mco/v1/news`, the page the header's news button opens.
-    pub fn news_link(&self) -> Result<Option<String>, RealmsError> {
+    pub(crate) fn news_link(&self) -> Result<Option<String>, RealmsError> {
         let json = Self::execute(
             self.request("GET", &self.url("mco/v1/news"), Duration::from_secs(10)),
             None,
         )?;
-        #[derive(Deserialize, Default)]
-        struct News {
-            #[serde(rename = "newsLink", default)]
-            news_link: Option<String>,
-        }
-        Ok(serde_json::from_str::<News>(&json)
-            .ok()
-            .and_then(|news| news.news_link))
+        Ok(parse_news_link(&json))
     }
 
     /// `RealmsClient.clientCompatible`: `GET mco/client/compatible`, whose text answer names
     /// a `CompatibleVersionResponse` exactly (`Enum.valueOf`: no trimming, case counts).
-    pub fn client_compatible(&self) -> Result<CompatibleVersion, RealmsError> {
+    pub(crate) fn client_compatible(&self) -> Result<CompatibleVersion, RealmsError> {
         let url = self.url("mco/client/compatible");
         let answer = Self::execute(self.request("GET", &url, READ_TIMEOUT), None)?;
         match answer.as_str() {
@@ -1616,7 +1639,7 @@ impl RealmsClient {
 
     /// `RealmsClient.hasParentalConsent`: `GET mco/available`, read with
     /// `Boolean.parseBoolean` (`true` in any case is yes, anything else is no).
-    pub fn has_parental_consent(&self) -> Result<bool, RealmsError> {
+    pub(crate) fn has_parental_consent(&self) -> Result<bool, RealmsError> {
         let url = self.url("mco/available");
         let answer = Self::execute(self.request("GET", &url, READ_TIMEOUT), None)?;
         Ok(answer.eq_ignore_ascii_case("true"))
@@ -1624,7 +1647,7 @@ impl RealmsClient {
 
     /// `RealmsClient.trialAvailable`: `GET trial`, the service's yes or no. The product
     /// page shows its trial note only when this says yes.
-    pub fn trial_available(&self) -> Result<bool, RealmsError> {
+    pub(crate) fn trial_available(&self) -> Result<bool, RealmsError> {
         let json = Self::execute(self.request("GET", &self.url("trial"), READ_TIMEOUT), None)?;
         json.trim().parse::<bool>().map_err(|_| RealmsError::Parse)
     }
@@ -1632,7 +1655,7 @@ impl RealmsClient {
     /// `RealmsClient.initializeRealm`: `POST worlds/{id}/initialize` with
     /// `RealmsDescriptionDto` — the name and description a new Realm starts with
     /// (`RealmCreationTask`).
-    pub fn initialize_realm(
+    pub(crate) fn initialize_realm(
         &self,
         realm_id: i64,
         name: &str,
@@ -1645,7 +1668,7 @@ impl RealmsClient {
 
     /// `RealmsClient.putIntoMinigameMode`: `PUT worlds/minigames/{minigame}/{realm}`, the
     /// service's yes or no (`SwitchMinigameTask`).
-    pub fn put_into_minigame_mode(
+    pub(crate) fn put_into_minigame_mode(
         &self,
         realm_id: i64,
         minigame_id: &str,
@@ -1658,7 +1681,7 @@ impl RealmsClient {
 
     /// `RealmsClient.requestUploadInfo`: `PUT worlds/{id}/backups/upload`, the token the last
     /// answer gave as `UploadInfo.createRequest` sends it. `None` when it names no target.
-    pub fn request_upload_info(
+    pub(crate) fn request_upload_info(
         &self,
         realm_id: i64,
         previous_token: Option<&str>,
@@ -1677,7 +1700,7 @@ impl RealmsClient {
     /// read once `cancel` is set; a `Retry-After` answer sends the body again (`MAX_RETRIES`),
     /// counting from zero as `UploadStatus.restart` does.
     #[allow(clippy::too_many_arguments)]
-    pub fn upload_world(
+    pub(crate) fn upload_world(
         &self,
         realm_id: i64,
         slot_id: i32,
@@ -1742,7 +1765,7 @@ impl RealmsClient {
             };
             let retry_after = response
                 .header("Retry-After")
-                .and_then(|s| s.trim().parse::<u64>().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok()) // java-string: HTTP header value, not Java text
                 .unwrap_or(0);
             let status = response.status();
             let body = response.into_string().unwrap_or_default();
@@ -1787,8 +1810,8 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.redeemInviteCode`: `POST api/v1.0/invite/codes/use/{code}`.
-    pub fn redeem_invite_code(&self, code: &str) -> Result<(), RealmsError> {
-        let code = path_segment(code.trim())?;
+    pub(crate) fn redeem_invite_code(&self, code: &str) -> Result<(), RealmsError> {
+        let code = path_segment(java_string::java_trim(code))?;
         self.frontend(
             "POST",
             &format!("api/v1.0/invite/codes/use/{code}"),
@@ -1798,7 +1821,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.inviteCodes`: `GET api/v1.0/invite/codes?realmId={id}`.
-    pub fn invite_codes(&self, realm_id: i64) -> Result<Vec<InviteCode>, RealmsError> {
+    pub(crate) fn invite_codes(&self, realm_id: i64) -> Result<Vec<InviteCode>, RealmsError> {
         let json = self.frontend(
             "GET",
             &format!("api/v1.0/invite/codes?realmId={realm_id}"),
@@ -1809,7 +1832,7 @@ impl RealmsClient {
 
     /// `RealmsClient.createInviteCode`: `POST api/v1.0/invite/codes` with
     /// `InviteCodeRequestDto`'s JSON.
-    pub fn create_invite_code(
+    pub(crate) fn create_invite_code(
         &self,
         realm_id: i64,
         enabled: bool,
@@ -1827,7 +1850,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.updateInviteCode`: `POST api/v1.0/invite/codes/update`.
-    pub fn update_invite_code(
+    pub(crate) fn update_invite_code(
         &self,
         realm_id: i64,
         code: &str,
@@ -1846,7 +1869,7 @@ impl RealmsClient {
     }
 
     /// `RealmsClient.deleteInviteCode`: `DELETE api/v1.0/invite/codes/delete/{code}`.
-    pub fn delete_invite_code(&self, code: &str) -> Result<(), RealmsError> {
+    pub(crate) fn delete_invite_code(&self, code: &str) -> Result<(), RealmsError> {
         self.frontend(
             "DELETE",
             &format!("api/v1.0/invite/codes/delete/{}", path_segment(code)?),
@@ -1936,7 +1959,7 @@ mod tests {
                 .find_map(|l| {
                     let (k, v) = l.split_once(':')?;
                     k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())?
+                        .then(|| v.trim().parse().ok())? // java-string: HTTP header value, not Java text
                 })
                 .unwrap_or(0usize);
             while seen.len() < head + length {
@@ -1959,7 +1982,7 @@ mod tests {
     fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
         request.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case(name).then(|| v.trim())
+            k.eq_ignore_ascii_case(name).then(|| v.trim()) // java-string: HTTP header value, not Java text
         })
     }
 

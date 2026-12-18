@@ -9,9 +9,10 @@
 //! (the launcher's logical pixels) and give every interactive widget a stable
 //! `id`. Clicks run the same layout with [`Ui::dry`] and read [`Ui::hit`]: one
 //! function draws and hit-tests, so they never disagree.
+use crate::fast_hash::FxHashMap;
 use crate::hud::{HudAtlas, HudBatch, Rect};
 use ab_glyph::{Font as _, FontRef, PxScale, ScaleFont as _};
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{cell::RefCell, path::Path};
 
 /// A Sunrise-only preference from `sunrise.txt` beside `options.txt`
 /// (`key:value` lines), so vanilla's options file stays exactly as vanilla
@@ -20,7 +21,7 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("sunrise.txt")).ok()?;
     text.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
-        (k.trim() == key).then(|| v.trim().to_owned())
+        (k.trim() == key).then(|| v.trim().to_owned()) // java-string: sunrise.txt preference, not vanilla text
     })
 }
 /// Set (or with None remove) one preference, keeping the others.
@@ -28,7 +29,7 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     let text = std::fs::read_to_string(dir.join("sunrise.txt")).unwrap_or_default();
     let mut lines: Vec<String> = text
         .lines()
-        .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
+        .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key)) // java-string: sunrise.txt preference, not vanilla text
         .map(str::to_owned)
         .collect();
     if let Some(v) = value {
@@ -61,10 +62,6 @@ pub(crate) mod color {
     pub fn hover() -> u32 {
         hex(p().ink, 36)
     }
-    /// One-pixel rules between rows, slider tracks.
-    pub fn border() -> u32 {
-        hex(p().rule, 255)
-    }
     /// Text and selection (`ink`).
     pub fn text() -> u32 {
         hex(p().ink, 255)
@@ -92,6 +89,7 @@ pub(crate) fn sizes() -> &'static sunrise_client_render::menu_style::Sizes {
 pub(crate) fn small() -> f32 {
     sizes().caption
 }
+#[cfg(test)]
 pub(crate) fn body() -> f32 {
     sizes().label
 }
@@ -101,13 +99,6 @@ fn display() -> f32 {
 }
 fn micro() -> f32 {
     sizes().micro
-}
-/// Fields; plates (hover rows, selection).
-pub(crate) fn radius() -> f32 {
-    sizes().radius
-}
-pub(crate) fn radius_plate() -> f32 {
-    sizes().radius_plate
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,7 +181,7 @@ struct Cached {
 struct Cache {
     /// None: no fonts were given, and text draws nothing.
     fonts: Option<Fonts>,
-    entries: HashMap<Key, Cached>,
+    entries: FxHashMap<Key, Cached>, // LOOKUP
     shelf: (u32, u32, u32),
     pending: Vec<crate::font::Patch>,
     /// The atlas the entries were uploaded to (a new atlas starts over).
@@ -209,7 +200,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
         let id = atlas as *const HudAtlas as usize;
         let cache = c.get_or_insert_with(|| Cache {
             fonts: Fonts::load(),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             shelf: (0, 0, 0),
             pending: Vec::new(),
             atlas: id,
@@ -377,7 +368,7 @@ impl<'a> Ui<'a> {
     pub fn new(atlas: &'a HudAtlas, batch: &'a mut HudBatch, cursor: (f32, f32)) -> Self {
         let scale = batch.scale;
         let (pw, ph) = (batch.width * scale, batch.height * scale);
-        let density = (pw / 1040.0).min(ph / 700.0).clamp(1.0, 4.0);
+        let density = Self::density_of([pw, ph]);
         Self {
             atlas,
             w: pw / density,
@@ -388,12 +379,18 @@ impl<'a> Ui<'a> {
             batch,
         }
     }
+    pub(crate) fn density_of([width, height]: [f32; 2]) -> f32 {
+        (width / 1040.0).min(height / 700.0).clamp(1.0, 4.0)
+    }
+
+    pub(crate) fn take_patches(atlas: &HudAtlas) -> impl Iterator<Item = crate::font::Patch> {
+        let pending = with_cache(atlas, |c| std::mem::take(&mut c.pending));
+        pending.into_iter().chain(atlas.font.take_patches())
+    }
+
     /// Move rasterized glyphs into the batch's atlas uploads (real frames only).
     pub fn finish(self) {
-        let pending = with_cache(self.atlas, |c| std::mem::take(&mut c.pending));
-        self.batch.patches.extend(pending);
-        // Pack glyphs `layout` borrowed from the resource pack's font.
-        self.batch.patches.extend(self.atlas.font.take_patches());
+        self.batch.patches.extend(Self::take_patches(self.atlas));
     }
 
     // ---- geometry, snapped to physical pixels ----
@@ -471,28 +468,6 @@ impl<'a> Ui<'a> {
         self.raw_fill(x0, y0 + r, x0 + r, y1 - r, color);
         self.raw_fill(x1 - r, y0 + r, x1, y1 - r, color);
         self.corners(x0, y0, x1, y1, r, false, color);
-    }
-    /// A 1px rounded border.
-    pub(crate) fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
-        if color >> 24 == 0 {
-            return;
-        }
-        let (x0, y0, x1, y1) = (
-            self.px_x(x),
-            self.px_y(y),
-            self.px_x(x + w),
-            self.px_y(y + h),
-        );
-        let r = (radius * self.density)
-            .round()
-            .min(((x1 - x0) / 2.0).floor())
-            .min(((y1 - y0) / 2.0).floor())
-            .max(0.0);
-        self.raw_fill(x0 + r, y0, x1 - r, y0 + 1.0, color);
-        self.raw_fill(x0 + r, y1 - 1.0, x1 - r, y1, color);
-        self.raw_fill(x0, y0 + r, x0 + 1.0, y1 - r, color);
-        self.raw_fill(x1 - 1.0, y0 + r, x1, y1 - r, color);
-        self.corners(x0, y0, x1, y1, r, true, color);
     }
 
     // ---- text ----
@@ -597,17 +572,28 @@ impl<'a> Ui<'a> {
     }
     /// The advance of `text` in dp.
     pub(crate) fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
-        let px = (size * self.density * 4.0).round() / 4.0;
+        Self::measure_at(self.atlas, self.scale, self.density, face, size, text)
+    }
+
+    pub(crate) fn measure_at(
+        atlas: &HudAtlas,
+        scale: f32,
+        density: f32,
+        face: Face,
+        size: f32,
+        text: &str,
+    ) -> f32 {
+        let px = (size * density * 4.0).round() / 4.0;
         Self::layout(
-            self.atlas,
-            self.scale,
-            self.density,
+            atlas,
+            scale,
+            density,
             None,
             face,
             px,
             text,
             |_, _, _, _, _| {},
-        ) / self.density
+        ) / density
     }
     /// Draw a line of text in a `line`-tall box whose top is `y` (the
     /// launcher's line heights: about 1.45 × size for the interface);
@@ -682,14 +668,7 @@ const BOOT_LOG: u32 = color::hex(0x9BA1A6, 255);
 pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
-    batch.fill(
-        atlas,
-        0.0,
-        0.0,
-        batch.width,
-        batch.height,
-        color::hex(0x000000, 255),
-    );
+    batch.fill_target(atlas, color::hex(0x000000, 255));
     wordmark(atlas, batch);
     draw_boot_log(atlas, batch, logs);
 }

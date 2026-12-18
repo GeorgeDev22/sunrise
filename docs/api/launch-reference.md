@@ -1,4 +1,4 @@
-<!-- Generated from crates/sunrise-client/src/game/runtime/launch_api.rs; a test fails when this file is out of date. Update it with: SUNRISE_WRITE_DOCS=1 cargo test -p sunrise-client --lib launch_api -->
+<!-- Generated from crates/sunrise-gameplay-common/src/game/runtime/launch_api.rs; a test fails when this file is out of date. Update it with: SUNRISE_WRITE_DOCS=1 cargo test -p sunrise-gameplay-common --lib launch_api -->
 # Launch API reference
 
 What `sunrise-client` promises a launcher that starts it, Launch API 0.1.1. The guide: [launch.md](launch.md); stability and versions: [stability.md](stability.md).
@@ -10,7 +10,7 @@ Any other option is refused with exit code 2, so ask `--launch-api` before passi
 | Option | What it does |
 | --- | --- |
 | `--developer-single-player` | Restricts this run to account-free single-player: no session loading, external connections or LAN hosting. Not a sandbox for native mods. |
-| `--resources DIR` | The prepared resources (sunrise-prepare's output). Default: `resources` beside the executable, else `.local/sunrise-client/26.3`. |
+| `--resources DIR` | The prepared resources (sunrise-prepare's output). Default: `resources` beside the executable, else `.local/sunrise-client/<version>`. |
 | `--game-dir DIR` | The game folder: `saves/`, `options.txt`, `resourcepacks/`, `sunrise-mods/`, `screenshots/`. Created when missing. Default: the working directory. `--gameDir` is the same. |
 | `--home DIR` | Logs (`logs/latest.log`) and crash reports (`crash-reports/`). Default: `SUNRISE_HOME`, else `sunrise` in the platform data folder. |
 | `--player-dir DIR` | One player's own files, for several games playing in one game folder at the same time: `options.txt` and the settings beside it, `logs/`, `crash-reports/`, `sunrise-player.txt`, `servers.dat`, `hotbar.nbt`, `screenshots/`. Saves, packs, mods and their config, the chat's command history and Play with Friends' relay settings stay in the game folder. A relative path is taken from the folder the game starts in. Created when missing. Default: the game folder, and `--home` for logs. `sunrise-ctl logs` and the launcher read `--home`'s logs. |
@@ -56,12 +56,6 @@ Prints one JSON object on stdout and exits 0. `sunrise` is the build's version; 
         97,
         1
       ]
-    },
-    "shader": {
-      "api": [
-        "0.1"
-      ],
-      "schema": 1
     }
   },
   "crash_report_line": "Sunrise: crash report saved to ",
@@ -131,7 +125,7 @@ Prints one JSON object on stdout and exits 0. `sunrise` is the build's version; 
 }
 ```
 
-`content` is what this build loads ([content.md](content.md)), so a launcher offers only what works on it: content mods of the manifest `api` lines in `mod.api`; native mods built for this exact game build (`native_mod.exact_build`), which need the game rebuilt (`rebuild`); shader packs of `shader.schema` and the lines in `shader.api` (a newer line is read, not drawn); resource and data packs of `format` (`[major, minor]`; others still load, marked too old or too new as vanilla marks them); modpacks of `modpack.format`; the mod index of `index.schema`.
+`content` is what this build loads ([content.md](content.md)), so a launcher offers only what works on it: content mods of the manifest `api` lines in `mod.api`; native mods built for this exact game build (`native_mod.exact_build`), which need the game rebuilt (`rebuild`); resource and data packs of `format` (`[major, minor]`; others still load, marked too old or too new as vanilla marks them); modpacks of `modpack.format`; the mod index of `index.schema`.
 
 ## Exit codes
 

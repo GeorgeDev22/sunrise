@@ -25,13 +25,11 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-try:
-    from . import lab, lra_schem, parity_shard, test_rust_parity as base
-except ImportError:
-    import lab
-    import lra_schem
-    import parity_shard
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, lra_schem, parity_shard, test_rust_parity as base
 
 ARCHIVE = 'mattbatwings/Logical-Redstone-Archive'
 COMMIT = 'da4dd515559458140f78a555600e7e4607ac6b8c'
@@ -256,8 +254,8 @@ def main():
         case['time'] = next((int(n[5:]) for n in notes if n.startswith('time ')), 0)
         case['analog'] = [[*map(int, a.split(' ')[0].split(',')), int(a.split(' ')[1])] for a in vanilla.get(case['code'], ([], [], []))[1]]
     (work / 'rust-cases.jsonl').write_text(''.join(json.dumps(c, separators=(',', ':')) + '\n' for c in cases))
-    run(['cargo', 'build', '--release', '-p', 'sunrise-world', '--example', 'world_probe'], args.full)
-    probe = lab.cargo_target() / 'release/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe'], args.full)
+    probe = lab.cargo_target() / 'fast/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
     run([str(probe), 'redstone_catalog_fixture', str(resources), str(work / 'rust-cases.jsonl'), str(work / 'rust.txt')], args.full)
     rust = split((work / 'rust.txt').read_text())
     status.update({e['code']: e['status'] for e in entries})

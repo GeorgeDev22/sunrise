@@ -35,6 +35,7 @@ mod tests {
         let overlay = PackOverlay {
             files: &files,
             conditions: &conditions,
+            ..PackOverlay::default()
         };
         let mut out = HashMap::new();
         overlay_map(&overlay, kind, &mut out);
@@ -105,6 +106,7 @@ mod tests {
             &PackOverlay {
                 files: &files,
                 conditions: &conditions,
+                ..PackOverlay::default()
             },
             "loot_table",
             &mut out,
@@ -112,8 +114,9 @@ mod tests {
         assert!(out.is_empty());
         let error = conditions.check_errors().unwrap_err();
         assert!(
-            error
-                .contains("data/demo/loot_table/file.json: unknown load conditions [unknown:pool]"),
+            error.contains(
+                "data/demo/loot_table/file.json#1: unknown load conditions [unknown:pool]"
+            ),
             "{error}"
         );
     }
@@ -130,6 +133,7 @@ mod tests {
             let overlay = PackOverlay {
                 files: &files,
                 conditions: &conditions,
+                ..PackOverlay::default()
             };
             let mut out = HashMap::new();
             overlay_map(&overlay, kind, &mut out);

@@ -4,7 +4,7 @@
 //! usage text and the vanilla error messages. Argument types live in
 //! [`args`]; the vanilla command tree in [`vanilla`].
 #![forbid(unsafe_code)]
-pub use sunrise_client_core::suggestion::{Range, Suggestion};
+pub use sunrise_game_data::suggestion::{Range, Suggestion};
 pub mod args;
 pub mod block;
 pub mod codec;
@@ -24,11 +24,21 @@ pub mod vanilla;
 mod vanilla_order;
 
 pub use args::{
-    Arg, ArgType, CustomArgument, CustomArgumentKind, CustomCompletionAction, CustomSuggestion,
+    Arg, ArgType, CustomArgument, CustomArgumentKind, CustomCompletionAction,
     MAX_PROVIDER_SUGGESTIONS, MAX_SUGGESTION_TEXT, MAX_SUGGESTION_TOOLTIP, ParsedArgument,
-    Registries, modify_custom_completions,
+    Registries, RegistryId, modify_custom_completions,
 };
-use sunrise_client_core::text::Text;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use sunrise_core::{java_hash_map::JavaKey, java_hash_set::JavaHashSet, java_string::utf16_len};
+use sunrise_game_data::text::Text;
+
+/// Brigadier `StringReader.isAllowedInUnquotedString` on an ASCII byte.
+pub fn is_unquoted(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+')
+}
 
 /// The command id of a mod's command (`Dispatcher::with_mod_commands`).
 pub const MOD_COMMAND: &str = "mod";
@@ -227,7 +237,7 @@ impl<'a> Reader<'a> {
         c.is_ascii_digit() || c == '.' || c == '-'
     }
     pub fn is_allowed_in_unquoted(c: char) -> bool {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
+        c.is_ascii() && is_unquoted(c as u8)
     }
     fn read_number_text(&mut self) -> &'a str {
         let start = self.cursor;
@@ -261,6 +271,9 @@ impl<'a> Reader<'a> {
     }
     pub fn read_int(&mut self) -> CmdResult<i32> {
         self.number("int")
+    }
+    pub fn read_long(&mut self) -> CmdResult<i64> {
+        self.number("long")
     }
     pub fn read_double(&mut self) -> CmdResult<f64> {
         self.number("double")
@@ -416,6 +429,21 @@ pub struct ParsedArg {
     pub value: Arg,
     pub range: Range,
 }
+/// Identifies an executor registration within one authoritative command tree.
+// no wire: the incarnation and slot identify code in this process only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutorKey {
+    incarnation: u64,
+    slot: usize,
+}
+
+impl ExecutorKey {
+    /// The registration slot, usable only while the dispatcher owns this key.
+    pub fn slot(self) -> usize {
+        self.slot
+    }
+}
+
 /// CommandContextBuilder: the nodes and arguments parsed so far.
 #[derive(Clone, Debug)]
 pub struct Context {
@@ -423,6 +451,8 @@ pub struct Context {
     pub nodes: Vec<(usize, Range)>,
     pub args: Vec<ParsedArg>,
     pub command: Option<&'static str>,
+    /// The authorized executable node's process-local registration, if any.
+    pub executor: Option<ExecutorKey>,
     pub range: Range,
     pub child: Option<Box<Context>>,
     /// Literal words parsed so far (mode keywords such as `masked`).
@@ -435,6 +465,7 @@ impl Context {
             nodes: Vec::new(),
             args: Vec::new(),
             command: None,
+            executor: None,
             range: (start, start),
             child: None,
             literals: Vec::new(),
@@ -683,16 +714,70 @@ fn compare_suggestions(a: &Suggestion, b: &Suggestion) -> std::cmp::Ordering {
         _ => compare_ignore_case(&a.text, &b.text),
     }
 }
-/// Suggestions.create: merged, expanded to a common range and sorted case-insensitively.
+
+/// Whether a suggestion's text and literal NBT tooltip fit the completion packet.
+pub fn suggestion_fits_packet(suggestion: &Suggestion) -> bool {
+    suggestion.text.encode_utf16().count() <= MAX_SUGGESTION_TEXT
+        && suggestion.tooltip.as_deref().is_none_or(|tooltip| {
+            tooltip
+                .encode_utf16()
+                .map(sunrise_core::modified_utf8::unit_len)
+                .sum::<usize>()
+                <= MAX_SUGGESTION_TOOLTIP
+        })
+}
+
+/// A suggestion keyed as `Suggestions.create`'s `HashSet` keys it; tie-break order of treeified bins is not modelled.
+#[derive(PartialEq, Eq)]
+struct SuggestionKey {
+    suggestion: Suggestion,
+    hash: i32,
+}
+impl JavaKey for SuggestionKey {
+    fn java_hash(&self) -> i32 {
+        self.hash
+    }
+    fn tie_break(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Less
+    }
+}
+/// `Objects.hash(values)`.
+fn objects_hash(values: &[i32]) -> i32 {
+    values
+        .iter()
+        .fold(1i32, |hash, &v| hash.wrapping_mul(31).wrapping_add(v))
+}
+/// `MutableComponent.hashCode` of `Component.literal(text)`: contents, empty style, no siblings.
+fn literal_component_hash(text: &str) -> i32 {
+    let contents = sunrise_core::java_string::hash_code(&text.encode_utf16().collect::<Vec<_>>());
+    let empty_style = objects_hash(&[0; 11]);
+    objects_hash(&[contents, empty_style])
+        .wrapping_mul(31)
+        .wrapping_add(1)
+}
+/// `Suggestion.hashCode` (`Objects.hash(range, text, tooltip)`, an `IntegerSuggestion` adding its value) over UTF-16 range indices.
+fn suggestion_hash(input: &str, s: &Suggestion) -> i32 {
+    let index = |offset: usize| {
+        let units = input.get(..offset).map_or(offset, utf16_len);
+        i32::try_from(units).unwrap_or(i32::MAX)
+    };
+    let range = objects_hash(&[index(s.range.0), index(s.range.1)]);
+    let text = sunrise_core::java_string::hash_code(&s.text.encode_utf16().collect::<Vec<_>>());
+    let tooltip = s.tooltip.as_deref().map_or(0, literal_component_hash);
+    let hash = objects_hash(&[range, text, tooltip]);
+    s.int_value
+        .map_or(hash, |value| objects_hash(&[hash, value]))
+}
+
+/// Suggestions.create: merged, expanded to a common range, deduplicated through a Java `HashSet` and sorted case-insensitively.
 pub fn merge_suggestions(input: &str, list: Vec<Suggestion>) -> (Range, Vec<Suggestion>) {
     if list.is_empty() {
         return ((0, 0), Vec::new());
     }
     let start = list.iter().map(|s| s.range.0).min().unwrap_or(0);
     let end = list.iter().map(|s| s.range.1).max().unwrap_or(0);
-    let mut out: Vec<Suggestion> = Vec::new();
-    let mut seen: std::collections::HashSet<(String, Option<String>)> =
-        std::collections::HashSet::new();
+    // ORDER: Brigadier Suggestions.create `HashSet<Suggestion> texts`
+    let mut texts: JavaHashSet<SuggestionKey> = JavaHashSet::default();
     for s in list {
         // Suggestion.expand: pad the text with the input around it.
         let text = format!(
@@ -701,13 +786,6 @@ pub fn merge_suggestions(input: &str, list: Vec<Suggestion>) -> (Range, Vec<Sugg
             s.text,
             &input[s.range.1..end]
         );
-        // Padding grows the text past what the suggestion itself holds: a long prefix, and a
-        // suggestion starting later, expand to the whole merged range. Each one was within the
-        // packet's limit alone, so the expanded text is measured again and the ones that no
-        // longer fit are left out, keeping the others.
-        if text.encode_utf16().count() > MAX_SUGGESTION_TEXT {
-            continue;
-        }
         let expanded = Suggestion {
             range: (start, end),
             text,
@@ -718,14 +796,13 @@ pub fn merge_suggestions(input: &str, list: Vec<Suggestion>) -> (Range, Vec<Sugg
                 None
             },
         };
-        if seen.insert((expanded.text.clone(), expanded.tooltip.clone())) {
-            out.push(expanded);
-        }
+        let hash = suggestion_hash(input, &expanded);
+        texts.insert(SuggestionKey {
+            suggestion: expanded,
+            hash,
+        });
     }
-    if out.is_empty() {
-        // Every completion was too long to send: nothing to show, and no range to show it in.
-        return ((0, 0), out);
-    }
+    let mut out: Vec<Suggestion> = texts.iter().map(|key| key.suggestion.clone()).collect();
     let ints = out.iter().filter(|s| s.int_value.is_some()).count();
     if ints == 0 || ints == out.len() {
         out.sort_by(compare_suggestions);
@@ -763,7 +840,7 @@ impl Suggests {
                 for id in &reg.summonable {
                     if args::resource_matches(&contents, id) {
                         let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
-                        let name = sunrise_client_core::lang::get(&format!(
+                        let name = sunrise_game_data::lang::get(&format!(
                             "entity.{ns}.{}",
                             path.replace('/', ".")
                         ));
@@ -837,10 +914,17 @@ impl Suggests {
 /// command nesting.
 const MAX_PARSE_DEPTH: usize = 128;
 
+#[derive(Clone, Debug)]
+struct ExecutorBindings {
+    incarnation: u64,
+    slots: HashMap<usize, usize>,
+}
+
 /// The command tree (CommandDispatcher). Node 0 is the root.
 #[derive(Clone, Debug)]
 pub struct Dispatcher {
     pub nodes: Vec<Node>,
+    executors: Option<ExecutorBindings>,
 }
 impl Default for Dispatcher {
     fn default() -> Self {
@@ -862,7 +946,23 @@ impl Dispatcher {
                 suggests: None,
                 restricted: false,
             }],
+            executors: None,
         }
+    }
+    /// After building the server tree, install its node-to-registration table under a fresh
+    /// incarnation. Clones preserve the keys, but another installation invalidates them.
+    pub fn replace_executor_bindings(&mut self, slots: HashMap<usize, usize>) {
+        static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(0);
+        self.executors = (!slots.is_empty()).then(|| ExecutorBindings {
+            incarnation: NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed),
+            slots,
+        });
+    }
+    /// Check the incarnation before using a parsed key or its node IDs with this tree.
+    pub fn owns_executor(&self, key: ExecutorKey) -> bool {
+        self.executors
+            .as_ref()
+            .is_some_and(|bindings| bindings.incarnation == key.incarnation)
     }
     /// This tree as a player without elevated permissions has it
     /// (ClientPacketListener.restrictedSuggestionsProvider): no restricted node.
@@ -872,6 +972,38 @@ impl Dispatcher {
             node.children.retain(|&child| !self.nodes[child].restricted);
         }
         tree
+    }
+    /// Clone this tree for a display merge (`ClientCommandHandler.copy`): direct paths start
+    /// at root `0` and may gain client-only children, while every server redirect targets an
+    /// unmerged copy of the original tree so aliases and root redirects never expose
+    /// client-only branches.
+    pub fn clone_with_unmerged_redirects(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.nodes.iter().any(|node| node.redirect.is_some()) {
+            return copy;
+        }
+        let offset = copy.nodes.len();
+        let unmerged: Vec<Node> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let mut node = node.clone();
+                for child in &mut node.children {
+                    *child += offset;
+                }
+                if let Some(target) = &mut node.redirect {
+                    *target += offset;
+                }
+                node
+            })
+            .collect();
+        for node in &mut copy.nodes {
+            if let Some(target) = &mut node.redirect {
+                *target += offset;
+            }
+        }
+        copy.nodes.extend(unmerged);
+        copy
     }
     fn add(&mut self, parent: usize, kind: NodeKind) -> usize {
         let name = match &kind {
@@ -1120,6 +1252,16 @@ impl Dispatcher {
             context.command = self.nodes[child]
                 .command
                 .filter(|_| self.nodes[child].execution_permission <= level);
+            context.executor = None;
+            if context.command.is_some()
+                && let Some(bindings) = &self.executors
+                && let Some(&slot) = bindings.slots.get(&child)
+            {
+                context.executor = Some(ExecutorKey {
+                    incarnation: bindings.incarnation,
+                    slot,
+                });
+            }
             let redirect = self.nodes[child].redirect;
             if reader.can_read_n(if redirect.is_none() { 2 } else { 1 }) {
                 reader.skip();
@@ -1184,13 +1326,18 @@ impl Dispatcher {
     }
     /// CommandDispatcher.getCompletionSuggestions at `cursor`: brigadier
     /// lists every child, whatever its requirement.
+    /// Entries that cannot fit a completion packet are omitted.
     pub fn suggestions(
         &self,
         parse: &ParseResults,
         cursor: usize,
         reg: &Registries,
     ) -> (Range, Vec<Suggestion>) {
-        let (range, list, _, _) = self.suggestions_within(parse, cursor, reg, u8::MAX);
+        let (range, list, _) = self.suggestions_within(parse, cursor, reg, u8::MAX, true);
+        // CommandDispatcher.getCompletionSuggestions: a merged empty list is
+        // `Suggestions.empty()` — `StringRange.at(0)`. The token range the chat
+        // merge needs is only kept by the `client_suggestions` entries.
+        let range = if list.is_empty() { (0, 0) } else { range };
         (range, list)
     }
     /// The suggestions the player's chat shows: the client's tree only holds
@@ -1201,7 +1348,7 @@ impl Dispatcher {
         cursor: usize,
         reg: &Registries,
     ) -> (Range, Vec<Suggestion>) {
-        let (range, list, _, _) = self.suggestions_within(parse, cursor, reg, reg.permission);
+        let (range, list, _) = self.suggestions_within(parse, cursor, reg, reg.permission, false);
         (range, list)
     }
     /// [`Self::client_suggestions`], and whether a node at the cursor asks
@@ -1213,21 +1360,7 @@ impl Dispatcher {
         cursor: usize,
         reg: &Registries,
     ) -> (Range, Vec<Suggestion>, bool) {
-        let (range, list, ask, _) = self.suggestions_within(parse, cursor, reg, reg.permission);
-        (range, list, ask)
-    }
-    /// [`Self::client_suggestions`], and whether an argument at the cursor answers from a
-    /// suggestion provider its type declares: that answer is the argument's own, so no
-    /// completion listener may add to, replace or erase it (`tab_complete` is asked for
-    /// ordinary completions only).
-    pub fn client_suggestions_owned(
-        &self,
-        parse: &ParseResults,
-        cursor: usize,
-        reg: &Registries,
-    ) -> (Range, Vec<Suggestion>, bool) {
-        let (range, list, _, owned) = self.suggestions_within(parse, cursor, reg, reg.permission);
-        (range, list, owned)
+        self.suggestions_within(parse, cursor, reg, reg.permission, false)
     }
     fn suggestions_within(
         &self,
@@ -1235,13 +1368,13 @@ impl Dispatcher {
         cursor: usize,
         reg: &Registries,
         permission: u8,
-    ) -> (Range, Vec<Suggestion>, bool, bool) {
+        enforce_packet_limits: bool,
+    ) -> (Range, Vec<Suggestion>, bool) {
         let (parent, start, context) = parse.context.suggestion_context(cursor);
         let start = start.min(cursor);
         let truncated = &parse.input[..cursor.min(parse.input.len())];
         let mut all = Vec::new();
         let mut ask = false;
-        let mut owned = false;
         for &child in &self.nodes[parent].children {
             if self.nodes[child].permission > permission {
                 continue;
@@ -1254,20 +1387,22 @@ impl Dispatcher {
                         builder.suggest(l.clone());
                     }
                 }
-                NodeKind::Argument { ty, name } => {
-                    // A type that declares a provider answers for its argument: that answer is the
-                    // argument's own, and nothing else may add to it.
-                    owned |= matches!(ty, ArgType::Custom(custom) if custom.declares_provider());
-                    match &self.nodes[child].suggests {
-                        Some(provider) => provider.suggest(&mut builder, reg, &parse.context),
-                        None => ty.suggest(&mut builder, reg, context, name),
-                    }
-                }
+                NodeKind::Argument { ty, name } => match &self.nodes[child].suggests {
+                    Some(provider) => provider.suggest(&mut builder, reg, &parse.context),
+                    None => ty.suggest(&mut builder, reg, context, name),
+                },
                 NodeKind::Root => {}
             }
             all.extend(builder.out);
         }
-        let (range, list) = merge_suggestions(truncated, all);
+        if enforce_packet_limits {
+            all.retain(suggestion_fits_packet);
+        }
+        let (range, mut list) = merge_suggestions(truncated, all);
+        if enforce_packet_limits {
+            // Expanding to the shared replacement range can take text over the packet limit.
+            list.retain(suggestion_fits_packet);
+        }
         // The reply's range is the builder's, covering the token being typed, even when nothing
         // is suggested locally: a node that asks the server (`ask_server`, and the mods' own
         // `tab_complete` answers for the free `id`) brings its completions with the server's
@@ -1278,7 +1413,7 @@ impl Dispatcher {
         } else {
             range
         };
-        (range, list, ask, owned)
+        (range, list, ask)
     }
     fn smart_usage_of(&self, node: usize, optional: bool, deep: bool, level: u8) -> Option<String> {
         let n = &self.nodes[node];
@@ -1298,7 +1433,7 @@ impl Dispatcher {
         };
         if !deep {
             if let Some(r) = n.redirect {
-                let target = if r == 0 {
+                let target = if matches!(self.nodes[r].kind, NodeKind::Root) {
                     "...".to_owned()
                 } else {
                     format!("-> {}", self.nodes[r].usage_text())
@@ -1359,6 +1494,34 @@ impl Dispatcher {
                     .map(|u| (c, u))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod suggestion_order {
+    use super::*;
+
+    // Expected order printed by Brigadier 1.3.11 `Suggestions.create` over the same list.
+    #[test]
+    fn case_ties_follow_the_java_hash_set() {
+        let list = [
+            "foo", "Foo", "FOO", "fOo", "bar", "Bar", "BAR", "zed", "Zed", "alpha", "Alpha",
+        ]
+        .map(|text| Suggestion {
+            range: (2, 2),
+            text: text.into(),
+            tooltip: None,
+            int_value: None,
+        })
+        .to_vec();
+        let (_, merged) = merge_suggestions("x ", list);
+        let texts: Vec<&str> = merged.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Alpha", "alpha", "bar", "Bar", "BAR", "foo", "fOo", "Foo", "FOO", "Zed", "zed"
+            ]
+        );
     }
 }
 

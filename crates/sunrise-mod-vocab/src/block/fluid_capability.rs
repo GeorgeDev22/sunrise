@@ -1,11 +1,14 @@
 //! The fluid capability (arismoko/horizon#41 §7): [`FLUIDS`], as NeoForge 26.3's
 //! `Capabilities.Fluid.BLOCK`, a [`ResourceHandler`] of [`FluidResource`]s as
 //! [`ITEMS`](crate::ITEMS) is of items. Amounts are millibuckets: a bucket is 1000.
+use super::block_states::HostBlockStates;
+use super::item_place::ItemCapabilityDefault;
 use crate::__private::ingredient_parser::WalkedIngredient;
 use crate::Components;
 use crate::{
-    BlockSide, CapabilityKey, DataLoadContext, FluidIdentity, FluidKey, ItemCapabilityKey,
-    ItemPlace, ItemResource, ItemStack, ResourceHandler, ServerHost, Transaction,
+    BlockSide, CapabilityKey, DataLoadContext, FluidIdentity, FluidKey, Host, ItemCapabilityKey,
+    ItemPlace, ItemResource, ItemStack, Overanswered, ResourceHandler, ServerHost,
+    TransactionContext, TransactionError,
 };
 use std::{fmt, marker::PhantomData};
 
@@ -62,7 +65,15 @@ impl FluidStack {
 
 /// A fluid and its components, without an amount, as NeoForge's `FluidResource`: what a tank
 /// holds. An empty tank holds none.
-// no wire: decoding calls FluidResource::of to normalize the incoming fluid amount to one; a structural derive would preserve a non-unit wire amount.
+///
+/// This is a process-local fluid transfer identity: convert to [`FluidStack`] for `Wire`
+/// schemas.
+///
+/// ```compile_fail,E0277
+/// fn requires_wire<T: mod_api::wire::Wire>() {}
+/// requires_wire::<mod_api::FluidResource>();
+/// ```
+// no wire: process-local fluid transfer identity; convert to FluidStack at Wire boundaries.
 #[derive(Clone)]
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct FluidResource(pub(crate) FluidStack);
@@ -100,9 +111,17 @@ impl fmt::Debug for FluidResource {
 }
 
 /// Why a fluid ingredient could not be parsed.
+///
+/// This is a local JSON parse refusal returned by [`FluidIngredient::from_json`], not a `Wire`
+/// type.
+///
+/// ```compile_fail,E0277
+/// fn requires_wire<T: mod_api::wire::Wire>() {}
+/// requires_wire::<mod_api::FluidIngredientError>();
+/// ```
+// no wire: local JSON parse refusal returned by FluidIngredient::from_json.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[derive(sunrise_mod_api_macros::Wire)]
 pub enum FluidIngredientError {
     /// Invalid or unsupported ingredient shape.
     Invalid,
@@ -112,7 +131,7 @@ pub enum FluidIngredientError {
 
 /// A set of accepted fluids, as NeoForge's `FluidIngredient`: a fluid
 /// (`minecraft:water`), a `#tag`, a list of them, or the three shapes with
-/// their children, parsed from a recipe's JSON by the same walk an item
+/// their children (typed by `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type`), parsed from a recipe's JSON by the same walk an item
 /// [`Ingredient`](crate::Ingredient) parses its own with, over the fluid
 /// tags the load's [`DataLoadContext`] holds. A kind outside the standard
 /// shapes fails the parse: fluids have no custom ingredient hook.
@@ -124,47 +143,54 @@ pub struct FluidIngredient {
     fluids: Vec<FluidKey>,
 }
 
+fn canonical_fluid_id(id: &str) -> std::borrow::Cow<'_, str> {
+    if id.contains(':') {
+        std::borrow::Cow::Borrowed(id)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{id}"))
+    }
+}
+
 impl FluidIngredient {
-    /// Parse a fluid, tag, list or standard shape against this load's fluid registry.
-    /// Invalid shapes or unknown names return a typed error; a list holding an entry
-    /// that isn't a fluid name or `#tag` is `Invalid`, never shortened.
-    pub fn from_json(
+    fn parse_with(
         v: &serde_json::Value,
-        context: &dyn DataLoadContext,
+        tag_members: &dyn Fn(&str) -> Option<Vec<String>>,
+        fluid_key: &dyn Fn(&str) -> Option<FluidKey>,
+        allow_empty_tags: bool,
     ) -> Result<Self, FluidIngredientError> {
-        let mut tags = std::collections::HashMap::new();
-        if let Some(list) = context.fluid_tags() {
-            tags.reserve(list.len());
-            for (tag, fluids) in list.iter() {
-                tags.insert(tag.clone(), fluids.iter().cloned().collect());
-            }
-        }
         // A custom kind is the item ingredient's hook; a fluid one fails
         // the file, as a kind outside these does.
         let keys = std::cell::RefCell::new(std::collections::HashMap::new());
         let unknown = std::cell::RefCell::new(None);
-        let source =
-            WalkedIngredient::walk_resolved(v, &tags, &|_| None, &|_| None, &|_| None, &|id| {
-                let Some(key) = context.fluid_key(id) else {
+        let source = WalkedIngredient::<()>::walk_resolved_tags(
+            v,
+            &|tag| {
+                let canonical = canonical_fluid_id(tag);
+                tag_members(canonical.as_ref())
+            },
+            &|id| {
+                let Some(key) = fluid_key(id) else {
                     *unknown.borrow_mut() = Some(id.to_owned());
                     return None;
                 };
-                let canonical = if id.contains(':') {
-                    id.to_owned()
-                } else {
-                    format!("minecraft:{id}")
-                };
+                let canonical = canonical_fluid_id(id).into_owned();
                 keys.borrow_mut().insert(canonical.clone(), key);
                 Some(canonical)
-            });
-        fn nonempty_tree(source: &WalkedIngredient) -> bool {
+            },
+        );
+        fn nonempty_tree(source: &WalkedIngredient<()>) -> bool {
             !source.order.is_empty()
                 && source
                     .children
                     .as_ref()
                     .is_none_or(|(_, children)| children.iter().all(nonempty_tree))
         }
-        let source = source.filter(nonempty_tree).ok_or_else(|| {
+        let source = if allow_empty_tags {
+            source
+        } else {
+            source.filter(nonempty_tree)
+        }
+        .ok_or_else(|| {
             unknown.into_inner().map_or(
                 FluidIngredientError::Invalid,
                 FluidIngredientError::UnknownFluid,
@@ -173,6 +199,24 @@ impl FluidIngredient {
         let keys = keys.into_inner();
         let fluids = source.order.iter().map(|id| keys[id]).collect();
         Ok(Self { fluids })
+    }
+    /// Parse a fluid (including the `minecraft:empty` sentinel), `#tag`, list, or `neoforge:compound`/`intersection`/`difference` shape typed by `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type` (no `neoforge:components` or custom kinds) against this load's fluid registry; non-string list entries return `Invalid`.
+    pub fn from_json(
+        v: &serde_json::Value,
+        context: &dyn DataLoadContext,
+    ) -> Result<Self, FluidIngredientError> {
+        let fluid_tags = context.fluid_tags();
+        Self::parse_with(
+            v,
+            &|tag| {
+                fluid_tags?
+                    .iter()
+                    .find(|(name, _)| name == tag)
+                    .map(|(_, fluids)| fluids.to_vec())
+            },
+            &|id| context.fluid_key(id),
+            false,
+        )
     }
     /// `FluidIngredient.test`: the stack's fluid among the ones the source
     /// named — and for a shape, each child its own way (any for
@@ -206,18 +250,50 @@ pub struct SizedFluidIngredient {
 }
 
 impl SizedFluidIngredient {
-    /// The sized ingredient of `v`, from its JSON form:
-    /// `{"ingredient": <fluid ingredient>, "amount": n}` — `amount`
-    /// defaults to a bucket (1000 mB) and must be positive.
-    pub fn from_json(v: &serde_json::Value, context: &dyn DataLoadContext) -> Option<Self> {
+    fn parse_with(
+        v: &serde_json::Value,
+        tag_members: &dyn Fn(&str) -> Option<Vec<String>>,
+        fluid_key: &dyn Fn(&str) -> Option<FluidKey>,
+        allow_empty_tags: bool,
+    ) -> Option<Self> {
         let o = v.as_object()?;
-        let ingredient = FluidIngredient::from_json(o.get("ingredient")?, context).ok()?;
+        let ingredient = FluidIngredient::parse_with(
+            o.get("ingredient")?,
+            tag_members,
+            fluid_key,
+            allow_empty_tags,
+        )
+        .ok()?;
         // `ExtraCodecs.POSITIVE_INT` with the bucket default.
         let amount = match o.get("amount") {
             Some(a) => u32::try_from(a.as_u64()?).ok().filter(|n| *n > 0)?,
             None => BUCKET_VOLUME,
         };
         Some(Self { ingredient, amount })
+    }
+    /// Parse `{"ingredient": <fluid ingredient>, "amount": n}` with a positive `u32` millibucket `amount` (defaults to 1000 mB) against this load's fluid registry; typed shapes accept `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type`.
+    pub fn from_json(v: &serde_json::Value, context: &dyn DataLoadContext) -> Option<Self> {
+        let fluid_tags = context.fluid_tags();
+        Self::parse_with(
+            v,
+            &|tag| {
+                fluid_tags?
+                    .iter()
+                    .find(|(name, _)| name == tag)
+                    .map(|(_, fluids)| fluids.to_vec())
+            },
+            &|id| context.fluid_key(id),
+            false,
+        )
+    }
+    pub(crate) fn parse_runtime_json(
+        json: &str,
+        tag_members: &dyn Fn(&str) -> Option<Vec<String>>,
+        fluid_key: &dyn Fn(&str) -> Option<FluidKey>,
+    ) -> Result<Option<Self>, crate::RecipeJsonError> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| crate::RecipeJsonError::InvalidJson)?;
+        Ok(Self::parse_with(&value, tag_members, fluid_key, true))
     }
     /// `SizedFluidIngredient.test`: the stack matches the ingredient and
     /// carries at least `amount` of it.
@@ -236,11 +312,11 @@ impl SizedFluidIngredient {
 /// cauldron has no content and no answer.
 pub const FLUIDS: CapabilityKey<dyn ResourceHandler<FluidResource>> = CapabilityKey {
     name: "sunrise:fluids",
-    default: Some(|host, at| {
+    default: Some(crate::BlockCapabilityDefault::Server(|host, at| {
         crate::backend_of(host)
             .and_then(|backend| backend.fluid_tank_count(at))
             .map(|_| Box::new(GameFluids(at)) as Box<dyn ResourceHandler<FluidResource>>)
-    }),
+    })),
     handler: PhantomData,
 };
 
@@ -261,65 +337,78 @@ impl ResourceHandler<FluidResource> for GameFluids {
             .and_then(|backend| backend.fluid_tank(self.0, index))
             .map_or(0, |held| held.amount)
     }
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: &FluidResource) -> u32 {
+    fn capacity(
+        &self,
+        host: &mut dyn ServerHost,
+        index: usize,
+        resource: Option<&FluidResource>,
+    ) -> u32 {
         crate::backend_of(host).map_or(0, |backend| {
-            backend.fluid_tank_capacity(self.0, index, &resource.to_stack(1))
+            backend.fluid_tank_capacity(self.0, index, resource.map(|r| r.to_stack(1)).as_ref())
         })
     }
-    fn insert(
+    fn insert_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &FluidResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let Some(backend) = crate::backend_mut_of(host) else {
-            return 0;
+            return Ok(0);
         };
         let rest = backend.fluid_tank_insert(self.0, index, resource.to_stack(amount), tx);
-        amount - rest.map_or(0, |rest| rest.amount.min(amount))
+        Ok(amount - rest.map_or(0, |rest| rest.amount.min(amount)))
     }
-    fn extract(
+    fn extract_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &FluidResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let held = crate::backend_of(host).and_then(|backend| backend.fluid_tank(self.0, index));
         if !held.is_some_and(|held| resource.matches(&held)) {
-            return 0;
+            return Ok(0);
         }
-        crate::backend_mut_of(host)
+        Ok(crate::backend_mut_of(host)
             .and_then(|backend| backend.fluid_tank_extract(self.0, index, amount, tx))
-            .map_or(0, |out| out.amount.min(amount))
+            .map_or(0, |out| out.amount.min(amount)))
     }
 }
 
 /// Fluid held by an item, as NeoForge 26.3's `Capabilities.Fluid.ITEM`: a handler for the item at
 /// one place, whose changes rewrite the item there with an [`exchange`](ItemPlace::exchange) of
 /// one, so from a stack of more than one the changed item splits off. The game answers it for
-/// vanilla's buckets (NeoForge's `BucketResourceHandler`): one tank of a bucket, filled and drained
-/// whole, an empty bucket taking plain water or lava.
+/// the buckets it registers (NeoForge's `BucketResourceHandler`), vanilla's and a mod world fluid's
+/// generated one: one tank of a bucket, filled and drained whole, holding what
+/// [`ItemKey::bucket_fluid`] answers, an empty bucket taking any plain fluid whose
+/// [`FluidKey::bucket`] names an item, and turning into it.
 pub const ITEM_FLUIDS: ItemCapabilityKey<dyn ResourceHandler<FluidResource>> = ItemCapabilityKey {
     name: "sunrise:item_fluids",
-    default: Some(|host, place, stack| {
-        let buckets = [
-            host.item_key(&BUCKET_IDS[0])?,
-            host.item_key(&BUCKET_IDS[1])?,
-            host.item_key(&BUCKET_IDS[2])?,
-        ];
-        if !buckets.contains(&stack.item()) {
-            return None;
-        }
-        Some(Box::new(GameBucket {
-            place: place.clone(),
-            water: host.fluid_key("minecraft:water")?,
-            lava: host.fluid_key("minecraft:lava")?,
-            buckets,
-        }) as Box<dyn ResourceHandler<FluidResource>>)
+    default: Some(ItemCapabilityDefault::Item {
+        covers: |host, item| {
+            crate::content::registry_keys::item_id(item).is_some_and(builtin_bucket)
+                || item.bucket_fluid(&host.block_states()).is_some()
+        },
+        provide: |host, place, item| {
+            let empty = host.item_key(&BUCKET_IDS[0])?;
+            if item != empty && item.bucket_fluid(&host.block_states()).is_none() {
+                return None;
+            }
+            Some(Box::new(GameBucket {
+                place: place.clone(),
+                empty,
+            }))
+        },
     }),
     handler: PhantomData,
 };
@@ -334,9 +423,12 @@ static BUCKET_IDS: std::sync::LazyLock<[crate::Identifier; 3]> = std::sync::Lazy
     .map(|id| crate::Identifier::parse_namespaced(id).expect("vanilla identifier"))
 });
 
-/// Type-only coverage uses the very identifiers resolved by the default bucket provider.
+/// Type-only coverage checks canonical vanilla bucket names directly without warming `BUCKET_IDS`.
 pub(crate) fn builtin_bucket(item: &str) -> bool {
-    crate::Identifier::parse_namespaced(item).is_some_and(|item| BUCKET_IDS.contains(&item))
+    matches!(
+        item,
+        "minecraft:bucket" | "minecraft:water_bucket" | "minecraft:lava_bucket"
+    )
 }
 
 /// A bucket holds this much, all or nothing.
@@ -345,43 +437,35 @@ const BUCKET: u32 = 1000;
 /// The game's own [`ITEM_FLUIDS`] for one bucket place.
 struct GameBucket {
     place: ItemPlace,
-    water: FluidKey,
-    lava: FluidKey,
-    buckets: [crate::ItemKey; 3],
+    /// `minecraft:bucket`.
+    empty: crate::ItemKey,
 }
 impl GameBucket {
     /// What the bucket here holds: none for an empty one, or where no bucket is now.
     fn held(&self, host: &mut dyn ServerHost) -> Option<FluidKey> {
-        let stack = self.place.stack(host)?;
-        if stack.item() == self.buckets[1] {
-            Some(self.water)
-        } else if stack.item() == self.buckets[2] {
-            Some(self.lava)
-        } else {
-            None
-        }
+        let item = self.place.with_stack(host, |stack| stack.item())?;
+        item.bucket_fluid(&host.block_states())
     }
-    /// The bucket holding `fluid`, plain water or lava; none for another fluid.
-    fn bucket_of(&self, fluid: &FluidResource) -> Option<crate::ItemKey> {
+    /// The bucket holding `fluid` (`Fluid.getBucket`); none for a fluid with components or
+    /// no bucket.
+    fn bucket_of(host: &dyn Host, fluid: &FluidResource) -> Option<crate::ItemKey> {
         if fluid.0.has_components() {
             return None;
         }
-        let key = fluid.fluid().key()?;
-        if key == self.water {
-            Some(self.buckets[1])
-        } else if key == self.lava {
-            Some(self.buckets[2])
-        } else {
-            None
-        }
+        fluid.fluid().key()?.bucket(&host.block_states())
     }
     /// One bucket here exchanged for `bucket`: `BUCKET` when that goes through, else 0.
-    fn exchange(&self, host: &mut dyn ServerHost, tx: &Transaction, bucket: crate::ItemKey) -> u32 {
+    fn exchange(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        bucket: crate::ItemKey,
+    ) -> Result<u32, TransactionError<Overanswered>> {
         let bucket = ItemResource::of(&ItemStack::of(bucket));
-        match self.place.exchange(host, tx, &bucket, 1) {
+        Ok(match self.place.exchange(host, tx, &bucket, 1)? {
             1 => BUCKET,
             _ => 0,
-        }
+        })
     }
 }
 impl ResourceHandler<FluidResource> for GameBucket {
@@ -398,43 +482,52 @@ impl ResourceHandler<FluidResource> for GameBucket {
             None => 0,
         }
     }
-    fn capacity(&self, _: &mut dyn ServerHost, index: usize, resource: &FluidResource) -> u32 {
-        match self.bucket_of(resource) {
-            Some(_) if index == 0 => BUCKET,
-            _ => 0,
-        }
-    }
-    fn insert(
+    fn capacity(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        index: usize,
+        resource: Option<&FluidResource>,
+    ) -> u32 {
+        if index == 0 && resource.is_none_or(|fluid| Self::bucket_of(host, fluid).is_some()) {
+            BUCKET
+        } else {
+            0
+        }
+    }
+    fn insert_at(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
         index: usize,
         resource: &FluidResource,
         amount: u32,
-    ) -> u32 {
-        let empty = self
-            .place
-            .stack(host)
-            .is_some_and(|stack| stack.item() == self.buckets[0]);
-        match self.bucket_of(resource) {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let empty = self.place.with_stack(host, |stack| stack.item()) == Some(self.empty);
+        match Self::bucket_of(host, resource) {
             Some(full) if index == 0 && empty && amount >= BUCKET => self.exchange(host, tx, full),
-            _ => 0,
+            _ => Ok(0),
         }
     }
-    fn extract(
+    fn extract_at(
         &self,
         host: &mut dyn ServerHost,
-        tx: &Transaction,
+        tx: &TransactionContext,
         index: usize,
         resource: &FluidResource,
         amount: u32,
-    ) -> u32 {
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         let held = self.resource(host, index);
         match held {
             Some(held) if held == *resource && amount >= BUCKET => {
-                self.exchange(host, tx, self.buckets[0])
+                self.exchange(host, tx, self.empty)
             }
-            _ => 0,
+            _ => Ok(0),
         }
     }
 }

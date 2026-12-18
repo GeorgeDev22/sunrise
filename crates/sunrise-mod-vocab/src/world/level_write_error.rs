@@ -1,8 +1,8 @@
-//! Typed refusals of state-bearing writes through a server level handle.
+//! Typed refusals of state-bearing writes through a level handle.
 use crate::{BlockStateError, LevelReadError, StackWriteError};
 
-/// Why a block write cannot reach its authoritative level.
-/// `Ok(false)` instead means vanilla refused an otherwise valid write, for example an
+/// Why a level operation cannot reach its level.
+/// `Ok(false)` instead means the operation did not apply, for example at an
 /// unloaded or out-of-height position or an unchanged block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -14,10 +14,12 @@ pub enum LevelWriteError {
     Unavailable,
     /// The supplied block state does not exist in the owning registry.
     InvalidState(BlockStateError),
-    /// The supplied detached item value cannot be converted for placement.
+    /// The supplied detached item value cannot be converted for the operation.
     InvalidStack(StackWriteError),
-    /// This placement completes a wither pattern and cannot run inside a Host transaction.
-    InTransaction,
+    /// The source position is unloaded or does not hold a dispenser.
+    InvalidDispenser,
+    /// An open transaction or unsettled state blocks the operation, for example a completed wither pattern; nothing changed.
+    Unsettled,
 }
 impl From<LevelReadError> for LevelWriteError {
     fn from(error: LevelReadError) -> Self {

@@ -1,11 +1,24 @@
+import base64
+import contextlib
 import datetime as dt
+import hashlib
+import io
 import json
+import os
+import shutil
+import string
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
 
+from tests.git_fixture import git_in, isolated_git_env
 from tools.ci import nightly
 from tools.ci import nightly_set as ns
+from tools.ci import vendored_yaml
+
+yaml = vendored_yaml.load()
 
 NOW = "2026-10-28T12:00:00+00:00"
 PATTERNS = ns.guarded_patterns((Path(__file__).resolve().parents[1] / ".github/CODEOWNERS").read_text())
@@ -41,7 +54,7 @@ def notes(chosen=None, picked=(), left_out=(), merged=(), issues=()):
 class NightlyTests(unittest.TestCase):
     def test_release_keys_and_publishers_stay_on_github_hosted_runners(self):
         import re
-        from tests.test_ci_concurrency import ROOT, yaml
+        from tests.test_ci_concurrency import ROOT
 
         workflows = ROOT / ".github/workflows"
         for path in sorted(workflows.iterdir()):
@@ -163,10 +176,6 @@ class ScheduledTests(unittest.TestCase):
         self.assertIn("### Not merged yet (2)\n- Fix 1 (#1) by dev1, at h1, picked by kacpherek", text)
         self.assertIn("### Left out (1)", text)
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
@@ -183,7 +192,8 @@ class FirstNightlyTests(unittest.TestCase):
                     if args[0] == "ls-remote":
                         return "abc\\trefs/tags/nightly" if existing else ""
                     return ""
-                with mock.patch.object(nightly, "git", side_effect=git), mock.patch.object(nightly, "green_base", side_effect=ReachedGreenBase):
+                with mock.patch.object(nightly, "git", side_effect=git), mock.patch.object(nightly, "green_base", side_effect=ReachedGreenBase), \
+                        mock.patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "DRY_RUN": "false"}):
                     with self.assertRaises(ReachedGreenBase):
                         nightly.pick(False)
                 fetched = next(args for args in calls if args[0] == "fetch")
@@ -196,6 +206,7 @@ class UntrustedBuildTests(unittest.TestCase):
 
     def setUp(self):
         self.game = (WORKFLOWS / "game-build.yml").read_text()
+        self.exporters = (WORKFLOWS / "exporters.yml").read_text()
 
     def test_no_nightly_build_is_trusted(self):
         # The train only starts `nightly build` (Nightly only since 2026-10-28); it builds nothing itself.
@@ -217,12 +228,14 @@ class UntrustedBuildTests(unittest.TestCase):
         # run on Dyna's runner for an untrusted build only, never sharing a trusted build with pull requests' jobs.
         self.assertNotIn("MAC_RUNNER", self.game)
         self.assertNotIn('"macOS"', self.game)
-        exporters = next(line for line in self.game.splitlines() if "runs-on:" in line and "NIGHTLY_EXPORTERS_RUNNER" in line)
-        self.assertIn("!inputs.trusted && vars.DYNA_CI_SELF_HOSTED == 'true' && vars.NIGHTLY_EXPORTERS_RUNNER", exporters)
+        self.assertNotIn('"macOS"', self.exporters)
+        exporters = next(line for line in self.exporters.splitlines() if "runs-on:" in line and "NIGHTLY_EXPORTERS_RUNNER" in line)
+        self.assertIn("!inputs.trusted && vars.NIGHTLY_EXPORTERS_RUNNER", exporters)
 
     def test_a_trusted_build_never_reads_the_shared_sccache(self):
-        calls = self.game.count("bash tools/ci/runner-env.sh")
-        self.assertEqual(self.game.count("SUNRISE_NO_SCCACHE: ${{ inputs.trusted && '1' || '' }}"), calls)
+        both = self.game + self.exporters
+        calls = both.count("bash tools/ci/runner-env.sh")
+        self.assertEqual(both.count("SUNRISE_NO_SCCACHE: ${{ inputs.trusted && '1' || '' }}"), calls)
         env = (Path(__file__).resolve().parents[1] / "tools/ci/runner-env.sh").read_text()
         self.assertEqual(env.count('-z "${SUNRISE_NO_SCCACHE:-}"'), 2)
 
@@ -260,7 +273,7 @@ class PruneBuildsTests(unittest.TestCase):
         self.assertIn('git archive --format=tar.gz --prefix="sunrise-${SHA:0:7}/" -o sunrise-source.tar.gz "$SHA"',
                       pick)
         sign = build.split("\n  sign:", 1)[1].split("\n  publish:", 1)[0]
-        self.assertIn("dist/sunrise-source.tar.gz", sign.split('sign_release.sh "$KIND"', 1)[1])
+        self.assertIn("dist/sunrise-source.tar.gz", sign.split('sign_release.sh "$SIGN_FOR"', 1)[1])
         publish = build.split("\n  publish:", 1)[1].split("\n  answer:", 1)[0]
         self.assertIn('"dist/sunrise-source.tar.gz#Source of this Nightly', publish)
         self.assertIn('nightly.py keep-source "$SHA" "$DATE"', publish)
@@ -268,7 +281,7 @@ class PruneBuildsTests(unittest.TestCase):
     def test_the_workflow_prunes_on_real_runs_only(self):
         build = (WORKFLOWS / "nightly-build.yml").read_text()
         step = build.split("Old nightly/build-* branches deleted", 1)[1].split("- uses:", 1)[0]
-        self.assertIn("if: steps.mode.outputs.dry_run != 'true'", step)
+        self.assertIn("if: steps.mode.outputs.publish == 'true'", step)
         self.assertIn("prune-builds --days 7", step)
         self.assertIn("GITHUB_STEP_SUMMARY", step)
 
@@ -309,7 +322,7 @@ class SdkPairTests(unittest.TestCase):
                     mock.patch.object(nightly, "git", return_value=NOW), \
                     mock.patch.object(nightly, "sdk_ready", side_effect=AssertionError("build_set checks the SDK")):
                 self.assertEqual(nightly.green_base("sunrise-org/sunrise", "").sha, "a" * 40)
-                gate.assert_called_once_with("nightly", explicit, "")
+                gate.assert_called_once_with("nightly", explicit, "", "")
         with mock.patch.object(nightly.train, "channel_head", side_effect=SystemExit("gate failed")):
             with self.assertRaisesRegex(SystemExit, "gate failed"):
                 nightly.green_base("sunrise-org/sunrise", "")
@@ -351,10 +364,8 @@ class SdkPairTests(unittest.TestCase):
                     self.assertEqual(output.call_args.kwargs["sdk"], str(ready).lower())
 
     def test_forced_rebuild_of_the_published_commit_lists_the_changes_since_the_nightly_before(self):
-        import io, os, subprocess, tempfile
         with tempfile.TemporaryDirectory() as repo:
-            def sh(*args):
-                return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            sh = git_in(repo)
             sh("init", "-q")
             commits = []
             for n in range(3):
@@ -376,6 +387,7 @@ class SdkPairTests(unittest.TestCase):
                         mock.patch.object(nightly.ns, "push", return_value=True), \
                         mock.patch.object(nightly.ns, "update_state"), \
                         mock.patch.object(nightly, "sdk_ready", return_value=True), \
+                        mock.patch.object(nightly, "REPOSITORY", repo), \
                         mock.patch.object(nightly, "merged_since", return_value=[]) as since, \
                         mock.patch.object(nightly.train, "known_issues", return_value=[]), \
                         mock.patch("builtins.open", return_value=mock.MagicMock(__enter__=lambda _: io.StringIO())), \
@@ -399,8 +411,7 @@ class SdkPairTests(unittest.TestCase):
             nightly.require_sdk("a" * 40)
             sdk.assert_not_called()
 
-    def test_the_sdk_index_must_name_this_build_format_and_assets_and_match_its_sums(self):
-        import hashlib
+    def test_the_sdk_index_must_name_this_build_format_and_assets(self):
         sha = "a" * 40
         good = {"build": {"commit": sha}, "package_format": nightly.package_format(),
                 "assets": {name: {} for name in nightly.SDK_ARCHIVES}}
@@ -412,19 +423,6 @@ class SdkPairTests(unittest.TestCase):
                 ("not an SDK index", {"build": {}})):
             with self.subTest(why), self.assertRaisesRegex(SystemExit, why):
                 nightly.checked_index(sha, json.dumps(document).encode())
-        sums = f"{hashlib.sha256(b'index').hexdigest()}  sdk.json\n{'0' * 64} *surface.json\n"
-        self.assertTrue(nightly.listed("sdk.json", b"index", sums))
-        self.assertFalse(nightly.listed("sdk.json", b"other", sums))
-        self.assertFalse(nightly.listed("surface.json", b"index", sums))
-        self.assertFalse(nightly.listed("SHA256SUMS", b"index", sums))
-
-    def test_an_sdk_asset_is_trusted_only_under_the_forks_signature_for_its_own_tag(self):
-        command = nightly.signature_check("a" * 40, Path("/tmp/x"), ["sdk.json"])
-        self.assertEqual(command[:6], ["cargo", "run", "--locked", "--quiet", "-p", "sunrise-release-sign"])
-        arguments = command[command.index("--") + 1:]
-        self.assertEqual(arguments, ["verify", "--repository", "sunrise-org/sunrise", "--tag", "sdk-" + "a" * 40,
-                                     "--only", "sdk.json", "/tmp/x"])
-        self.assertNotIn("--publishing", command, "an unsigned SDK is refused, as the launcher refuses it")
 
     def test_the_previous_sdk_is_the_nearest_published_one_behind_the_build(self):
         a, b, c, d = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -464,3 +462,335 @@ class SdkPairTests(unittest.TestCase):
                         if repo == "sunrise-org/sunrise":
                             state.assert_not_called()
                             requested.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the runner's OpenSSL")
+class VerifySumsTests(unittest.TestCase):
+    """verify_sums: a release folder checked as launchers check it, with OpenSSL and no code of the checkout."""
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.key, self.public = self.keypair("release")
+        _, self.other = self.keypair("other")
+
+    def keypair(self, name):
+        private = self.work / f"{name}.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(private)], check=True,
+                       capture_output=True)
+        der = subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout", "-outform", "DER"], check=True,
+                             capture_output=True).stdout
+        return private, base64.b64encode(der[-32:]).decode()
+
+    def signature(self, tag, sums, key=None):
+        """The base64 signature of `sums` for `tag`, as sign_release.sh writes it."""
+        message = self.work / "message"
+        message.write_bytes(f"horizon release {tag}\n".encode() + sums)
+        signature = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(key or self.key), "-rawin", "-in",
+                                    str(message)], check=True, capture_output=True).stdout
+        return base64.b64encode(signature).decode()
+
+    def release(self, tag, files, signed_for=None, key=None, sums=None):
+        """A folder with `files`, their SHA256SUMS (or `sums`), and SHA256SUMS.sig signed for `signed_for` (default
+        `tag`)."""
+        folder = self.work / f"release-{len(list(self.work.glob('release-*')))}"
+        folder.mkdir()
+        for name, data in files.items():
+            (folder / name).write_bytes(data)
+        if sums is None:
+            sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()).encode()
+        (folder / "SHA256SUMS").write_bytes(sums)
+        (folder / "SHA256SUMS.sig").write_text(self.signature(signed_for or tag, sums, key) + "\n")
+        return folder
+
+    def verify(self, folder, tag, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            nightly.verify_sums(folder, tag, **{"keys": [self.public], **kwargs})
+        self.assertEqual(out.getvalue(), "", "stdout is its callers' result")
+
+    def test_a_folder_signed_for_its_tag_by_a_release_key_passes(self):
+        files = {"sdk.json": b"index", "surface.json": b"surface"}
+        folder = self.release("26.3-0.1.0", files)
+        self.verify(folder, "26.3-0.1.0")
+        self.verify(folder, "26.3-0.1.0", only=["sdk.json"])
+        self.verify(folder, "26.3-0.1.0", keys=[self.other, self.public])
+
+    def test_a_tampered_folder_another_tag_or_another_key_refuses(self):
+        files = {"sdk.json": b"index", "surface.json": b"surface"}
+        folder = self.release("26.3-0.1.0", files)
+        cases = (("26.3-0.1.1", {}, "isn't signed for `horizon release 26.3-0.1.1`"),
+                 ("26.3-0.1.0", {"keys": [self.other]}, "isn't signed"),
+                 ("26.3-0.1.0", {"only": ["missing.json"]}, "missing.json is not in 26.3-0.1.0's SHA256SUMS"),
+                 ("26.3-0.1.0", {"keys": []}, "no key to check the signature with"),
+                 ("26.3-0.1.0", {"signature": "SHA256SUMS.v2.sig"}, "has no SHA256SUMS.v2.sig"))
+        for tag, kwargs, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(SystemExit, error):
+                self.verify(folder, tag, **kwargs)
+        # A file changed after signing: the signed list holds, its bytes don't.
+        (folder / "surface.json").write_bytes(b"tampered")
+        with self.assertRaisesRegex(SystemExit, "26.3-0.1.0's surface.json does not match its SHA256SUMS"):
+            self.verify(folder, "26.3-0.1.0")
+        self.verify(folder, "26.3-0.1.0", only=["sdk.json"])
+        # A list rewritten after signing: the signature no longer covers it.
+        sums = (folder / "SHA256SUMS").read_text().replace(hashlib.sha256(b"surface").hexdigest(),
+                                                           hashlib.sha256(b"tampered").hexdigest())
+        (folder / "SHA256SUMS").write_text(sums)
+        with self.assertRaisesRegex(SystemExit, "isn't signed"):
+            self.verify(folder, "26.3-0.1.0")
+
+    def test_checksum_rows_are_read_as_the_native_verifier_reads_them(self):
+        # Every list here is signed: only its format decides.
+        a = hashlib.sha256(b"a").hexdigest()
+        for sums in (f"{a}  a.tar.gz\n", f"{a} *a.tar.gz\n", f"{a} a.tar.gz\n", f"{a.upper()}  a.tar.gz\r\n",
+                     f"\n{a}  a.tar.gz\n  \n"):
+            with self.subTest(sums=sums):
+                self.verify(self.release("26.3-0.1.0", {"a.tar.gz": b"a"}, sums=sums.encode()), "26.3-0.1.0")
+        for sums, error in ((b"not a row\n", "row 'not a row' is not"),
+                            (f"{a[1:]}  a.tar.gz\n".encode(), "is not `<sha256>  <file>`"),
+                            (f"{a}\ta.tar.gz\n".encode(), "is not `<sha256>  <file>`"),
+                            (f"{a}  \n".encode(), "is not `<sha256>  <file>`"),
+                            (f"{a}  ../a.tar.gz\n".encode(), "row .*\\.\\./a.tar.gz.* is not"),
+                            (f"{a}  sub\\a.tar.gz\n".encode(), "is not `<sha256>  <file>`"),
+                            (f"{a}  ..\n".encode(), "is not `<sha256>  <file>`"),
+                            (f"{a}  a\xff.tar.gz\n".encode("latin-1"), "is not UTF-8 text"),
+                            # One marker is stripped, not two: the file ` a.tar.gz` is not in the folder.
+                            (f"{a}   a.tar.gz\n".encode(), "No such file"),
+                            # A bare carriage return ends no line: here it is part of the file's name.
+                            (f"{a}  a.tar.gz\r".encode(), "No such file"),
+                            (f"\n \n".encode(), "lists no file"),
+                            # Rust's trim keeps U+001F, so this line is a row, and no row.
+                            (f"{a}  a.tar.gz\n\x1f\n".encode(), "is not `<sha256>  <file>`"),
+                            # A repeated name is checked against each of its rows.
+                            (f"{a}  a.tar.gz\n{'0' * 64}  a.tar.gz\n".encode(), "a.tar.gz does not match")):
+            with self.subTest(sums=sums), self.assertRaisesRegex((SystemExit, FileNotFoundError), error):
+                self.verify(self.release("26.3-0.1.0", {"a.tar.gz": b"a"}, sums=sums), "26.3-0.1.0")
+
+    def test_one_signature_line_that_verifies_is_enough_as_for_the_native_verifier(self):
+        folder = self.release("26.3-0.1.0", {"a.tar.gz": b"a"})
+        good = (folder / "SHA256SUMS.sig").read_text().strip()
+        other = self.signature("26.3-0.1.1", (folder / "SHA256SUMS").read_bytes())
+        for text in (f"not-base64!\n{good}\n", f"{other}\n{good}\n", f"  {good}\r\n", f"{good}"):
+            with self.subTest(text=text):
+                (folder / "SHA256SUMS.sig").write_text(text)
+                self.verify(folder, "26.3-0.1.0")
+        # Two signatures on one line, or the good one with the unused bits of its last digit set (the same bytes,
+        # which the native verifier's strict decoder refuses), are not signed.
+        alphabet = string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+        loose = good[:-3] + alphabet[alphabet.index(good[-3]) ^ 1] + good[-2:]
+        self.assertEqual(base64.b64decode(loose), base64.b64decode(good))
+        for text in (f"{other} {good}\n", f"{loose}\n", "not-base64!\n", f"{other}\r{good}\n", f"\x1c{good}\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(SystemExit, "isn't signed"):
+                (folder / "SHA256SUMS.sig").write_text(text)
+                self.verify(folder, "26.3-0.1.0")
+        for name in ("../SHA256SUMS.sig", ".", "..", ""):
+            with self.subTest(signature=name), self.assertRaisesRegex(SystemExit, "names a file of the folder"):
+                self.verify(folder, "26.3-0.1.0", signature=name)
+
+    def test_sdk_previous_prints_only_the_build_it_found(self):
+        # sdk-publish.yml reads its stdout as one SHA: the verifier's own report goes to stderr. The release is a
+        # real signed one, checked by the real verifier; only the download and main's keys are stubbed.
+        build = "b" * 40
+        published = self.release(f"sdk-{build}", {nightly.SDK_SURFACE: b'{"schema": 3}'})
+
+        def download(*args):
+            self.assertEqual(args[:3], ("release", "download", f"sdk-{build}"))
+            directory = Path(args[args.index("--dir") + 1])
+            for path in published.iterdir():
+                shutil.copy(path, directory / path.name)
+        with mock.patch.object(nightly, "previous_sdk", return_value=build), \
+                mock.patch.object(nightly, "gh", side_effect=download), \
+                mock.patch.object(nightly, "release_keys", return_value=[self.public]), \
+                mock.patch("sys.argv", ["nightly.py", "sdk-previous", "c" * 40, str(self.work / "previous.json")]), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            nightly.main()
+        self.assertEqual(out.getvalue(), build + "\n")
+        self.assertEqual((self.work / "previous.json").read_bytes(), b'{"schema": 3}')
+
+    def test_publishing_before_any_key_warns_and_unsigned_never_passes_once_one_is_listed(self):
+        folder = self.release("nightly", {"a.tar.gz": b"a"})
+        (folder / "SHA256SUMS.sig").unlink()
+        with contextlib.redirect_stderr(io.StringIO()) as out:
+            nightly.verify_sums(folder, "nightly", keys=[], publishing=True)
+        self.assertIn("::warning::nightly: published with SHA256SUMS but unsigned", out.getvalue())
+        with self.assertRaisesRegex(SystemExit, "has no SHA256SUMS.sig"):
+            self.verify(folder, "nightly", publishing=True)
+        # Only Sunrise's own releases: a fork has no keys either, and publishes nothing unchecked, signed or not.
+        signed = self.release("nightly", {"a.tar.gz": b"a"})
+        for release in (folder, signed):
+            with self.subTest(release=release.name), \
+                    mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "someone/sunrise"}), \
+                    self.assertRaisesRegex(SystemExit, "has no SHA256SUMS.sig|no key to check"):
+                nightly.verify_sums(release, "nightly", keys=[], publishing=True)
+        with mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "sunrise-org/sunrise"}), \
+                contextlib.redirect_stderr(io.StringIO()) as out:
+            nightly.verify_sums(signed, "nightly", keys=[], publishing=True)
+        self.assertIn("signed, but release-keys.txt lists no key yet", out.getvalue())
+
+    def test_the_keys_are_mains_never_the_checkouts(self):
+        origin, clone = self.work / "origin", self.work / "clone"
+        env = isolated_git_env()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], env=env, check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)], env=env, check=True, capture_output=True)
+        keys = clone / nightly.KEYS_FILE
+        keys.parent.mkdir(parents=True)
+        keys.write_text(f"# main's\n{self.public}\n")
+        for command in (["add", "-A"], ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "-m",
+                                        "keys"], ["push", "-q", "origin", "main"]):
+            subprocess.run(["git", *command], cwd=clone, env=env, check=True)
+        keys.write_text(f"{self.public}\n{self.other}\n")  # a candidate's own copy adds a key
+        with mock.patch.object(nightly, "REPOSITORY", clone), \
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "sunrise-org/sunrise"}):
+            self.assertEqual(nightly.release_keys(), [self.public])
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "someone/fork"}):
+            self.assertEqual(nightly.release_keys(), [], "another repository's releases are trusted by no key")
+        # A line the native verifier can't read makes launchers trust no key at all: refused, never skipped. Its
+        # whitespace and comments are read as it reads them.
+        alphabet = string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+        loose = self.public[:-2] + alphabet[alphabet.index(self.public[-2]) ^ 1] + "="  # an unused bit set
+        for text, keys in ((f" {self.public}\u3000\r\n\n# a comment\n", [self.public]),
+                           (f"{self.public}\nnot-a-key\n", None), (f"{self.public[:-4]}\n", None),
+                           (f"{base64.b64encode(bytes(31)).decode()}\n", None), (f"{loose}\n", None),
+                           (f"\x1c{self.public}\n", None),
+                           # A bare carriage return ends no line for the native reader: one line, and no key.
+                           (f"{self.public}\r{self.public}\n", None)):
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=clone, env=env, check=True)
+            keys_file = clone / nightly.KEYS_FILE
+            keys_file.write_text(text)
+            for command in (["add", "-A"], ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit",
+                                            "-q", "--allow-empty", "-m", "keys"], ["push", "-q", "origin", "main"]):
+                subprocess.run(["git", *command], cwd=clone, env=env, check=True)
+            with self.subTest(text=text), mock.patch.object(nightly, "REPOSITORY", clone), \
+                    mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "sunrise-org/sunrise"}):
+                if keys:
+                    self.assertEqual(nightly.release_keys(), keys)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "is no Ed25519 public key"):
+                        nightly.release_keys()
+
+
+class SdkBodyTests(unittest.TestCase):
+    def index(self, previous="p" * 40, changes=(), notes=(), source="breaking"):
+        surface = {"hash": "h"}
+        if previous:
+            surface.update(previous=previous, source=source, changes=list(changes), notes=list(notes))
+        return {"build": {"commit": "c" * 40}, "surface": surface}
+
+    @staticmethod
+    def surface(**versions):
+        return {"schema": 3, "hooks": [{"id": f"hook:{name}", "version": version} for name, version in versions.items()]}
+
+    def test_hook_versions_come_from_the_two_surfaces(self):
+        before = self.surface(tick=1, fall=2, gone=3, same=4)
+        after = self.surface(tick=2, fall=2, same=4, added=1)
+        self.assertEqual(nightly.hook_versions(before, after),
+                         [("hook:added", None, 1), ("hook:gone", 3, None), ("hook:tick", 1, 2)])
+        body = nightly.sdk_body(self.index(), before, after)
+        self.assertIn("## Hook versions since sdk-" + "p" * 40, body)
+        self.assertIn("- `hook:tick`: version 1 → 2", body)
+        self.assertIn("- `hook:added`: new, version 1", body)
+        self.assertIn("- `hook:gone`: removed (was version 3)", body)
+        self.assertNotIn("hook:fall", body)
+        self.assertNotIn("hook:same", body)
+
+    def test_unchanged_versions_say_so_and_without_surfaces_there_is_no_section(self):
+        same = self.surface(tick=2)
+        self.assertIn("No hook's version changed.", nightly.sdk_body(self.index(), same, same))
+        self.assertNotIn("Hook versions", nightly.sdk_body(self.index()))
+        self.assertNotIn("Hook versions", nightly.sdk_body(self.index(previous=None), same, same))
+
+    def test_the_version_lines_stop_whole_under_the_cap(self):
+        before = self.surface(**{f"h{n:03}": 1 for n in range(100)})
+        after = self.surface(**{f"h{n:03}": 2 for n in range(100)})
+        with mock.patch.object(nightly, "GITHUB_RELEASE_BODY_LIMIT", 1200):
+            body = nightly.sdk_body(self.index(), before, after)
+        self.assertLessEqual(len(body), 1200)
+        shown = body.count(": version 1 → 2")
+        self.assertGreater(shown, 0)
+        self.assertIn(f"The remaining hook versions ({100 - shown}) are in the two SDKs' surface.json `hooks`.", body)
+        # The change notes' section still follows the cut list, under its own heading.
+        self.assertIn("## Changes since sdk-" + "p" * 40, body)
+
+    def test_both_lists_cut_stay_under_the_cap_with_the_changes_heading(self):
+        before = self.surface(**{f"h{n:03}": 1 for n in range(100)})
+        after = self.surface(**{f"h{n:03}": 2 for n in range(100)})
+        changes = [f"item:{n:03}" for n in range(100)]
+        notes = [{"ids": [id], "why": "w" * 40} for id in changes]
+        for limit in (1200, 2000, 3000):
+            with self.subTest(limit=limit), mock.patch.object(nightly, "GITHUB_RELEASE_BODY_LIMIT", limit):
+                body = nightly.sdk_body(self.index(changes=changes, notes=notes), before, after)
+                self.assertLessEqual(len(body), limit)
+                self.assertIn("The remaining hook versions (", body)
+                self.assertIn("## Changes since sdk-" + "p" * 40, body)
+                self.assertIn("The remaining notes (", body)
+                self.assertLess(body.index("The remaining hook versions ("), body.index("## Changes since sdk-"))
+                self.assertLess(body.index("## Changes since sdk-"), body.index("The remaining notes ("))
+
+    def test_every_cap_the_fixed_text_fits_holds_the_body_with_its_notices_dropped_first(self):
+        before = self.surface(**{f"h{n:03}": 1 for n in range(100)})
+        after = self.surface(**{f"h{n:03}": 2 for n in range(100)})
+        changes = [f"item:{n:03}" for n in range(100)]
+        index = self.index(changes=changes, notes=[{"ids": [id], "why": "w" * 40} for id in changes])
+        with mock.patch.object(nightly, "GITHUB_RELEASE_BODY_LIMIT", 0):
+            fixed = nightly.sdk_body(index, before, after)
+        # What the build is, both headings and the verdict: no notice, no line of either list.
+        self.assertNotIn("The remaining", fixed)
+        self.assertIn("## Changes since sdk-", fixed)
+        for limit in range(len(fixed), len(fixed) + 1500, 7):
+            with self.subTest(limit=limit), mock.patch.object(nightly, "GITHUB_RELEASE_BODY_LIMIT", limit):
+                body = nightly.sdk_body(index, before, after)
+                self.assertLessEqual(len(body), limit)
+                self.assertIn("## Changes since sdk-", body)
+
+    def test_the_change_notes_have_their_own_section_after_the_hook_versions(self):
+        notes = [{"ids": ["hook:tick"], "why": "WHY-TICK"}]
+        body = nightly.sdk_body(self.index(changes=["hook:tick"], notes=notes),
+                                self.surface(tick=1), self.surface(tick=2))
+        versions = body.index("## Hook versions since sdk-")
+        line = body.index("- `hook:tick`: version 1 → 2")
+        changes = body.index("## Changes since sdk-")
+        note = body.index("- WHY-TICK")
+        self.assertLess(versions, line)
+        self.assertLess(line, changes)
+        self.assertLess(changes, note)
+        self.assertNotIn("WHY-TICK", body[versions:changes])
+
+    def test_notes_naming_the_earliest_change_come_first(self):
+        notes = [{"ids": ["item:b"], "why": "WHY-LATE"},
+                 {"ids": ["item:z", "hook:a"], "why": "WHY-BREAKING", "migrate": "use the new hook"}]
+        body = nightly.sdk_body(self.index(changes=["hook:a", "item:b", "item:z"], notes=notes))
+        self.assertLess(body.index("WHY-BREAKING"), body.index("WHY-LATE"))
+        self.assertIn("Migrate: use the new hook", body)
+        self.assertIn("`hook:a`", body)
+        self.assertIn("Changes since sdk-" + "p" * 40, body)
+        self.assertIn("breaking", body)
+
+    def test_no_previous_says_there_is_no_comparison(self):
+        body = nightly.sdk_body(self.index(previous=None))
+        self.assertIn("c" * 40, body)
+        self.assertIn("no comparison", body)
+        self.assertNotIn("Changes since", body)
+
+    def test_the_body_stops_at_a_whole_note_under_the_cap(self):
+        notes = [{"ids": [f"item:{n}"], "why": f"NOTE-{n} " + "x" * 100} for n in range(10)]
+        changes = [f"item:{n}" for n in range(10)]
+        with mock.patch.object(nightly, "GITHUB_RELEASE_BODY_LIMIT", 800):
+            body = nightly.sdk_body(self.index(changes=changes, notes=notes))
+        self.assertLessEqual(len(body), 800)
+        self.assertIn("NOTE-0 ", body)
+        self.assertNotIn("NOTE-9 ", body)
+        shown = body.count("NOTE-")
+        self.assertIn(f"The remaining notes ({10 - shown}) are in sdk.json's `surface.notes`", body)
+        for n in range(shown):
+            self.assertIn("x" * 100, body.split(f"NOTE-{n} ")[1].split("\n")[0])
+
+    def test_changes_no_note_names_are_counted_not_listed(self):
+        changes = [f"item:{n}" for n in range(300)]
+        notes = [{"ids": ["item:0"], "why": "WHY"}]
+        body = nightly.sdk_body(self.index(changes=changes, notes=notes))
+        self.assertIn("299 changed records", body)
+        self.assertIn("cargo sunrise-mod sdk diff", body)
+        self.assertNotIn("item:1`", body)
+        self.assertNotIn("item:299", body)

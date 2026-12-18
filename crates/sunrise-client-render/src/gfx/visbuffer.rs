@@ -1,5 +1,5 @@
 //! A visibility buffer for solid terrain, opt-in with `SUNRISE_VISBUFFER=1` (read once, at
-//! startup): pass 1 rasterises the solid flat draws (near sections and far tiles, phase 1 and,
+//! startup): pass 1 rasterises the solid flat draws (phase 1 and,
 //! with occlusion culling, phase 2) writing only depth and the ID of the quad each pixel shows
 //! (`visbuffer.wgsl`'s `vis_id`: arena page and quad); cutout and fading
 //! quads keep their alpha test and dither there, the rest never discard. Pass 2 is one
@@ -29,7 +29,7 @@ const IDS: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 /// Whether the visibility buffer is asked for, and the device binds storage buffers enough.
 pub fn wanted(device: &wgpu::Device) -> bool {
-    std::env::var("SUNRISE_VISBUFFER").as_deref() == Ok("1")
+    crate::options_ui::extras_env("SUNRISE_VISBUFFER").as_deref() == Some("1")
         && device.limits().max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
 }
 

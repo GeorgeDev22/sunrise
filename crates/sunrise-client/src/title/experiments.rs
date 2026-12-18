@@ -123,7 +123,7 @@ impl ExperimentsScreen {
         phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
         let (w, h) = (batch.width, batch.height);
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
+        ui::menu_background_full(batch, atlas, w, h, self.in_world);
         phases(crate::screen_draw::RenderPhase::Background, batch);
         let font = &atlas.font;
         // `addTitleHeader`: the title centred in the header's 33 pixels.
@@ -175,15 +175,11 @@ impl ExperimentsScreen {
             }
         }
         let [(dx, dy), (cx, cy)] = footer(w, h);
-        for (action, fx, fy, key) in [
-            (crate::widgets::Action::Done, dx, dy, "gui.done"),
-            (crate::widgets::Action::Cancel, cx, cy, "gui.cancel"),
-        ] {
+        for (fx, fy, key) in [(dx, dy, "gui.done"), (cx, cy, "gui.cancel")] {
             let hover = ui::hovered(cursor, fx, fy, 150.0, 20.0);
-            ui::action_button(
+            ui::button(
                 batch,
                 atlas,
-                action,
                 fx,
                 fy,
                 150.0,

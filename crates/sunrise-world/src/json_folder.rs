@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
 };
+use sunrise_core::fast_hash::FxHashMap;
 
 /// One file: its path inside the folder without `.json` (`a/b`, as an id has
 /// it), the file, and its bytes or the error reading it gave.
@@ -41,11 +42,10 @@ struct InFlight {
     result: Mutex<Option<Result<Arc<Folder>, (io::ErrorKind, String)>>>,
     ready: Condvar,
 }
-static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>>> =
-    OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<FxHashMap<PathBuf, Arc<InFlight>>>> = OnceLock::new(); // LOOKUP
 
-fn in_flight() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>> {
-    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn in_flight() -> &'static Mutex<FxHashMap<PathBuf, Arc<InFlight>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn find(open: &[(PathBuf, Weak<Folder>)], dir: &Path) -> Option<Arc<Folder>> {
@@ -150,6 +150,19 @@ fn prepared(dir: &Path) -> Option<Vec<File>> {
     // In `list`'s order: by id, not by file name.
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Some(files)
+}
+
+/// Whether a discovered pack file can name a resource (`PathPackResources.listPath`,
+/// `FilePackResources.listResources`). Invalid paths are reported and ignored before decoding.
+pub fn valid_resource_path(namespace: &str, path: &str) -> bool {
+    if !namespace.is_empty()
+        && sunrise_core::identifier::Identifier::from_parts(namespace, path).is_ok()
+    {
+        true
+    } else {
+        log::warn!("Invalid path in pack: {namespace}:{path}, ignoring");
+        false
+    }
 }
 
 /// The namespace folders under a `data` folder, sorted: those on the disk and

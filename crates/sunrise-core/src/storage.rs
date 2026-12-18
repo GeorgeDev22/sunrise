@@ -1,15 +1,16 @@
 //! Palette indices packed into padded 64-bit words, not a continuous bitstream.
 
-/// `n / per_word` for `n < MAGIC_LEN` by multiplication: `MAGIC[bits].0 =
-/// ceil(2^20 / (64 / bits))` is exact while `n * (64 / bits) < 2^20`. `.1` is
-/// the bits a word's entries fill (`64 / bits * bits`): looked up, not divided
-/// for, as a division by a run-time value costs tens of cycles on x86.
-pub(crate) const MAGIC: [(u32, u32); 33] = {
-    let mut table = [(0, 0); 33];
+/// `n / per_word` for `n < MAGIC_LEN` by multiplication: `MAGIC[bits - 1].0 =
+/// ceil(2^20 / (64 / bits))` is exact while `n * (64 / bits) < 2^20` for every
+/// width `1..=32` (including powers of two). `.1` is the bits a word's entries
+/// fill (`64 / bits * bits`): looked up, not divided for, as a division by a
+/// run-time value costs tens of cycles on x86.
+pub(crate) const MAGIC: [(u32, u32); 32] = {
+    let mut table = [(0, 0); 32];
     let mut bits = 1;
     while bits <= 32 {
         let per = 64 / bits as u32;
-        table[bits] = ((1u32 << 20).div_ceil(per), per * bits as u32);
+        table[bits - 1] = ((1u32 << 20).div_ceil(per), per * bits as u32);
         bits += 1;
     }
     table
@@ -22,21 +23,23 @@ pub(crate) const MAGIC_LEN: usize = 1 << 14;
 /// reads took 1.5 ms with the division and 2.5 ms with the table (bits 4-16),
 /// so only the x86 targets take the table.
 const MAGIC_BEATS_DIVISION: bool = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
-/// The word and bit shift of entry `i`; exact for `i < MAGIC_LEN`.
-#[inline]
+/// The word and bit shift of entry `i`; exact for `bits` in `1..=32` and
+/// `i < MAGIC_LEN`. Uses the multiply-shift table for all widths so mixed
+/// power-of-two (4-bit) and non-power-of-two (5/6/7-bit) sections never
+/// branch-mispredict.
+#[inline(always)]
 pub(crate) fn locate(bits: u8, i: usize) -> (usize, u32) {
-    if bits.is_power_of_two() {
-        // 64 / bits is a power of two: shifts instead of the multiplication.
-        let log = bits.trailing_zeros();
-        let word = i >> (6 - log);
-        (word, ((i & ((64 >> log) - 1)) as u32) << log)
-    } else {
-        let (magic, filled) = MAGIC[usize::from(bits)];
-        let word = (i as u32 * magic) >> 20;
-        (word as usize, i as u32 * u32::from(bits) - word * filled)
-    }
+    debug_assert!((1..=32).contains(&bits) && i < MAGIC_LEN);
+    let (magic, filled) = MAGIC[usize::from(bits.wrapping_sub(1) & 31)];
+    let i = i as u32;
+    let word = i.wrapping_mul(magic) >> 20;
+    (
+        word as usize,
+        i.wrapping_mul(u32::from(bits))
+            .wrapping_sub(word.wrapping_mul(filled)),
+    )
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn mask(bits: u8) -> u64 {
     (1u64 << bits) - 1
 }
@@ -152,6 +155,9 @@ impl PackedStorage {
     }
     pub fn words(&self) -> &[u64] {
         &self.words
+    }
+    pub fn into_words(self) -> Vec<u64> {
+        self.words
     }
 
     /// The word and bit shift of an in-range index.
@@ -291,6 +297,30 @@ impl PackedStorage {
             }
         }
     }
+    /// The same entries in `bits`-wide words (no narrower), moved word by word with zero padding.
+    pub fn widened(&self, bits: u8) -> Result<Self, StorageError> {
+        if bits < self.bits {
+            return Err(StorageError::InvalidBits(bits));
+        }
+        let per = Self::per_word(bits)?;
+        let (from, to) = (usize::from(self.bits), usize::from(bits));
+        let mut words = Vec::with_capacity(self.len.div_ceil(per));
+        let (mut packed, mut filled) = (0u64, 0);
+        for (i, &word) in self.words.iter().enumerate() {
+            for slot in 0..self.per_word.min(self.len - i * self.per_word) {
+                packed |= ((word >> (slot * from)) & self.mask) << (filled * to);
+                filled += 1;
+                if filled == per {
+                    words.push(packed);
+                    (packed, filled) = (0, 0);
+                }
+            }
+        }
+        if filled > 0 {
+            words.push(packed);
+        }
+        Self::from_words(bits, self.len, words)
+    }
     pub fn unpack(&self) -> Vec<u32> {
         let mut values = Vec::with_capacity(self.len);
         for &word in &self.words {
@@ -397,6 +427,36 @@ mod tests {
         wide.write(MAGIC_LEN, 1);
         assert_eq!(wide.read(MAGIC_LEN), 1);
         assert_eq!(wide.get(MAGIC_LEN).unwrap(), 1);
+    }
+
+    #[test]
+    fn widening_moves_every_entry_like_writing_them_one_by_one() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        for from in 1..=32u8 {
+            for len in [0usize, 1, 13, 256, 4096] {
+                let mut source = PackedStorage::new(from, len).unwrap();
+                for i in 0..len {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    source.write(i, (rng & source.mask) as u32);
+                }
+                for to in from..=32 {
+                    let mut expected = PackedStorage::new(to, len).unwrap();
+                    for i in 0..len {
+                        expected.write(i, source.read(i));
+                    }
+                    assert_eq!(
+                        source.widened(to).unwrap(),
+                        expected,
+                        "{from} -> {to}, {len}"
+                    );
+                }
+                if from > 1 {
+                    assert!(source.widened(from - 1).is_err());
+                }
+            }
+        }
     }
 
     #[test]

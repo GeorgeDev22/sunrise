@@ -1,6 +1,6 @@
 //! Initial block-writing features. Full feature registries and block behavior
 //! remain separate work; world access supplies mutation and update semantics.
-use super::{DecodeError, Object, density::identifier, required};
+use super::{DecodeError, Object, density::identifier, ore_feature::OreScratch, required};
 use crate::registry::{BlockRegistry, BlockStateId};
 use sunrise_core::random::{InvalidBound, RandomSource};
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +28,8 @@ impl FeatureBlocks {
     }
 }
 pub trait FeatureWorld {
-    type Error;
+    /// The owning world's error, including details for placement diagnostics.
+    type Error: std::fmt::Debug;
     fn block(&mut self, position: [i32; 3]) -> Result<BlockStateId, Self::Error>;
     /// Walk the column from `position` by `step` (1 or -1) while `keep`
     /// holds for the block there, reading at most `limit` blocks. Returns the
@@ -54,23 +55,34 @@ pub trait FeatureWorld {
         }
         Ok(p[1])
     }
+    /// Return the owning world's write result. `WorldGenRegion.setBlock` can
+    /// admit a write that changes nothing; live `Level.setBlock` can return
+    /// false for an unchanged state.
     fn set_block(
         &mut self,
         position: [i32; 3],
         state: BlockStateId,
         flags: i32,
     ) -> Result<bool, Self::Error>;
+    /// Lends the world's reusable ore buffers, if it keeps any; placement hands them back through `put_ore_scratch`.
+    fn take_ore_scratch(&mut self) -> Option<OreScratch> {
+        None
+    }
+    /// Takes back the buffers `take_ore_scratch` lent, after failed placements too.
+    fn put_ore_scratch(&mut self, _scratch: OreScratch) {}
 }
 #[derive(Debug)]
 pub enum FeatureError<E> {
     Random(InvalidBound),
     World(E),
+    Failed(String),
 }
 impl<E: std::fmt::Display> std::fmt::Display for FeatureError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Random(e) => e.fmt(f),
             Self::World(e) => e.fmt(f),
+            Self::Failed(message) => f.write_str(message),
         }
     }
 }

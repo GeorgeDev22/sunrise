@@ -6,8 +6,8 @@
 //! Vanilla compares block states by identity (`CrudeIncrementalIntIdentityHashBiMap`
 //! and an identity set): states are instances here, numbered in one space with the
 //! instances of the `BlockStateData` table.
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 
 use super::block_state_data::{self as bsd, State};
 use super::dynamic::{as_bool, as_byte_buffer, as_int, as_str, ceillog2, key, set};
@@ -22,13 +22,13 @@ struct Consts {
     snowy_podzol: u32,
     snowy_grass: u32,
     snowy_mycelium: u32,
-    upper: HashMap<&'static str, u32>,
-    flower_pot: HashMap<String, u32>,
-    skull: HashMap<String, u32>,
-    door: HashMap<String, u32>,
-    note_block: HashMap<String, u32>,
-    bed: HashMap<String, u32>,
-    banner: HashMap<String, u32>,
+    upper: FxHashMap<&'static str, u32>, // LOOKUP
+    flower_pot: FxHashMap<String, u32>,  // LOOKUP
+    skull: FxHashMap<String, u32>,       // LOOKUP
+    door: FxHashMap<String, u32>,        // LOOKUP
+    note_block: FxHashMap<String, u32>,  // LOOKUP
+    bed: FxHashMap<String, u32>,         // LOOKUP
+    banner: FxHashMap<String, u32>,      // LOOKUP
 }
 
 const DYE_COLORS: [&str; 16] = [
@@ -50,10 +50,10 @@ const DYE_COLORS: [&str; 16] = [
     "black",
 ];
 
-fn consts() -> &'static Consts {
+fn consts(data: &bsd::Data) -> &'static Consts {
     static C: OnceLock<Consts> = OnceLock::new();
     C.get_or_init(|| {
-        let mut states = bsd::data().instances.clone();
+        let mut states = data.instances.clone();
         let mut add = |name: &str, props: &[(&str, &str)]| -> u32 {
             states.push(State::new(name, props));
             (states.len() - 1) as u32
@@ -63,7 +63,7 @@ fn consts() -> &'static Consts {
         let snowy_podzol = add("minecraft:podzol", &[("snowy", "true")]);
         let snowy_grass = add("minecraft:grass_block", &[("snowy", "true")]);
         let snowy_mycelium = add("minecraft:mycelium", &[("snowy", "true")]);
-        let mut upper = HashMap::new();
+        let mut upper = FxHashMap::default(); // LOOKUP
         for name in [
             "minecraft:sunflower",
             "minecraft:lilac",
@@ -74,7 +74,7 @@ fn consts() -> &'static Consts {
         ] {
             upper.insert(name, add(name, &[("half", "upper")]));
         }
-        let mut flower_pot = HashMap::new();
+        let mut flower_pot = FxHashMap::default(); // LOOKUP
         let pots: [(&str, &str); 22] = [
             ("minecraft:air0", "minecraft:flower_pot"),
             ("minecraft:red_flower0", "minecraft:potted_poppy"),
@@ -105,7 +105,7 @@ fn consts() -> &'static Consts {
         for (k, name) in pots {
             flower_pot.insert(k.to_owned(), add(name, &[]));
         }
-        let mut skull = HashMap::new();
+        let mut skull = FxHashMap::default(); // LOOKUP
         for (i, name, ty) in [
             (0, "skeleton", "skull"),
             (1, "wither_skeleton", "skull"),
@@ -133,7 +133,7 @@ fn consts() -> &'static Consts {
                 );
             }
         }
-        let mut door = HashMap::new();
+        let mut door = FxHashMap::default(); // LOOKUP
         for ty in [
             "oak_door",
             "iron_door",
@@ -145,6 +145,7 @@ fn consts() -> &'static Consts {
         ] {
             let id = format!("minecraft:{ty}");
             for facing in ["east", "north", "south", "west"] {
+                // ORDER-FREE: literal array, not the upper map
                 for half in ["lower", "upper"] {
                     for hinge in ["left", "right"] {
                         for open in ["false", "true"] {
@@ -168,7 +169,7 @@ fn consts() -> &'static Consts {
                 }
             }
         }
-        let mut note_block = HashMap::new();
+        let mut note_block = FxHashMap::default(); // LOOKUP
         for i in 0..26 {
             for powered in ["true", "false"] {
                 note_block.insert(
@@ -180,7 +181,7 @@ fn consts() -> &'static Consts {
                 );
             }
         }
-        let mut bed = HashMap::new();
+        let mut bed = FxHashMap::default(); // LOOKUP
         for (id, color) in DYE_COLORS.iter().enumerate() {
             if *color == "red" {
                 continue;
@@ -209,7 +210,7 @@ fn consts() -> &'static Consts {
                 );
             }
         }
-        let mut banner = HashMap::new();
+        let mut banner = FxHashMap::default(); // LOOKUP
         for (id, color) in DYE_COLORS.iter().enumerate() {
             if *color == "white" {
                 continue;
@@ -313,10 +314,10 @@ struct Section {
     has_data: bool,
     /// The `listTag`: instances in the order they were first seen.
     list: Vec<u32>,
-    seen: HashSet<u32>,
+    seen: FxHashSet<u32>, // LOOKUP
     /// `palette`: instance by palette id.
     palette: Vec<u32>,
-    palette_ids: HashMap<u32, i32>,
+    palette_ids: FxHashMap<u32, i32>, // LOOKUP
     to_fix: Vec<(usize, Vec<usize>)>,
     update: Vec<i32>,
     buffer: Vec<i32>,
@@ -331,9 +332,9 @@ impl Section {
             y,
             has_data,
             list: Vec::new(),
-            seen: HashSet::new(),
+            seen: FxHashSet::default(),
             palette: Vec::new(),
-            palette_ids: HashMap::new(),
+            palette_ids: FxHashMap::default(),
             to_fix: Vec::new(),
             update: Vec::new(),
             buffer: vec![0; 4096],
@@ -341,14 +342,14 @@ impl Section {
         }
     }
 
-    fn get_block(&self, pos: usize) -> u32 {
+    fn get_block(&self, pos: usize, air: u32) -> u32 {
         if pos <= 4095 {
             self.palette
                 .get(self.buffer[pos] as usize)
                 .copied()
-                .unwrap_or_else(|| consts().air)
+                .unwrap_or(air)
         } else {
-            consts().air
+            air
         }
     }
 
@@ -375,7 +376,7 @@ impl Section {
         }
     }
 
-    fn upgrade(&mut self, mut sides: i32) -> i32 {
+    fn upgrade(&mut self, mut sides: i32, c: &Consts, d: &bsd::Data) -> i32 {
         if !self.has_data {
             return sides;
         }
@@ -387,12 +388,10 @@ impl Section {
         };
         let data = nibbles("Data");
         let add_blocks = nibbles("Add");
-        let c = consts();
         self.seen.insert(c.air);
         self.palette.push(c.air);
         self.palette_ids.insert(c.air, 0);
         self.list.push(c.air);
-        let d = bsd::data();
         for idx in 0..4096usize {
             let (xx, yy, zz) = (idx & 15, idx >> 8 & 15, idx >> 4 & 15);
             let id = add_blocks.get(xx, yy, zz) << 12
@@ -415,12 +414,11 @@ impl Section {
         sides
     }
 
-    fn write(&self) -> Tag {
+    fn write(&self, c: &Consts) -> Tag {
         let mut section = self.raw.clone();
         if !self.has_data {
             return section;
         }
-        let c = consts();
         let palette: Vec<Tag> = self
             .list
             .iter()
@@ -480,6 +478,7 @@ fn relative(pos: i64, direction: Direction) -> i64 {
 }
 
 struct UpgradeChunk {
+    consts: &'static Consts,
     sides: i32,
     sections: Vec<Option<Section>>,
     /// `Int2ObjectLinkedOpenHashMap`: insertion order, a repeated key keeps its place.
@@ -503,11 +502,11 @@ impl UpgradeChunk {
     fn get_block(&self, pos: i64) -> u32 {
         if (0..=65535).contains(&pos) {
             match self.section(pos) {
-                Some(s) => s.get_block((pos & 4095) as usize),
-                None => consts().air,
+                Some(s) => s.get_block((pos & 4095) as usize, self.consts.air),
+                None => self.consts.air,
             }
         } else {
-            consts().air
+            self.consts.air
         }
     }
     fn set_block(&mut self, pos: i64, block: u32) {
@@ -518,30 +517,31 @@ impl UpgradeChunk {
         }
     }
     fn name(&self, pos: i64) -> &str {
-        &consts().states[self.get_block(pos) as usize].name
+        &self.consts.states[self.get_block(pos) as usize].name
     }
     fn state(&self, pos: i64) -> &State {
-        &consts().states[self.get_block(pos) as usize]
+        &self.consts.states[self.get_block(pos) as usize]
     }
 }
 
 /// `ChunkPalettedStorageFix.fix` over a chunk (`{Level: ...}`).
-pub(super) fn fix(chunk: &mut Tag) {
+pub(super) fn fix(chunk: &mut Tag) -> super::tables::Result {
     let Some(level) = chunk.get_mut("Level") else {
-        return;
+        return Ok(());
     };
     if !matches!(level.get("Sections"), Some(Tag::List(_))) {
-        return;
+        return Ok(());
     }
-    let new_level = upgrade_level(level);
-    *level = new_level;
+    *level = upgrade_level(level, bsd::data()?);
+    Ok(())
 }
 
-fn upgrade_level(level: &Tag) -> Tag {
-    let c = consts();
+fn upgrade_level(level: &Tag, data: &bsd::Data) -> Tag {
+    let c = consts(data);
     let x0 = as_int(level.get("xPos"), 0) << 4;
     let z0 = as_int(level.get("zPos"), 0) << 4;
     let mut chunk = UpgradeChunk {
+        consts: c,
         sides: 0,
         sections: (0..16).map(|_| None).collect(),
         block_entities: Vec::new(),
@@ -562,7 +562,7 @@ fn upgrade_level(level: &Tag) -> Tag {
     if let Some(Tag::List(sections)) = level.get("Sections") {
         for raw in sections {
             let mut section = Section::new(raw.clone());
-            chunk.sides = section.upgrade(chunk.sides);
+            chunk.sides = section.upgrade(chunk.sides, c, data);
             let y = section.y;
             if (0..16).contains(&y) {
                 chunk.sections[y as usize] = Some(section);
@@ -603,7 +603,7 @@ fn upgrade_level(level: &Tag) -> Tag {
     let mut indices = sunrise_core::nbt::Compound::new();
     let mut sections = Vec::new();
     for section in chunk.sections.iter().flatten() {
-        sections.push(section.write());
+        sections.push(section.write(c));
         indices.insert(
             key(&section.y.to_string()),
             Tag::IntArray(section.update.clone()),

@@ -3,52 +3,44 @@
 //! absent).
 use super::*;
 use crate::{chunk::BlockState, worldgen::generator::GeneratorData, worldgen::live::LiveFeatures};
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
+use sunrise_core::random::LegacyRandom;
 
 struct Fixture {
     registry: &'static BlockRegistry,
     behaviours: Behaviours,
 }
 
-fn fixture() -> Option<&'static Fixture> {
-    static FIXTURE: OnceLock<Option<Fixture>> = OnceLock::new();
-    FIXTURE
-        .get_or_init(|| {
-            let root = std::env::var_os("SUNRISE_RESOURCES")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../.local/sunrise-client")
-                        .join(sunrise_core::VANILLA_VERSION)
-                });
-            // Trees need the feature block-behaviour exports in the worldgen bundle.
-            if !root.join("block-behaviours.json").exists()
-                || !root.join("worldgen/blocks/block-properties.nbt").exists()
-            {
-                eprintln!("skipping growth tests: no resources at {}", root.display());
-                return None;
-            }
-            let registry: &'static BlockRegistry =
-                Box::leak(Box::new(data::load_registry(&root).expect("registry")));
-            let behaviours = Behaviours::load(registry, &root).expect("behaviours");
-            let data =
-                GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
-            let features = LiveFeatures::new(&data)
-                .expect("features")
-                .expect("feature bundle");
-            behaviours.set_live_features(Arc::new(features));
-            Some(Fixture {
-                registry,
-                behaviours,
-            })
-        })
-        .as_ref()
+/// The prepared block tables and worldgen bundle, loaded once per process. A test that reads them
+/// is a daily test (#7208).
+fn fixture() -> &'static Fixture {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        // Trees need the feature block-behaviour exports in the worldgen bundle.
+        let root = crate::prepared_test_root::prepared_root(&[&[
+            "facts.json",
+            "block-behaviours.json",
+            "worldgen/blocks/block-properties.nbt",
+        ]]);
+        let registry: &'static BlockRegistry =
+            Box::leak(Box::new(data::load_registry(&root).expect("registry")));
+        let behaviours = Behaviours::load(registry, &root).expect("behaviours");
+        let data = GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
+        let features = LiveFeatures::new(&data)
+            .expect("features")
+            .expect("feature bundle");
+        behaviours.set_live_features(Arc::new(features));
+        Fixture {
+            registry,
+            behaviours,
+        }
+    })
 }
 
 struct Level {
     blocks: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     events: Vec<LevelEvent>,
     biome: &'static str,
     day: i64,
@@ -76,7 +68,7 @@ impl LevelAccess for Level {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -124,7 +116,7 @@ impl World {
             level: Level {
                 blocks: HashMap::new(),
                 air: f.behaviours.air(),
-                random: LegacyRandom::new(seed),
+                random: LevelRandom::for_level(LegacyRandom::new(seed)),
                 events: Vec::new(),
                 biome: "minecraft:plains",
                 day: 6000,
@@ -188,7 +180,7 @@ impl World {
 }
 
 fn grow(sapling: &str, soil: &str, positions: &[(i32, i32)], log: &str) {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut grown = 0;
     for seed in 0..6 {
         let mut w = World::new(f, seed);
@@ -216,12 +208,14 @@ fn grow(sapling: &str, soil: &str, positions: &[(i32, i32)], log: &str) {
 }
 
 #[test]
+#[ignore = "daily"]
 fn oak_sapling_grows_with_bone_meal() {
     grow("oak_sapling", "grass_block", &[(0, 0)], "oak_log");
 }
 #[test]
+#[ignore = "daily"]
 fn a_tree_with_bees_fills_its_nest() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 3);
     w.floor("grass_block", 12);
     let origin = BlockPos::new(0, 64, 0);
@@ -237,7 +231,7 @@ fn a_tree_with_bees_fills_its_nest() {
         panic!("one block entity: {:?}", w.level.block_entities);
     };
     assert_eq!(w.name(*at), "minecraft:bee_nest");
-    let Some(sunrise_core::nbt::Tag::List(bees)) = nbt.get(&"bees".into()) else {
+    let Some(sunrise_core::nbt::Tag::List(bees)) = nbt.get_str("bees") else {
         panic!("bees: {nbt:?}");
     };
     assert!(
@@ -246,6 +240,7 @@ fn a_tree_with_bees_fills_its_nest() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn single_saplings_grow() {
     grow("birch_sapling", "dirt", &[(0, 0)], "birch_log");
     grow("spruce_sapling", "dirt", &[(0, 0)], "spruce_log");
@@ -255,6 +250,7 @@ fn single_saplings_grow() {
     grow("poplar_sapling", "grass_block", &[(0, 0)], "poplar_log");
 }
 #[test]
+#[ignore = "daily"]
 fn two_by_two_saplings_grow() {
     let square = [(0, 0), (1, 0), (0, 1), (1, 1)];
     grow("dark_oak_sapling", "grass_block", &square, "dark_oak_log");
@@ -263,8 +259,9 @@ fn two_by_two_saplings_grow() {
     grow("jungle_sapling", "grass_block", &square, "jungle_log");
 }
 #[test]
+#[ignore = "daily"]
 fn lone_dark_oak_sapling_cannot_grow() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 1);
     w.floor("grass_block", 4);
     let sapling = w.id("dark_oak_sapling", &[]);
@@ -275,8 +272,9 @@ fn lone_dark_oak_sapling_cannot_grow() {
 /// random tick reaches `TreeGrower.growTree` with no feature, the event still
 /// asks, and a feature a mod supplies grows. With none supplied it stays.
 #[test]
+#[ignore = "daily"]
 fn lone_dark_oak_sapling_grows_only_a_feature_a_mod_supplies() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     for supplied in [None, Some("minecraft:oak")] {
         let mut w = World::new(f, 3);
         w.level.supplied = supplied;
@@ -299,8 +297,9 @@ fn lone_dark_oak_sapling_grows_only_a_feature_a_mod_supplies() {
     }
 }
 #[test]
+#[ignore = "daily"]
 fn bone_meal_on_a_client_succeeds_only_where_its_level_can_tell() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 1);
     w.floor("grass_block", 4);
     let sapling = w.id("oak_sapling", &[]);
@@ -331,6 +330,7 @@ fn bone_meal_on_a_client_succeeds_only_where_its_level_can_tell() {
 /// ahead of the `BonemealableBlock` its template would give it, and the meal
 /// is used up with the growth particles and sound as vanilla's are.
 #[test]
+#[ignore = "daily"]
 fn bone_meal_answers_a_mod_blocks_three_questions() {
     /// A level whose bone meal answers are the test's.
     struct ModLevel<'a> {
@@ -358,7 +358,7 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -379,7 +379,7 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
             self.performed.push((pos, state));
         }
     }
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let b = &f.behaviours;
     let mut w = World::new(f, 1);
     w.floor("stone", 4);
@@ -501,8 +501,9 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn azalea_and_mangrove_grow() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     for (block, soil, log) in [
         ("azalea", "grass_block", "oak_log"),
         ("mangrove_propagule", "mud", "mangrove_log"),
@@ -525,8 +526,9 @@ fn azalea_and_mangrove_grow() {
     }
 }
 #[test]
+#[ignore = "daily"]
 fn random_ticks_advance_sapling_stage_then_grow() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 3);
     w.floor("grass_block", 8);
     let sapling = w.id("oak_sapling", &[]);
@@ -542,8 +544,9 @@ fn random_ticks_advance_sapling_stage_then_grow() {
     assert_eq!(w.name(pos), "minecraft:oak_log");
 }
 #[test]
+#[ignore = "daily"]
 fn grass_bone_meal_places_grass_and_flowers() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 7);
     w.floor("grass_block", 8);
     assert!(w.bone_meal(BlockPos::new(0, 63, 0)));
@@ -564,8 +567,9 @@ fn grass_bone_meal_places_grass_and_flowers() {
     );
 }
 #[test]
+#[ignore = "daily"]
 fn huge_mushroom_and_fungus_grow() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut grew = (false, false);
     for seed in 0..8 {
         let mut w = World::new(f, seed);
@@ -592,8 +596,9 @@ fn huge_mushroom_and_fungus_grow() {
     assert!(grew.1, "huge crimson fungus");
 }
 #[test]
+#[ignore = "daily"]
 fn crops_age_with_bone_meal() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 11);
     let farmland = w.id("farmland", &[]);
     let pos = BlockPos::new(0, 64, 0);
@@ -615,8 +620,9 @@ fn crops_age_with_bone_meal() {
 /// the use without growing anything, a failure leaves only `growWaterPlant`.
 /// The event's `isValidBonemealTarget` is the check `growCrop` runs.
 #[test]
+#[ignore = "daily"]
 fn a_settled_grow_crop_answer_skips_the_growth() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let b = &f.behaviours;
     let mut w = World::new(f, 1);
     w.floor("stone", 4);
@@ -675,8 +681,9 @@ fn a_settled_grow_crop_answer_skips_the_growth() {
     assert!(w.name(BlockPos::new(3, 64, 0)).ends_with("seagrass"));
 }
 #[test]
+#[ignore = "daily"]
 fn tall_flowers_and_seagrass() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 5);
     w.floor("dirt", 2);
     let fern = w.id("fern", &[]);
@@ -697,8 +704,9 @@ fn tall_flowers_and_seagrass() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn snowy_biomes_freeze_and_snow() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 1);
     w.level.biome = "minecraft:snowy_plains";
     w.floor("grass_block", 2);
@@ -724,12 +732,13 @@ fn snowy_biomes_freeze_and_snow() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_template_with_entities_and_no_blocks_places_them() {
     use {
         crate::worldgen::structure::{EntityInfo, Mirror, Rotation, StructureTemplate, save_nbt},
         sunrise_core::nbt::{Compound, JavaString, Tag},
     };
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let resources = f
         .behaviours
         .live_features()
@@ -796,8 +805,9 @@ fn a_template_with_entities_and_no_blocks_places_them() {
     }
 }
 #[test]
+#[ignore = "daily"]
 fn eyeblossoms_open_at_night_and_wake_neighbours() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 2);
     w.floor("grass_block", 4);
     let closed = w.id("closed_eyeblossom", &[]);
@@ -822,8 +832,9 @@ fn eyeblossoms_open_at_night_and_wake_neighbours() {
     assert!(w.level.events.iter().any(|e| matches!(e, LevelEvent::Sound { sound, .. } if &**sound == "minecraft:block.eyeblossom.open_long")));
 }
 #[test]
+#[ignore = "daily"]
 fn turtle_eggs_crack_at_dawn_on_sand() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 3);
     w.floor("sand", 1);
     let egg = w.id("turtle_egg", &[]);
@@ -840,8 +851,9 @@ fn turtle_eggs_crack_at_dawn_on_sand() {
     assert_eq!(w.name(pos), "minecraft:air", "hatched");
 }
 #[test]
+#[ignore = "daily"]
 fn sniffer_eggs_crack_twice_then_hatch_a_snifflet() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let mut w = World::new(f, 5);
     w.floor("moss_block", 1);
     let egg = w.id("sniffer_egg", &[]);
@@ -873,9 +885,10 @@ fn sniffer_eggs_crack_twice_then_hatch_a_snifflet() {
     )));
 }
 #[test]
+#[ignore = "daily"]
 fn a_non_strict_template_updates_its_shapes_and_neighbours() {
     use crate::worldgen::structure::{BlockInfo, Mirror, Rotation, StructureTemplate, save_nbt};
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let resources = f
         .behaviours
         .live_features()
@@ -966,8 +979,9 @@ fn crop_tick(
 }
 
 #[test]
+#[ignore = "daily"]
 fn the_crop_hook_decides_growth_and_keeps_vanillas_rolls() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let origin = BlockPos::new(0, 64, 0);
     let wheat = ("wheat", &[("age", "0")][..]);
     let (vanilla, rolled) = crop_tick(f, wheat, "farmland", None);

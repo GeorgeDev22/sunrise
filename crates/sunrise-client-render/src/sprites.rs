@@ -30,7 +30,17 @@ impl SpriteAnimation {
     /// Material categories follow the selected colour frame, without colour interpolation.
     pub(crate) fn material_pixels(&self, kind: usize, tick: u64) -> Option<&[u8]> {
         let frames = self.materials[kind].as_ref()?;
-        Some(&frames[self.frame(tick) % frames.len()])
+        Some(&frames[self.material_frame(kind, tick)?])
+    }
+    /// Which frame of its map of `kind` (0 normals, 1 specular) [`Self::material_pixels`] gives
+    /// at `tick`: always the first of a map with one frame.
+    pub(crate) fn material_frame(&self, kind: usize, tick: u64) -> Option<usize> {
+        let frames = self.materials[kind].as_ref()?;
+        Some(self.frame(tick) % frames.len())
+    }
+    #[cfg(test)]
+    pub(crate) fn set_materials(&mut self, materials: [Option<Vec<Vec<u8>>>; 2]) {
+        self.materials = materials.map(|m| m.map(Arc::new));
     }
     /// Polytone's `mode` on this animation, when it has one.
     pub fn mode(&self) -> Option<&sunrise_assets::animation::ClipMode> {
@@ -74,18 +84,56 @@ impl SpriteAnimation {
             }
         }
     }
-    pub fn resized_pixels(&self, frame: usize, width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn resized_pixels(&self, frame: usize, width: u32, height: u32) -> Result<Vec<u8>> {
         let source = self.pixels(frame);
-        let side = (source.len() / 4).isqrt() as u32;
-        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        let side = (source.len() / 4).isqrt();
+        let len = crate::hud::rgba_len([width, height])
+            .ok_or("sprite frame exceeds the address space")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)?;
+        let (width, height) = (width as usize, height as usize);
+        if width == 0 || height == 0 {
+            return Ok(out);
+        }
+        // Native-size copy (common for HUD atlas sprites).
+        if side == width && side == height {
+            out.extend_from_slice(source);
+            return Ok(out);
+        }
+        // Exact integer upscale (e.g. 16 -> 64 or 32 -> 64): avoid per-pixel
+        // divisions and duplicate finished scanlines with memcpy.
+        if side > 0 && width.is_multiple_of(side) && height.is_multiple_of(side) {
+            let scale_x = width / side;
+            let scale_y = height / side;
+            let dst_row_bytes = width * 4;
+            for sy in 0..side {
+                let src_row = &source[sy * side * 4..(sy + 1) * side * 4];
+                let row_start = out.len();
+                for px in src_row.as_chunks::<4>().0 {
+                    for _ in 0..scale_x {
+                        out.extend_from_slice(px);
+                    }
+                }
+                for _ in 1..scale_y {
+                    out.extend_from_within(row_start..row_start + dst_row_bytes);
+                }
+            }
+            return Ok(out);
+        }
+        // General nearest-neighbor resample: precompute source X byte offsets
+        // once so the inner loop performs no divisions.
+        let sample = |v: usize, dst: usize| (v as u64 * side as u64 / dst as u64) as usize;
+        let x_offsets: Vec<usize> = (0..width).map(|x| sample(x, width) * 4).collect();
         for y in 0..height {
-            for x in 0..width {
-                let offset = ((y * side / height * side + x * side / width) * 4) as usize;
+            let row = sample(y, height) * side * 4;
+            for &dx in &x_offsets {
+                let offset = row + dx;
                 out.extend_from_slice(&source[offset..offset + 4]);
             }
         }
-        out
+        Ok(out)
     }
+    /// Square RGBA bytes of `frame`; its edge may differ from the finished atlas edge `Sprites::size`.
     pub fn pixels(&self, frame: usize) -> &[u8] {
         &self.frames[frame]
     }
@@ -127,9 +175,13 @@ pub struct Sprites {
     /// Each layer's frames at the texture's own resolution (square), and the
     /// frame shown first.
     native: Vec<(u32, Arc<Vec<Vec<u8>>>, usize)>,
+    /// The first frame, at its own side, of each layer larger than the array's edge, set by
+    /// [`Sprites::finish`]: `RenderAssets::atlas_sprite_pixels` returns it unscaled, where the
+    /// array holds it shrunk to the edge.
+    pub(crate) oversized: std::collections::BTreeMap<u32, (u32, Vec<u8>)>,
     /// Each layer's LabPBR maps (`_n` normals, `_s` specular) beside its texture: their
     /// frames at their own resolution (square).
-    pbr: Vec<[Option<(u32, Vec<Vec<u8>>)>; 2]>,
+    pbr: Vec<[Option<(u32, Arc<Vec<Vec<u8>>>)>; 2]>,
     /// The layers' normal and specular maps at `pbr_size`, layer after layer, set by
     /// [`Sprites::finish`]: empty when no texture has either.
     pub normals: Vec<u8>,
@@ -221,18 +273,45 @@ fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
     size
 }
 /// Reduce data maps by selecting whole texels: material IDs and sentinel bytes cannot be averaged.
-fn shrink_map(frame: Vec<u8>, side: u32, max: u32) -> (u32, Vec<u8>) {
-    if side <= max || !side.is_power_of_two() || !max.is_power_of_two() {
-        return (side, frame);
+/// Nearest-resample a square RGBA frame directly into `out`.
+pub(crate) fn resample_into(frame: &[u8], from: u32, to: u32, out: &mut Vec<u8>) {
+    if from == 0 || to == 0 {
+        return;
     }
-    (max, resample(&frame, side, max))
-}
-/// Nearest-resample a square RGBA frame to another square size.
-pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
     if from == to {
-        return frame.to_vec();
+        out.extend_from_slice(frame);
+        return;
     }
-    let mut out = Vec::with_capacity((to * to * 4) as usize);
+    let from_usize = from as usize;
+    let to_usize = to as usize;
+    out.reserve(to_usize * to_usize * 4);
+    if to > from && to.is_multiple_of(from) {
+        let scale = to_usize / from_usize;
+        let row_bytes = to_usize * 4;
+        for src_row in frame.chunks_exact(from_usize * 4) {
+            let row_start = out.len();
+            for pixel in src_row.as_chunks::<4>().0 {
+                for _ in 0..scale {
+                    out.extend_from_slice(pixel);
+                }
+            }
+            for _ in 1..scale {
+                out.extend_from_within(row_start..row_start + row_bytes);
+            }
+        }
+        return;
+    }
+    if from > to && from.is_multiple_of(to) {
+        let step = from_usize / to_usize;
+        for row in 0..to_usize {
+            let src_row = row * step * from_usize;
+            for column in 0..to_usize {
+                let offset = (src_row + column * step) * 4;
+                out.extend_from_slice(&frame[offset..offset + 4]);
+            }
+        }
+        return;
+    }
     for row in 0..to {
         let source_row = row * from / to;
         for column in 0..to {
@@ -240,6 +319,11 @@ pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
             out.extend_from_slice(&frame[offset..offset + 4]);
         }
     }
+}
+/// Nearest-resample a square RGBA frame to another square size.
+pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((to * to * 4) as usize);
+    resample_into(frame, from, to, &mut out);
     out
 }
 impl Sprites {
@@ -251,11 +335,14 @@ impl Sprites {
         }
     }
     /// Sprites that reuse textures decoded by an earlier launch, kept in a
-    /// cache file in `root`.
+    /// cache file in `root`. A texture's decoded form stands for the sprite lists this load's
+    /// atlas sources gave, mods' included, and no other.
     pub fn with_disk_cache(root: &ResourceRoot) -> Self {
+        let listing = crate::atlas_sources::listing(root.source());
         Self {
             source: root.source().clone(),
-            disk: crate::sprite_cache::SpriteCache::open(root),
+            disk: crate::sprite_cache::SpriteCache::open(root, listing.fingerprint()),
+            materials: crate::atlas_sources::Materials::over(listing, root.source()).into(),
             ..Self::default()
         }
     }
@@ -275,6 +362,15 @@ impl Sprites {
     fn materials(&self) -> &crate::atlas_sources::Materials {
         self.materials
             .get_or_init(|| crate::atlas_sources::Materials::new(&self.source))
+    }
+    /// Every sprite a mod's sprite source made in the blocks atlas, by pixels or by naming a
+    /// texture, added though no model names it: the mod that made it looks it up after the
+    /// stitch. Each is the blocks atlas's sprite of its id, whatever the items atlas lists.
+    pub fn insert_mod_sprites(&mut self) -> Result<()> {
+        for id in self.materials().mod_sprites() {
+            self.insert_in_blocks(&id)?;
+        }
+        Ok(())
     }
     /// How many array layers the textures take.
     pub fn count(&self) -> usize {
@@ -309,14 +405,6 @@ impl Sprites {
     /// textures are scaled up by whole pixels, so UVs stay per layer.
     #[sunrise_mod_api_macros::replaceable]
     pub fn finish(&mut self) {
-        self.lay_out(true);
-    }
-    /// [`Sprites::finish`] for a server, which draws nothing: the layers'
-    /// size, but neither their pixels nor the animations' frames.
-    pub fn finish_without_pixels(&mut self) {
-        self.lay_out(false);
-    }
-    fn lay_out(&mut self, pixels: bool) {
         // Prefetched textures nothing inserted.
         self.ready = Default::default();
         let layers = self.native.len().max(1) as u64;
@@ -324,34 +412,30 @@ impl Sprites {
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
         let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
         let size = side_within(largest, layers, budget);
-        if pixels {
-            log::info!(
-                "Sunrise: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
-                budget >> 20
-            );
-        }
-        if !pixels {
-            self.pixels = Vec::new();
-            self.animations = Vec::new();
-            self.pbr = Vec::new();
-            self.size = size;
-            return;
-        }
-        let mut resized = Vec::with_capacity(self.native.len());
+        log::info!(
+            "Sunrise: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
+            budget >> 20
+        );
         self.pixels.clear();
+        self.pixels
+            .reserve(self.native.len() * (size * size * 4) as usize);
+        self.oversized = oversized_frames(&self.native, size);
         for (from, frames, initial) in &self.native {
-            // Native frames already match the atlas size: share the immutable
-            // buffers with animations rather than copying every frame again.
-            let frames: Arc<Vec<Vec<u8>>> = if *from == size {
-                Arc::clone(frames)
-            } else {
-                Arc::new(frames.iter().map(|f| resample(f, *from, size)).collect())
-            };
-            self.pixels.extend_from_slice(&frames[*initial]);
-            resized.push(frames);
+            resample_into(&frames[*initial], *from, size, &mut self.pixels);
         }
+        // Share native frames at or below `size`; downsample budget-clamped oversized frames once here.
         for animation in &mut self.animations {
-            animation.frames = resized[animation.layer as usize].clone();
+            let (from, frames, _) = &self.native[animation.layer as usize];
+            animation.frames = if *from > size {
+                Arc::new(
+                    frames
+                        .iter()
+                        .map(|frame| resample(frame, *from, size))
+                        .collect(),
+                )
+            } else {
+                Arc::clone(frames)
+            };
         }
         self.size = size;
         self.normals.clear();
@@ -366,12 +450,21 @@ impl Sprites {
             for animation in &mut self.animations {
                 animation.materials = self.pbr[animation.layer as usize].each_ref().map(|map| {
                     map.as_ref().map(|(from, frames)| {
-                        Arc::new(
-                            frames
-                                .iter()
-                                .map(|frame| resample(frame, *from, pbr_size))
-                                .collect(),
-                        )
+                        if *from != pbr_size
+                            && (*from > pbr_size
+                                || !from.is_power_of_two()
+                                || !pbr_size.is_power_of_two())
+                        {
+                            // Pre-scale oversized or non-power-of-two companions once at load to avoid retaining oversized frames or per-tick resampling.
+                            Arc::new(
+                                frames
+                                    .iter()
+                                    .map(|frame| resample(frame, *from, pbr_size))
+                                    .collect(),
+                            )
+                        } else {
+                            Arc::clone(frames)
+                        }
                     })
                 });
             }
@@ -383,9 +476,7 @@ impl Sprites {
                     match map {
                         Some((from, frames)) => {
                             let initial = self.native[layer].2 % frames.len();
-                            let (from, pixels) =
-                                shrink_map(frames[initial].clone(), from, pbr_size);
-                            out.extend(resample(&pixels, from, pbr_size));
+                            resample_into(&frames[initial], from, pbr_size, out);
                         }
                         None => out.extend(none.repeat((pbr_size * pbr_size) as usize)),
                     }
@@ -404,6 +495,36 @@ impl Sprites {
             Some(layer) => Ok(layer),
             None => self.load(name, Lookup::Model),
         }
+    }
+    /// Load a sprite id or resource file into [`Sprites::files`] without substituting the
+    /// missing texture on error and without a synthetic byte cap.
+    pub fn try_insert_texture_file(&mut self, name: &str) -> Result<u32> {
+        if let Some(layer) = self.files.get(name) {
+            return Ok(*layer);
+        }
+        let path = if name.contains(':') {
+            crate::atlas_sources::texture_resource(name, "textures")
+        } else {
+            name.to_owned()
+        };
+        let bytes = self.source.read(&path)?;
+        self.load(name, Lookup::File(&bytes))
+    }
+    /// Whether `name` reads as a PNG, without adding a layer: what a caller checks before it
+    /// commits a texture slot to a file that may never be used.
+    pub fn texture_file_readable(&self, name: &str) -> Result<()> {
+        if self.files.contains_key(name) {
+            return Ok(());
+        }
+        let path = if name.contains(':') {
+            crate::atlas_sources::texture_resource(name, "textures")
+        } else {
+            name.to_owned()
+        };
+        let bytes = self.source.read(&path)?;
+        crate::hud::png_bytes_size(&bytes)
+            .map(|_| ())
+            .ok_or_else(|| format!("{name} is not a PNG").into())
     }
     /// Load a sprite id or resource file only when its PNG fits the byte limit,
     /// including cached layers. The checked bytes are reused when decoding.
@@ -746,8 +867,8 @@ impl Sprites {
                 Self::decode_file(&self.source, &file, name).ok()
             }
             generated => {
-                let image = crate::atlas_sources::generate(generated, &|texture| {
-                    let file = crate::atlas_sources::texture_resource(texture, "textures");
+                let image = crate::atlas_sources::generate(generated, &|texture, directory| {
+                    let file = crate::atlas_sources::texture_resource(texture, directory);
                     read_rgba(&self.source, &file).ok()
                 })?;
                 Self::decode_image(name, None, image).ok()
@@ -844,6 +965,22 @@ impl Sprites {
                 .any(|p| p[3] != 0 && p[3] != 255),
         })
     }
+    /// A 16 x 16 opaque white sprite under `name`: what a flat colour is drawn from, tinted.
+    pub fn insert_flat(&mut self, name: &str) -> Result<u32> {
+        self.register(
+            name,
+            crate::sprite_cache::Decoded {
+                side: 16,
+                frames: vec![[255u8; 16 * 16 * 4].to_vec()],
+                animation: None,
+                strategy: Default::default(),
+                alpha_cutoff_bias: 0.0,
+                has_transparent: false,
+                opaque: true,
+                translucent: false,
+            },
+        )
+    }
     /// Give a decoded texture its layer (or the one an identical still has).
     #[sunrise_mod_api_macros::replaceable]
     fn register(&mut self, name: &str, decoded: crate::sprite_cache::Decoded) -> Result<u32> {
@@ -866,11 +1003,15 @@ impl Sprites {
         let pbr = match name.split_once(':') {
             Some(_) if labpbr_maps() => {
                 let path = crate::atlas_sources::texture_resource(name, "textures");
-                ["_n", "_s"]
-                    .map(|suffix| pbr_map(&self.source, &path, suffix, count, animation.as_ref()))
+                ["_n", "_s"].map(|suffix| {
+                    pbr_map(&self.source, &path, suffix, count, animation.as_ref())
+                        .map(|(side, frames)| (side, Arc::new(frames)))
+                })
             }
-            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"]
-                .map(|suffix| pbr_map(&self.source, name, suffix, count, animation.as_ref())),
+            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"].map(|suffix| {
+                pbr_map(&self.source, name, suffix, count, animation.as_ref())
+                    .map(|(side, frames)| (side, Arc::new(frames)))
+            }),
             _ => [None, None],
         };
         let settings = crate::mipmap::Settings {
@@ -1100,6 +1241,20 @@ pub(crate) fn sprite_mipmap_limit(requested: u32, size: u32, minimum: u32, avail
     requested.saturating_add(upscale).min(available - 1)
 }
 
+/// The frame each layer of `native` larger than the array's edge `size` starts on, at its own
+/// side, by layer: what [`Sprites::finish`] keeps in [`Sprites::oversized`].
+pub(crate) fn oversized_frames(
+    native: &[(u32, Arc<Vec<Vec<u8>>>, usize)],
+    size: u32,
+) -> std::collections::BTreeMap<u32, (u32, Vec<u8>)> {
+    native
+        .iter()
+        .enumerate()
+        .filter(|(_, (from, _, _))| *from > size)
+        .map(|(layer, (from, frames, initial))| (layer as u32, (*from, frames[*initial].clone())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,20 +1404,32 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn native_frames_at_atlas_size_are_shared_without_resampling() {
+    fn decoded_animation_and_companion_frames_stay_shared_while_atlas_expands_initial_frame() {
         let pixels = vec![
             [10, 20, 30, 255].repeat((SPRITE_SIZE * SPRITE_SIZE) as usize),
             [40, 50, 60, 255].repeat((SPRITE_SIZE * SPRITE_SIZE) as usize),
         ];
         let native = Arc::new(pixels.clone());
         let smaller = Arc::new(vec![vec![12; 8 * 8 * 4], vec![34; 8 * 8 * 4]]);
+        let smaller_spec = Arc::new(vec![
+            [11, 22, 33, 255].repeat(8 * 8),
+            [44, 55, 66, 255].repeat(8 * 8),
+        ]);
+        let oversized_side = SPRITE_SIZE * 2;
+        let oversized_norm = Arc::new(vec![
+            [70, 80, 90, 255].repeat((oversized_side * oversized_side) as usize),
+            [100, 110, 120, 255].repeat((oversized_side * oversized_side) as usize),
+        ]);
         let metadata = r#"{"frametime":2}"#;
         let mut sprites = Sprites {
             native: vec![
                 (SPRITE_SIZE, Arc::clone(&native), 1),
                 (8, Arc::clone(&smaller), 0),
             ],
-            pbr: vec![[None, None], [None, None]],
+            pbr: vec![
+                [Some((oversized_side, Arc::clone(&oversized_norm))), None],
+                [None, Some((8, Arc::clone(&smaller_spec)))],
+            ],
             animations: vec![
                 test_frames(0, pixels.clone(), metadata),
                 test_frames(1, smaller.as_ref().clone(), metadata),
@@ -1271,11 +1438,88 @@ mod tests {
         };
         sprites.finish();
         assert!(Arc::ptr_eq(&sprites.animations[0].frames, &native));
-        assert!(!Arc::ptr_eq(&sprites.animations[1].frames, &smaller));
+        assert!(Arc::ptr_eq(&sprites.animations[1].frames, &smaller));
+        assert!(Arc::ptr_eq(
+            sprites.animations[1].materials[1].as_ref().unwrap(),
+            &smaller_spec,
+        ));
+        let shrunk_norm = sprites.animations[0].materials[0].as_ref().unwrap();
+        assert_eq!(
+            shrunk_norm[0],
+            resample(&oversized_norm[0], oversized_side, sprites.pbr_size)
+        );
+        assert_eq!(
+            shrunk_norm[1],
+            resample(&oversized_norm[1], oversized_side, sprites.pbr_size)
+        );
         assert_eq!(sprites.animations[0].pixels(1), pixels[1].as_slice());
+        assert_eq!(sprites.animations[1].pixels(0), smaller[0].as_slice());
         let resized = resample(&smaller[0], 8, SPRITE_SIZE);
-        assert_eq!(sprites.animations[1].pixels(0), resized.as_slice());
+        assert_eq!(
+            sprites.animations[1]
+                .resized_pixels(0, SPRITE_SIZE, SPRITE_SIZE)
+                .unwrap(),
+            resized
+        );
         assert_eq!(&sprites.pixels[..pixels[1].len()], pixels[1].as_slice());
+        assert_eq!(&sprites.pixels[pixels[1].len()..], resized.as_slice());
+        let spec_layer = (sprites.pbr_size * sprites.pbr_size * 4) as usize;
+        assert_eq!(
+            &sprites.specular[spec_layer..],
+            resample(&smaller_spec[0], 8, sprites.pbr_size).as_slice()
+        );
+    }
+    #[test]
+    fn budget_clamped_color_and_non_pot_companion_animations_prescale_at_load() {
+        let oversized_color = Arc::new(vec![
+            [1, 2, 3, 255].repeat(512 * 512),
+            [4, 5, 6, 255].repeat(512 * 512),
+        ]);
+        let non_pot_norm = Arc::new(vec![
+            [10, 20, 30, 255].repeat(48 * 48),
+            [40, 50, 60, 255].repeat(48 * 48),
+        ]);
+        let filler = Arc::new(vec![vec![0; 16 * 16 * 4]]);
+        let mut native = Vec::with_capacity(1300);
+        let mut pbr = Vec::with_capacity(1300);
+        native.push((512, Arc::clone(&oversized_color), 1));
+        pbr.push([Some((48, Arc::clone(&non_pot_norm))), None]);
+        for _ in 1..1300 {
+            native.push((16, Arc::clone(&filler), 0));
+            pbr.push([None, None]);
+        }
+        let mut sprites = Sprites {
+            native,
+            pbr,
+            animations: vec![test_frames(
+                0,
+                vec![vec![0; 16 * 16 * 4], vec![0; 16 * 16 * 4]],
+                r#"{"frametime":2}"#,
+            )],
+            ..Default::default()
+        };
+        sprites.finish();
+        assert_eq!(sprites.size, 128);
+        assert_eq!(sprites.pbr_size, 64);
+        assert!(!Arc::ptr_eq(
+            &sprites.animations[0].frames,
+            &oversized_color
+        ));
+        assert_eq!(sprites.animations[0].pixels(0).len(), 128 * 128 * 4);
+        assert_eq!(
+            sprites.animations[0].pixels(1),
+            resample(&oversized_color[1], 512, 128).as_slice()
+        );
+        assert_eq!(
+            sprites
+                .oversized
+                .get(&0)
+                .map(|(side, px)| (*side, px.as_slice())),
+            Some((512, oversized_color[1].as_slice()))
+        );
+        let prescaled_norm = sprites.animations[0].materials[0].as_ref().unwrap();
+        assert_eq!(prescaled_norm[0].len(), 64 * 64 * 4);
+        assert_eq!(prescaled_norm[0], resample(&non_pot_norm[0], 48, 64));
     }
     #[test]
     fn the_texture_budget_picks_the_largest_side_that_fits() {
@@ -1305,14 +1549,17 @@ mod tests {
             [0, 0, 0, 0],
         ]
         .concat();
-        assert_eq!(shrink_map(frame, 2, 1), (1, vec![200, 100, 0, 255]));
+        assert_eq!(resample(&frame, 2, 1), vec![200, 100, 0, 255]);
         let mut sprites = Sprites {
             native: vec![
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
             ],
             pbr: vec![
-                [Some((16, vec![[9, 8, 7, 6].repeat(16 * 16)])), None],
+                [
+                    Some((16, Arc::new(vec![[9, 8, 7, 6].repeat(16 * 16)]))),
+                    None,
+                ],
                 [None, None],
             ],
             ..Default::default()
@@ -1771,10 +2018,43 @@ mod tests {
     fn hud_animation_resampling_uses_the_actual_frame_size() {
         for size in [16, 32, 64] {
             let animation = test_animation(size, 0);
-            let resized = animation.resized_pixels(1, 16, 16);
+            let resized = animation.resized_pixels(1, 16, 16).unwrap();
             let last = (15 * size / 16) as u8;
             assert_eq!(&resized[15 * 4..16 * 4], &[last, 0, 99, 255]);
             assert_eq!(&resized[255 * 4..256 * 4], &[last, last, 99, 255]);
+        }
+    }
+
+    #[test]
+    fn resized_pixels_fast_paths_match_nearest_neighbor_reference() {
+        let reference = |src: &[u8], width: usize, height: usize| {
+            let side = (src.len() / 4).isqrt();
+            let mut out = Vec::with_capacity(width * height * 4);
+            for y in 0..height {
+                let sy = (y as u64 * side as u64 / height as u64) as usize;
+                for x in 0..width {
+                    let sx = (x as u64 * side as u64 / width as u64) as usize;
+                    let off = (sy * side + sx) * 4;
+                    out.extend_from_slice(&src[off..off + 4]);
+                }
+            }
+            out
+        };
+        for (src_side, dst_w, dst_h) in [
+            (1, 1, 1),
+            (1, 5, 7),
+            (3, 5, 7),
+            (8, 4, 16),
+            (16, 16, 16),
+            (16, 64, 64),
+            (16, 10, 24),
+            (4, 8, 12),
+            (4, 6, 10),
+        ] {
+            let animation = test_animation(src_side, 0);
+            let got = animation.resized_pixels(1, dst_w, dst_h).unwrap();
+            let expected = reference(animation.pixels(1), dst_w as usize, dst_h as usize);
+            assert_eq!(got, expected, "size {src_side} -> {dst_w}x{dst_h}");
         }
     }
 
@@ -1802,8 +2082,12 @@ mod tests {
                 animation.pixels(animation.frame(1))
             );
             assert_ne!(
-                animation.resized_pixels(animation.frame(0), 16, 16),
-                animation.resized_pixels(animation.frame(1), 16, 16)
+                animation
+                    .resized_pixels(animation.frame(0), 16, 16)
+                    .unwrap(),
+                animation
+                    .resized_pixels(animation.frame(1), 16, 16)
+                    .unwrap()
             );
             assert_eq!(
                 animation.pixels(animation.frame(0)).len(),
@@ -2052,8 +2336,18 @@ mod tests {
         };
         // Two columns of key colours, recoloured to the target palette's two colours.
         write("block/base.png", 2, 1, &[10, 20, 30, 255, 40, 50, 60, 255]);
-        write("trim/key.png", 2, 1, &[10, 20, 30, 255, 40, 50, 60, 255]);
-        write("trim/red.png", 2, 1, &[200, 0, 0, 255, 0, 200, 0, 255]);
+        write(
+            "palettes/trim/key.png",
+            2,
+            1,
+            &[10, 20, 30, 255, 40, 50, 60, 255],
+        );
+        write(
+            "palettes/trim/red.png",
+            2,
+            1,
+            &[200, 0, 0, 255, 0, 200, 0, 255],
+        );
         let atlases = root.join("assets/minecraft/atlases");
         fs::create_dir_all(&atlases).unwrap();
         fs::write(
@@ -2253,6 +2547,178 @@ mod tests {
         assert_eq!(sprites.files["demo:block/cut"], raw);
         assert_eq!(sprites.layers["demo:block/cut"], model);
         assert_eq!(first_texel(&sprites, model), [255, 0, 0, 255]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A 16 x 16 sprite of one colour, as a mod's source makes it.
+    fn flat(sprite: &str, rgb: [u8; 3]) -> mod_api::SpriteSourceOutput {
+        mod_api::SpriteSourceOutput::Pixels {
+            sprite: mod_api::Identifier::parse(sprite).unwrap(),
+            width: 16,
+            height: 16,
+            rgba: [rgb[0], rgb[1], rgb[2], 255].repeat(256),
+        }
+    }
+    const OWN: &str = r#"{"sources":[{"type":"srcsprites:own"}]}"#;
+
+    /// What a mod's sources make in the blocks atlas is published in the block arrays though no
+    /// model names it, whether it made pixels or named a texture; an id both atlases list keeps
+    /// two sprites, the blocks atlas's found by name and the items atlas's as the model material;
+    /// and what the items atlas alone lists is no blocks sprite.
+    #[test]
+    fn a_mods_sprites_are_published_by_atlas_whether_or_not_a_model_names_them() {
+        let root = atlas_root("mod-published", OWN, Some(OWN));
+        let source = ResourceSource::directory(root.clone());
+        let mods =
+            crate::atlas_sources::test_mods::Mods::new(&["srcsprites:own"], |atlas, _, _, _| {
+                match atlas.path() {
+                    "blocks" => vec![
+                        flat("srcsprites:pixels", [1, 2, 3]),
+                        flat("srcsprites:same", [10, 0, 0]),
+                        mod_api::SpriteSourceOutput::Texture {
+                            sprite: mod_api::Identifier::parse("srcsprites:alias").unwrap(),
+                            texture: mod_api::Identifier::parse("demo:block/sheet").unwrap(),
+                        },
+                    ],
+                    _ => vec![
+                        flat("srcsprites:same", [20, 0, 0]),
+                        flat("srcsprites:items_only", [30, 0, 0]),
+                    ],
+                }
+            });
+        crate::atlas_sources::shared(&source, &mods);
+        let mut sprites = Sprites::new(source);
+        sprites.insert_mod_sprites().unwrap();
+        let blocks = |sprites: &Sprites, name: &str| first_texel(sprites, sprites.layers[name]);
+        assert_eq!(blocks(&sprites, "srcsprites:pixels"), [1, 2, 3, 255]);
+        assert_eq!(
+            blocks(&sprites, "srcsprites:alias"),
+            [255, 0, 0, 255],
+            "the sheet's own first texel: a texture no model names"
+        );
+        assert_eq!(blocks(&sprites, "srcsprites:same"), [10, 0, 0, 255]);
+        assert!(!sprites.layers.contains_key("srcsprites:items_only"));
+        // A model naming the id gets the items atlas's sprite; the blocks atlas's stays.
+        let model = sprites.insert("srcsprites:same").unwrap();
+        assert_eq!(first_texel(&sprites, model), [20, 0, 0, 255]);
+        assert_eq!(blocks(&sprites, "srcsprites:same"), [10, 0, 0, 255]);
+        let items_only = sprites.insert("srcsprites:items_only").unwrap();
+        assert_eq!(first_texel(&sprites, items_only), [30, 0, 0, 255]);
+        assert!(!sprites.layers.contains_key("srcsprites:items_only"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A sprite a mod's source removes is the missing texture where a model names it.
+    #[test]
+    fn a_sprite_a_mods_source_removes_is_missing() {
+        let both = r#"{"sources":[{"type":"minecraft:unstitch","resource":"demo:block/sheet","divisor_x":2,
+            "divisor_y":2,"regions":[{"sprite":"demo:block/cut","x":0,"y":0,"width":1,"height":1},
+            {"sprite":"demo:block/kept","x":1,"y":0,"width":1,"height":1}]},
+            {"type":"srcsprites:own"}]}"#;
+        let root = atlas_root("mod-removed", both, None);
+        let source = ResourceSource::directory(root.clone());
+        let mods = crate::atlas_sources::test_mods::Mods::new(&["srcsprites:own"], |_, _, _, _| {
+            vec![mod_api::SpriteSourceOutput::Remove {
+                sprite: mod_api::Identifier::parse("demo:block/cut").unwrap(),
+            }]
+        });
+        crate::atlas_sources::shared(&source, &mods);
+        let mut sprites = Sprites::new(source);
+        let cut = sprites.insert("demo:block/cut").unwrap();
+        assert_eq!(
+            first_texel(&sprites, cut),
+            [0, 0, 0, 255],
+            "the missing texture"
+        );
+        let kept = sprites.insert("demo:block/kept").unwrap();
+        assert_eq!(first_texel(&sprites, kept), [0, 255, 0, 255]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Code answers a definition differently with no file changed: a warm cache serves what the
+    /// listing of that load gave, never an older answer, for pixels changed, a sprite removed and
+    /// an alias whose texture is missing (the failed origin leaves the next atlas's sprite).
+    #[test]
+    fn a_warm_cache_never_serves_what_the_mods_answered_in_an_earlier_load() {
+        let root = atlas_root("mod-warm", OWN, Some(OWN));
+        let load = |outputs: Vec<mod_api::SpriteSourceOutput>| {
+            let resources = ResourceRoot::directory(root.clone());
+            let outputs = Arc::new(outputs);
+            let mods = crate::atlas_sources::test_mods::Mods::new(
+                &["srcsprites:own"],
+                move |atlas, _, _, _| {
+                    if atlas.path() == "items" {
+                        Vec::new()
+                    } else {
+                        outputs.to_vec()
+                    }
+                },
+            );
+            crate::atlas_sources::shared(resources.source(), &mods);
+            let mut sprites = Sprites::with_disk_cache(&resources);
+            let layer = sprites.insert("srcsprites:a").unwrap();
+            sprites.save_disk_cache();
+            first_texel(&sprites, layer)
+        };
+        let alias = |texture: &str| mod_api::SpriteSourceOutput::Texture {
+            sprite: mod_api::Identifier::parse("srcsprites:a").unwrap(),
+            texture: mod_api::Identifier::parse(texture).unwrap(),
+        };
+        assert_eq!(load(vec![flat("srcsprites:a", [1, 2, 3])]), [1, 2, 3, 255]);
+        assert_eq!(load(vec![flat("srcsprites:a", [1, 2, 3])]), [1, 2, 3, 255]);
+        assert_eq!(
+            load(vec![flat("srcsprites:a", [9, 9, 9])]),
+            [9, 9, 9, 255],
+            "other pixels, the same files"
+        );
+        assert_eq!(load(vec![alias("demo:block/sheet")]), [255, 0, 0, 255]);
+        assert_eq!(
+            load(vec![alias("demo:block/not_there")]),
+            [0, 0, 0, 255],
+            "an alias to nothing is the missing texture, not the sheet's cached pixels"
+        );
+        assert_eq!(
+            load(Vec::new()),
+            [0, 0, 0, 255],
+            "a sprite no source lists any more is missing"
+        );
+        assert_eq!(load(vec![flat("srcsprites:a", [1, 2, 3])]), [1, 2, 3, 255]);
+        assert_eq!(
+            load(vec![
+                flat("srcsprites:a", [1, 2, 3]),
+                mod_api::SpriteSourceOutput::Remove {
+                    sprite: mod_api::Identifier::parse("srcsprites:a").unwrap(),
+                },
+            ]),
+            [0, 0, 0, 255],
+            "listed in this load and removed in it: gone, not the cached pixels"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The items atlas lists the id with a cut that does not finish, so the blocks atlas's sprite
+    /// of the mod's answer is the model's material; a warm cache follows that answer when it
+    /// changes with no file changed.
+    #[test]
+    fn a_failed_items_origin_leaves_the_mods_blocks_sprite_in_a_warm_cache() {
+        let outside = r#"{"sources":[{"type":"minecraft:unstitch","resource":"demo:block/sheet",
+            "divisor_x":2,"regions":[{"sprite":"srcsprites:a","x":2,"y":0,"width":1,"height":1}]}]}"#;
+        let root = atlas_root("mod-failed-items", OWN, Some(outside));
+        let load = |rgb: [u8; 3]| {
+            let resources = ResourceRoot::directory(root.clone());
+            let mods = crate::atlas_sources::test_mods::Mods::new(
+                &["srcsprites:own"],
+                move |_, _, _, _| vec![flat("srcsprites:a", rgb)],
+            );
+            crate::atlas_sources::shared(resources.source(), &mods);
+            let mut sprites = Sprites::with_disk_cache(&resources);
+            let layer = sprites.insert("srcsprites:a").unwrap();
+            sprites.save_disk_cache();
+            first_texel(&sprites, layer)
+        };
+        assert_eq!(load([1, 2, 3]), [1, 2, 3, 255]);
+        assert_eq!(load([1, 2, 3]), [1, 2, 3, 255]);
+        assert_eq!(load([4, 5, 6]), [4, 5, 6, 255]);
         fs::remove_dir_all(&root).unwrap();
     }
 }

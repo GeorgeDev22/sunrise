@@ -12,10 +12,11 @@ import random
 import subprocess
 import zipfile
 
-try:
-    from . import lab
-except ImportError:
-    import lab
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab
 
 
 def corpus():
@@ -178,10 +179,10 @@ def main():
     dependency_path = os.pathsep.join(map(str, libraries))
     run(["javac", "--release", str(lock["minecraft"]["java_major"]), "-proc:none",
          "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", str(classes), str(source)])
-    run(["cargo", "build", "--release", "--bin", "sunrise-parity"])
+    run(["cargo", "build", "--profile", "fast", "--bin", "sunrise-parity"])
     # Ask Cargo for its artifact path so custom target directories work too.
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=lab.ROOT, text=True))
-    binary = Path(metadata["target_directory"]) / "release" / ("sunrise-parity.exe" if os.name == "nt" else "sunrise-parity")
+    binary = Path(metadata["target_directory"]) / "fast" / ("sunrise-parity.exe" if os.name == "nt" else "sunrise-parity")
     candidate = build / "rust.txt"
     with inputs.open("rb") as stdin, candidate.open("wb") as stdout:
         run([str(binary)], stdin=stdin, stdout=stdout)
