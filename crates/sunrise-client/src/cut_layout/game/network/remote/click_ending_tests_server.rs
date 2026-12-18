@@ -269,8 +269,7 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                 (false, vec!["use_item_on"], None),
                 "onto another cart"
             );
-            // AbstractMinecart.createMinecart snaps the new cart 0.1 up before the box is tested:
-            // a cart under that box's floor is no obstacle, one in the snapped box's top is.
+            // AbstractMinecart.createMinecart snaps 0.1 up before the box test: below its floor passes, inside its top fails.
             for (id, y, x, swung) in [(902, 63.38, 4, true), (903, 64.78, 6, false)] {
                 add_cart(game, lp, id, Vec3::new(f64::from(x) + 0.5, y, 6.5));
                 assert_eq!(
@@ -288,9 +287,7 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
                     "a cart at y={y} against the snapped box"
                 );
             }
-            // A rail over a tagged non-rail stone selects the tagged stone below, which has no
-            // BaseRail shape to snap to: the spawn stays at 64.0625 and a cart at 64.78 is no
-            // obstacle, while clicking the tagged stone itself succeeds with no snap.
+            // A rail over tagged non-rail stone selects the stone below with no snap, so 64.78 clears and clicking the stone succeeds.
             let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
             let id = |registry: &str, name: &str| builtin.get(registry).unwrap().id(name).unwrap();
             game.remote_update_tags(
@@ -406,8 +403,7 @@ fn an_ender_eye_a_compass_and_a_minecart_end_the_click_where_vanilla_does() {
             assert!(lp.common.pl.cooldowns.is_on_cooldown("test:cart"));
             game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
 
-            // Looking straight down at the filled frame underfoot: the eye's useOn and its use
-            // both PASS, so the off hand's torch is tried.
+            // Looking straight down at a filled frame underfoot: eye useOn and use both PASS, so the off-hand torch runs.
             (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 90.0);
             assert_eq!(
                 click(

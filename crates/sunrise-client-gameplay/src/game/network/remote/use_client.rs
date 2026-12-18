@@ -356,8 +356,7 @@ impl crate::game::ClientGame<'_> {
                 self.remote_use_instrument(lp, held);
                 return true;
             }
-            // EnderEyeItem.use: startUsingItem, with or without a stronghold to throw the eye at
-            // (a frame its own ray meets PASSed before, in remote_use_item).
+            // EnderEyeItem.use starts using with or without a stronghold (an aimed frame already PASSed in remote_use_item).
             "minecraft:ender_eye" => true,
             // Item.use: a kinetic weapon starts being used.
             id if sunrise_sim::spear_sim::Kinetic::of(id).is_some() => true,

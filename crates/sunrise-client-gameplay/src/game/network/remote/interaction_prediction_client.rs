@@ -432,8 +432,7 @@ impl crate::game::ClientGame<'_> {
                 });
                 if let Some(answer) = self.remote_mob_takes(lp, key, hand) {
                     self.remote_feed_particles(lp, key, hand);
-                    // As for the objects above, only SUCCESS swings the hand: a
-                    // CONSUME ends the click without one.
+                    // Only SUCCESS swings the hand; CONSUME ends the click without one.
                     if answer.result() == mod_api::InteractionResult::Success {
                         self.with_hand(lp, hand, |g, lp| g.swing_hand(lp, hand, animation));
                     }
@@ -928,20 +927,17 @@ impl crate::game::ClientGame<'_> {
                 return true;
             }
             "minecraft:ender_eye" if self.frame_takes_eye(lp, hit.pos) => {
-                // EnderEyeItem.useOn on a client level: SUCCESS into a frame without an eye
-                // (the server sets it), this hand swings and the click ends.
+                // EnderEyeItem.useOn: SUCCESS into an empty frame (the server sets it), swing and end the click.
                 self.with_hand(lp, hand, |g, lp| g.swing_hand(lp, hand, animation));
                 return true;
             }
             "minecraft:compass" if &*self.block_name(lp, hit.pos) == "minecraft:lodestone" => {
-                // CompassItem.useOn on a lodestone: SUCCESS on this client too (it links the
-                // compass), this hand swings and the click ends.
+                // CompassItem.useOn on a lodestone: SUCCESS on the client too, swing and end the click.
                 self.with_hand(lp, hand, |g, lp| g.swing_hand(lp, hand, animation));
                 return true;
             }
             item if sunrise_gameplay_common::game::minecarts::CartKind::from_id(item).is_some() => {
-                // MinecartItem.useOn: SUCCESS shrinks the stack and swings (the server spawns the
-                // cart); FAIL is no swing. Either ends the click.
+                // MinecartItem.useOn: SUCCESS shrinks the stack and swings; FAIL does not swing; both end the click.
                 match self.minecart_use(lp, item, hit.pos) {
                     MinecartUse::Fail | MinecartUse::NotMinecart => return true,
                     MinecartUse::Spawn(_) => {
