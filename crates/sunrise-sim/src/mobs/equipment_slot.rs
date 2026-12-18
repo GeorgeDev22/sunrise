@@ -1,7 +1,10 @@
 //! `EquipmentSlot` and what a mob may wear or holds in each, for both sides: the server's
 //! dispenser and commands, and the client's prediction of a player's equip-on-interact click.
+use super::Species;
 use super::equine::is_equine;
-use super::{Mob, Species};
+use super::sulfur_cube;
+use crate::items::Items;
+use crate::mobs::{Mob, MobSyncedRef};
 use std::sync::Arc;
 
 /// `EquipmentSlot`.
@@ -16,6 +19,7 @@ pub enum Slot {
     Body,
     Saddle,
 }
+
 impl Slot {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -60,6 +64,7 @@ pub fn body_equipment_species(s: Species) -> bool {
         || matches!(s, Species::Wolf | Species::HappyGhast | Species::SulfurCube)
         || super::nautilus::is_nautilus(s)
 }
+
 /// What a mob holds in a slot.
 pub fn mob_slot_item(m: &Mob, slot: Slot) -> Option<Arc<str>> {
     let x = &m.extra;
@@ -71,10 +76,11 @@ pub fn mob_slot_item(m: &Mob, slot: Slot) -> Option<Arc<str>> {
         Slot::Saddle => m.saddle_item().map(|s| s.item),
     }
 }
+
 /// `LivingEntity.canUseSlot` and its overrides.
-pub fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
+pub fn mob_can_use_slot(m: &Mob, synced: MobSyncedRef<'_>, slot: Slot) -> bool {
     let s = m.species();
-    let grown = m.alive() && !m.is_baby();
+    let grown = synced.alive() && !m.is_baby();
     match s {
         Species::Pig | Species::Strider if slot == Slot::Saddle => grown,
         Species::Horse
@@ -90,12 +96,20 @@ pub fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
         _ => true,
     }
 }
+
 /// `LivingEntity.isEquippableInSlot` for an item whose `equippable` names `slot`, and
 /// `SulfurCube`'s override: its body takes a swallowable item whatever the `equippable` says.
 /// `allowed` is `Equippable.canBeEquippedBy` for this mob's type.
-pub fn mob_equippable_in_slot(m: &Mob, slot: Slot, item: &str, allowed: bool) -> bool {
+pub fn mob_equippable_in_slot(
+    m: &Mob,
+    synced: MobSyncedRef<'_>,
+    slot: Slot,
+    item: &str,
+    allowed: bool,
+    items: &Items,
+) -> bool {
     if slot == Slot::Body && m.species() == Species::SulfurCube {
-        return super::sulfur_cube::swallowable(m, item);
+        return sulfur_cube::swallowable_in(items, item);
     }
-    mob_can_use_slot(m, slot) && allowed
+    mob_can_use_slot(m, synced, slot) && allowed
 }

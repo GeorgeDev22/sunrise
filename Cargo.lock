@@ -1987,16 +1987,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jei"
-version = "26.3.0"
-dependencies = [
- "log",
- "serde",
- "serde_json",
- "sunrise-mod-api",
-]
-
-[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4665,6 +4655,7 @@ dependencies = [
  "sunrise-client-render",
  "sunrise-command",
  "sunrise-core",
+ "sunrise-entity-data",
  "sunrise-game-data",
  "sunrise-game-discovery",
  "sunrise-gameplay",
@@ -4712,6 +4703,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "smallvec",
  "sunrise-assets",
  "sunrise-bench",
  "sunrise-client-input",
@@ -4798,6 +4790,7 @@ dependencies = [
  "sunrise-client-render",
  "sunrise-command",
  "sunrise-core",
+ "sunrise-entity-data",
  "sunrise-game-data",
  "sunrise-hooks",
  "sunrise-items",
@@ -5054,10 +5047,12 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "smallvec",
  "sunrise-assets",
  "sunrise-bench",
  "sunrise-command",
  "sunrise-core",
+ "sunrise-entity-data",
  "sunrise-game-data",
  "sunrise-game-discovery",
  "sunrise-gameplay-common",
@@ -5501,7 +5496,6 @@ dependencies = [
 name = "sunrise-official"
 version = "0.1.0"
 dependencies = [
- "jei",
  "log",
  "sunrise-addresses",
  "sunrise-client-gameplay",
@@ -5837,6 +5831,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "smallvec",
  "sunrise-assets",
  "sunrise-bench",
  "sunrise-border",
