@@ -15,11 +15,6 @@ over the scenario, and must never fall between two packets of one tick.
 
   python3 tools/test_wire_stream_parity.py                      # every scenario
   python3 tools/test_wire_stream_parity.py --scenarios walk,bow --keep
-  python3 tools/test_wire_stream_parity.py --clients sunrise,sunrise-legacy   # Legacy (1.8.9) combat feel
-
-The second form plays the same scenarios with two Sunrise clients, the second set to the Legacy combat feel with
-every combat extra on (sunrise-extras.txt: `LEGACY_EXTRAS`), and compares their streams the same way: the feel
-changes what the player sees and hears, never what the client sends.
 
 Sunrise runs `--headless` (no window or GPU: the ticks are what it sends from); the vanilla client runs on the
 virtual screen (`vscreen`) on Linux, from the logged-in session on macOS. Every game and server here runs in fresh temporary folders (SUNRISE_HOME,
@@ -86,11 +81,7 @@ TARGET = ('summon minecraft:husk {x} {y} {z} {{NoAI:1b,Silent:1b,PersistenceRequ
 PRELUDE = 10
 # Client ticks between a reset's last teleport and the scenario: the player lands and stands still.
 SETTLE = 40
-# The Legacy client's sunrise-extras.txt (crates/sunrise-client-render/src/pvp.rs): the 1.8.9 feel, its
-# indicator and sounds.
-LEGACY_EXTRAS = 'combatFeel:legacy\ncombatIndicator:true\ncombatSounds:true\n'
-# The clients --clients may name: the first is the reference, the second must send what it sends.
-CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise', 'sunrise-legacy': 'Sunrise Legacy'}
+CLIENTS = {'vanilla': 'vanilla', 'sunrise': 'Sunrise'}
 
 
 def taps(key, ticks):
@@ -2793,7 +2784,7 @@ def run(args, out):
                     # WIRE_STREAM_EXTRAS=key:value,... (item 89): the Sunrise client's sunrise-extras.txt.
                     extras = os.environ.get('WIRE_STREAM_EXTRAS', '').replace(',', '\n') or None
                     client = SunriseClient(Path(args.bin).resolve(), resources, work / who, f'127.0.0.1:{listen}',
-                                           scripts, LEGACY_EXTRAS if who == 'sunrise-legacy' else extras)
+                                           scripts, extras)
                 else:
                     client = VanillaClient(f'127.0.0.1:{listen}', work / 'vanilla', out / 'vanilla-client.log')
                     if not client.ready.wait(900):
@@ -2887,8 +2878,8 @@ def main():
     parser.add_argument('--out', default=str(lab.LOCAL / 'wire-stream-parity'))
     parser.add_argument('--scenarios', default=','.join(SCENARIOS), type=lambda s: s.split(','))
     parser.add_argument('--clients', default='vanilla,sunrise', type=lambda s: s.split(','),
-                        help='the reference client and the one compared with it, of vanilla, sunrise and '
-                             'sunrise-legacy; one alone is only captured (a loaded machine whose vanilla client fails '
+                        help='the reference client and the one compared with it (vanilla and sunrise); '
+                             'one alone is only captured (a loaded machine whose vanilla client fails '
                              'to log in: rerun sunrise alone, copy an earlier vanilla.jsonl into --out, then '
                              '--compare-only)')
     parser.add_argument('--compare-only', action='store_true', help='compare the captures already in --out')
@@ -2906,8 +2897,9 @@ def main():
     if args.compare_only:
         captures = {who: out / f'{who}.jsonl' for who in args.clients}
     else:
-        shutil.rmtree(out, ignore_errors=True)
-        out.mkdir(parents=True)
+        if out.exists() and any(out.iterdir()):
+            parser.error(f'--out directory is already populated: {out}')
+        out.mkdir(parents=True, exist_ok=True)
         try:
             captures = run(args, out)
         except Failed as e:
