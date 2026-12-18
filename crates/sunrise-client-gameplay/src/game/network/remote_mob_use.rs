@@ -187,17 +187,14 @@ impl ClientGame<'_> {
         hand: Hand,
         act: bool,
     ) -> Option<MobInteraction> {
-        let Some((m, synced)) = lp
+        let (m, synced) = lp
             .common
             .lv
             .bodies
             .mobs
             .get(key)
             .zip(mob_synced_ref(&self.client.replica_store, key))
-            .filter(|(_, synced)| synced.alive())
-        else {
-            return None;
-        };
+            .filter(|(_, synced)| synced.alive())?;
         let mut explicit = None;
         let (age_locked, health) = (synced.age_locked(), synced.health());
         let sheared = synced.species().and_then(|s| s.sheared()) == Some(true);
