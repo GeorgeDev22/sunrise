@@ -6,13 +6,17 @@ Exercise both hosting paths and subsequent trail/fade frames through real client
 import json
 import subprocess
 
-import lab
-import lan_e2e as lan
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, lan_e2e as lan
 
 
 def main():
     subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib',
-                    '--bin', 'sunrise-client', '--bin', 'sunrise-ctl'], cwd=lab.ROOT, check=True)
+                    '--bin', 'sunrise-client', '--bin', 'sunrise-ctl', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--format-version', '1', '--no-deps'], cwd=lab.ROOT, text=True))
     ctl = lab.ROOT / metadata['target_directory'] / 'fast' / 'sunrise-ctl'

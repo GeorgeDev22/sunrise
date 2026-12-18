@@ -9,18 +9,14 @@ import random
 import struct
 import subprocess
 import zipfile
-try:
-    from . import lab, test_rust_parity as base, test_worldgen_parity as worldgen
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_worldgen_parity as worldgen
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_worldgen_parity as worldgen
 
 
-try:
-    from . import test_entity_fluid_parity as immersion
-except ImportError:
-    import test_entity_fluid_parity as immersion
+from tools import test_entity_fluid_parity as immersion
 
 def corpus(info):
     import copy
@@ -67,7 +63,7 @@ def main():
     with (build/'inputs.txt').open('w') as output:
         for f in corpus(info):output.write(json.dumps(f,separators=(',',':'))+'\n');count+=1
     fixture_paths=[build/n for n in ['inputs.txt','facts.json','fluid-info.json','block-registry.nbt','cached-support.nbt','tags.json']];fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--locked','--release','-p','sunrise-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT));binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'entity_fluid_fixture',build],'rust');references=[]
+    run(['cargo','build','--locked','--profile','fast','-p','sunrise-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT));binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'entity_fluid_fixture',build],'rust');references=[]
     for side,jar in jars.items():
         java(side,side);matched=base.compare(build/(side+'.txt'),build/'rust.txt');references.append(dict(side=side,jar_sha256=lab.digest(jar,'sha256'),output_sha256=lab.digest(build/(side+'.txt'),'sha256'),matched_output_lines=matched));print(f'{side}: {matched:,} registered entity fluid output lines match Rust',flush=True)
     base.ensure_sources_unchanged(sources,tested);base.ensure_sources_unchanged(fixture_paths,fixtures)

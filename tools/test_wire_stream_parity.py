@@ -2810,7 +2810,7 @@ def run(args, out):
                         shutil.copy(client.game.log, out / f'{who}-client.log')
                     client.close()
                 time.sleep(2)
-                stop.set()
+                stop.close()
                 forget_player(directory, props.get('level-name', 'world'), [work / 'server2'] if proxy else [])
             captures[who] = capture
     finally:

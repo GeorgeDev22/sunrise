@@ -3,8 +3,6 @@
 
 Usage:
   ignored_shards.py --matrix --all      `matrix=`, every shard and the daily-rows legs (the daily run)
-  ignored_shards.py --prepare PACKAGE [ARG...]   run what PACKAGE's tests need built first (PREPARE), with ARGs
-                                                 appended (`-j2`); nothing when it needs nothing
   ignored_shards.py --matrix BASE HEAD  `matrix=`, the shards this pull request must run
 
 The ignored-tests check is a matrix with one package per shard; this file is the single
@@ -16,7 +14,6 @@ into that tree), so that directory counts for both packages.
 """
 
 import json
-import subprocess
 import sys
 import tomllib
 from functools import lru_cache
@@ -31,24 +28,64 @@ ROOT = Path(__file__).resolve().parents[2]
 # One package per shard, balanced on the measured test times of the single-job run this
 # plan replaced (dyna-ci run #952, e8752e146f: sunrise-client 380s, sunrise-client-render
 # 279s, sunrise-client-lib 189s, 16m53s wall); sunrise-world and sunrise-items joined when every library
-# test started running with the data, not only the #[ignore]d ones. Rebalance by editing this tuple only.
-SHARDS = ("sunrise-client", "sunrise-client-lib", "sunrise-client-render", "sunrise-world", "sunrise-items")
+# test started running with the data, not only the #[ignore]d ones, and the three gameplay crates
+# (sunrise-gameplay-common, sunrise-gameplay, sunrise-client-gameplay) joined when gameplay split out of
+# sunrise-client so their library tests keep running with prepared vanilla data. Rebalance by editing
+# this tuple only.
+SHARDS = (
+    "sunrise-client",
+    "sunrise-gameplay-common",
+    "sunrise-gameplay",
+    "sunrise-client-gameplay",
+    "sunrise-client-lib",
+    "sunrise-client-render",
+    "sunrise-world",
+    "sunrise-items",
+    "sunrise-level",
+    "sunrise-sim",
+)
 # The leg that runs the daily rows (tools/ci/ignored-tests/daily-*.txt) that no package shard above runs: the moved
 # tests of every other package, and of the shard packages' targets their shard does not build (tools/ci/ignored_tests.py
 # daily_rows_groups). Coverage, not speed: without it those tests would run nowhere. Main's full matrix only.
 DAILY_ROWS = "daily-rows"
 # The leg that runs each workspace's daily rows.
 DAILY_ROWS_LEGS = {".": DAILY_ROWS}
-# What a package's tests need built that `cargo test` does not build itself, by package: the one command, run
-# before its tests by `verify` (dyna-ci.yml) and the daily run (tools/ci/ignored_tests.py), so they
-# cannot drift. sunrise-mod-package's holder tests start the `holder_actor` example from beside their test executable
-# (target/debug/examples, the test profile's folder).
+# What a package's ignored tests need built that `cargo test` does not build itself, by package: the command the daily
+# run (tools/ci/ignored_tests.py) runs before them. sunrise-mod-package's holder tests start the `holder_actor` example
+# from beside their test executable (target/debug/examples, the test profile's folder); every one of them is a daily
+# row, so `verify` builds nothing for them.
 PREPARE = {
     "sunrise-mod-package": ["cargo", "build", "--locked", "--profile", "test", "-p", "sunrise-mod-package",
                             "--features", "runtime-process", "--example", "holder_actor"],
+    # tests/shader_fuzz_cli.rs drives the `shader_fuzz` example through its command line.
+    "sunrise-render-shaderpack": ["cargo", "build", "--locked", "--profile", "test", "-p", "sunrise-render-shaderpack",
+                                  "--example", "shader_fuzz"],
+}
+# The features a package shard builds with beyond the package's defaults: the released game's `sunrise-extras`, without which its daily rows' switches do nothing.
+FEATURES = {
+    "sunrise-client-gameplay": ["sunrise-extras"],
+    "sunrise-client-render": ["sunrise-extras"],
+    "sunrise-gameplay": ["sunrise-extras"],
+}
+# The leg that runs the daily rows NO_EXTRAS names again in a desktop build without `sunrise-extras`, which no shard builds.
+NO_EXTRAS_LEG = "no-extras"
+# By package: that build's features (with `--no-default-features`), and its daily rows' tests, by target, that the leg runs.
+NO_EXTRAS = {
+    "sunrise-client": (["client", "audio"], {"lib": [
+        "entry::startup_role_tests::a_dedicated_launch_reads_its_settings_once",
+    ]}),
+    "sunrise-client-gameplay": (["client"], {"lib": [
+        "game::client_side::native_shaders::tests::the_frame_and_pack_switches_are_read_only_with_extras",
+    ]}),
+    "sunrise-client-render": ([], {"lib": [
+        "gfx::tests::flat_draws_off_is_read_only_with_extras",
+        "gfx::tests::sunrise_switches_are_read_only_with_extras",
+    ]}),
 }
 # A package too big for one test process's memory runs as several legs, `PACKAGE#NofM` (tools/ci/ignored_tests.py
-# gives each test to exactly one leg). sunrise-client's single process was killed (signal 9) on three main runs.
+# gives each test to exactly one leg). sunrise-client's single process was killed (signal 9) on three main runs;
+# after the gameplay split it still holds ~4,437 tests (4,114 ignored game-boot/resource tests), so it keeps 2 legs,
+# whereas each gameplay crate (<900 tests each) fits comfortably in a single leg on dyna-large.
 LEGS = {"sunrise-client": 2}
 
 # Files at the repository root that every package's build reads.
@@ -68,14 +105,32 @@ def expand(packages):
     ]
 
 
+def expand_workspace_members(root, workspace, table):
+    """Expand Cargo workspace member entries (including globs like `extras/mods/*`) relative to `root`."""
+    excluded = {Path(workspace, folder).as_posix() for folder in table.get("workspace", {}).get("exclude", ())}
+    found = [workspace] if "package" in table else []
+    base = root / workspace
+    for entry in table.get("workspace", {}).get("members", ()):
+        if any(ch in entry for ch in "*?["):
+            for match in sorted(base.glob(entry)):
+                if match.is_dir() and (match / "Cargo.toml").is_file():
+                    rel = match.relative_to(root).as_posix()
+                    if rel not in excluded:
+                        found.append(rel)
+        else:
+            rel = Path(workspace, entry).as_posix()
+            if rel not in excluded:
+                found.append(rel)
+    return found
+
+
 @lru_cache(maxsize=1)
 def workspace_members():
     """{package: (its folder, its workspace's folder)} for every member of WORKSPACES, relative to the root."""
     members = {}
     for workspace in WORKSPACES:
         table = tomllib.loads((ROOT / workspace / "Cargo.toml").read_text())
-        for member in ([workspace] if "package" in table else []) + [
-                Path(workspace, folder).as_posix() for folder in table["workspace"].get("members", ())]:
+        for member in expand_workspace_members(ROOT, workspace, table):
             name = tomllib.loads((ROOT / member / "Cargo.toml").read_text())["package"]["name"]
             members[name] = (member, workspace)
     return members
@@ -159,18 +214,17 @@ def select(paths, dependencies):
     ]
 
 
+def full_matrix():
+    """Every leg of the daily run: the package shards, the daily-rows legs and the extras-off leg."""
+    return [*expand(SHARDS), *DAILY_ROWS_LEGS.values(), NO_EXTRAS_LEG]
+
+
 if __name__ == "__main__":
     arguments = sys.argv[1:]
-    if arguments[:1] == ["--prepare"] and len(arguments) >= 2:
-        command = PREPARE.get(arguments[1])
-        if command:
-            print("$ " + " ".join([*command, *arguments[2:]]), flush=True)
-            sys.exit(subprocess.run([*command, *arguments[2:]], cwd=ROOT).returncode)
-        sys.exit(0)
     every = arguments[:2] == ["--matrix", "--all"]
     selected = len(arguments) == 3 and arguments[0] == "--matrix"
     if every:
-        shards = [*expand(SHARDS), *DAILY_ROWS_LEGS.values()]
+        shards = full_matrix()
     elif selected:
         shards = expand(select(rust_changes.changed_paths(arguments[1], arguments[2]), workspace_dependencies()))
     else:

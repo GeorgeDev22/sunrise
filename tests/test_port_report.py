@@ -96,9 +96,9 @@ class PortReportTests(unittest.TestCase):
         regen = {"new": "26.3", "candidate": "/ports/26.3", "commit": "0123456789abcdef", "generators": {
             "packet_ids": {"status": "regenerated", "outputs": ["crates/sunrise-protocol/src/ids.rs"],
                            "stat": {"crates/sunrise-protocol/src/ids.rs": [142, 134]}},
-            "entity_tracking": {"status": "unchanged", "outputs": ["crates/sunrise-client/src/lan/tracking.rs"],
+            "entity_tracking": {"status": "unchanged", "outputs": ["crates/sunrise-sim/src/lan/tracking.rs"],
                                 "stat": {}},
-            "lan_command_order": {"status": "failed", "outputs": ["crates/sunrise-client/src/lan/command_order.rs"],
+            "lan_command_order": {"status": "failed", "outputs": ["crates/sunrise-sim/src/lan/command_order.rs"],
                                   "error": "javac exited 1",
                                   "compile_errors": ["ParityData.java:45: cannot find symbol: variable WORLD"]}}}
         built = self.build(regen=regen)
@@ -118,12 +118,13 @@ class PortReportTests(unittest.TestCase):
         kinds = [(i["rank"], i["kind"]) for i in built["items"]]
         self.assertEqual(sorted(k for r, k in kinds if r == 1),
                          ["components", "facts", "protocol", "regenerate", "regenerate", "regenerate",
-                          "report-format", "save-format"])
+                          "regenerate", "report-format", "save-format"])
         self.assertEqual([i["id"] for i in built["items"]], list(range(1, len(kinds) + 1)))
         self.assertEqual(kinds, sorted(kinds, key=lambda k: k[0]))
         regenerated = {i["files"][0] for i in built["items"] if i["kind"] == "regenerate"}
         self.assertEqual(regenerated, {"crates/sunrise-core/src/version.rs", "crates/sunrise-protocol/src/ids.rs",
-                                       "crates/sunrise-client/src/lan/tracking.rs"})
+                                       "crates/sunrise-world/src/component_value/component.rs",
+                                       "crates/sunrise-sim/src/lan/tracking.rs"})
 
     def test_save_format_lists_new_schemas_and_fixes(self):
         save = next(i for i in self.build()["items"] if i["kind"] == "save-format")

@@ -3,24 +3,23 @@
 pub mod end_city;
 pub mod enhanced_terrain;
 pub mod features;
-pub mod formations;
 pub mod fortress;
 pub mod jigsaw;
 pub mod legacy;
 pub mod mansion;
 pub mod mineshaft;
+pub mod mod_elements;
+pub mod mod_processors;
 pub mod mod_types;
 pub mod monument;
 pub mod nether_fossil;
 pub mod ocean_ruin;
-pub mod piece_limited;
 pub mod processor;
 pub mod ruined_portal;
 pub(crate) mod saved_legacy;
 pub(crate) mod saved_templates;
 pub mod simple;
 pub mod start;
-pub mod start_checks;
 pub mod stronghold;
 pub mod template;
 pub mod temple;
@@ -28,14 +27,16 @@ pub mod temple;
 use crate::compression::Compression;
 use processor::ProcessorList;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
-use sunrise_core::geometry::Direction;
+use sunrise_core::{fast_hash::FxHashMap, geometry::Direction};
 pub mod block_entity_transform;
 
-pub use template::{BlockInfo, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
+pub use template::{
+    BlockInfo, EntityInfo, JigsawInfo, StructureTemplate, TemplateReadError, save_nbt,
+};
 use {
     crate::registry::{BlockRegistry, BlockStateId},
     sunrise_core::nbt::Limits,
@@ -127,9 +128,9 @@ pub struct StateTransforms {
     rotate: Vec<[u32; 3]>,
     mirror: Vec<[u32; 2]>,
     full: Vec<bool>,
-    loot: BTreeSet<BlockStateId>,
+    loot: BTreeSet<BlockStateId>, // LOOKUP
     /// Block entity type of every state that has one (`BlockState.hasBlockEntity`).
-    entity_types: HashMap<BlockStateId, Arc<str>>,
+    entity_types: FxHashMap<BlockStateId, Arc<str>>, // LOOKUP
 }
 impl StateTransforms {
     pub fn from_json(json: &str, states: usize) -> Result<Self, super::DecodeError> {
@@ -166,8 +167,8 @@ impl StateTransforms {
             .collect::<Vec<_>>();
         let full = arr("full_block")?
             .iter()
-            .map(|v| v.as_bool().unwrap_or(false))
-            .collect::<Vec<_>>();
+            .map(|v| v.as_bool().ok_or(super::DecodeError::Field("full_block")))
+            .collect::<Result<Vec<_>, _>>()?;
         if rotate.len() != states || mirror.len() != states || full.len() != states {
             return Err(super::DecodeError::Field("structure block table size"));
         }
@@ -175,7 +176,7 @@ impl StateTransforms {
             .into_iter()
             .map(BlockStateId)
             .collect();
-        let mut entity_types = HashMap::new();
+        let mut entity_types = FxHashMap::default(); // LOOKUP
         if let Some(types) = value["block_entities"].as_object() {
             for (name, states) in types {
                 let name: Arc<str> = Arc::from(name.as_str());
@@ -226,6 +227,13 @@ impl StateTransforms {
                 .map_or(state, |t| BlockStateId(t[m as usize - 1])),
         }
     }
+    /// `BlockState.mirror(mirror)` as a template places `state` at `pos` (vanilla's
+    /// `BlockBehaviour.mirror`, which a block overrides): this table's mirrored state, or another
+    /// state of the block its parts answer (`mirror`). Every template placement that mirrors
+    /// its states does it here, before [`rotate_at`](Self::rotate_at).
+    pub fn mirror_at(&self, state: BlockStateId, pos: [i32; 3], mirror: Mirror) -> BlockStateId {
+        crate::native_worldgen_hooks::mirror(state, pos, mirror, self.mirror(state, mirror))
+    }
     pub fn full_block(&self, state: BlockStateId) -> bool {
         self.full.get(state.0 as usize).copied().unwrap_or(false)
     }
@@ -248,9 +256,9 @@ struct TemplateStore {
     registry: &'static BlockRegistry,
     transforms: Arc<StateTransforms>,
     dir: PathBuf,
-    loaded: RwLock<HashMap<String, Arc<StructureTemplate>>>,
+    loaded: RwLock<FxHashMap<String, Arc<StructureTemplate>>>, // LOOKUP
     /// Data packs' template files, which win over the prepared ones.
-    pack_templates: BTreeMap<String, sunrise_assets::resource_source::Resource>,
+    pack_templates: BTreeMap<String, sunrise_assets::resource_source::Resource>, // LOOKUP
 }
 impl TemplateStore {
     fn get(&self, id: &str) -> Arc<StructureTemplate> {
@@ -299,6 +307,14 @@ impl LazyTemplate {
             cell: OnceLock::from(template),
         }
     }
+    /// The template's id, without reading its file
+    /// (`SinglePoolElement.getTemplateLocation`).
+    pub fn location(&self) -> &str {
+        match self.store {
+            Some(_) => &self.id,
+            None => &self.arc().location,
+        }
+    }
     /// The template (the resources' shared one: comparable by pointer).
     pub fn arc(&self) -> &Arc<StructureTemplate> {
         self.cell.get_or_init(|| {
@@ -327,12 +343,12 @@ pub struct StructureResources {
     pub registry: &'static BlockRegistry,
     pub transforms: Arc<StateTransforms>,
     templates: Arc<TemplateStore>,
-    pub processor_lists: BTreeMap<String, String>,
-    jigsaw_states: BTreeMap<BlockStateId, bool>,
-    pub(crate) waterlogged: HashMap<BlockStateId, BlockStateId>,
-    sources: BTreeSet<BlockStateId>,
+    pub processor_lists: BTreeMap<String, String>, // LOOKUP
+    jigsaw_states: BTreeMap<BlockStateId, bool>,   // LOOKUP
+    pub(crate) waterlogged: FxHashMap<BlockStateId, BlockStateId>, // LOOKUP
+    sources: BTreeSet<BlockStateId>,               // LOOKUP
     /// Block names in each block tag, for processors matching tags by block.
-    pub block_tags: BTreeMap<String, BTreeSet<String>>,
+    pub block_tags: BTreeMap<String, BTreeSet<String>>, // LOOKUP
 }
 impl std::fmt::Debug for StructureResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -344,13 +360,13 @@ impl StructureResources {
         registry: &'static BlockRegistry,
         transforms: StateTransforms,
         dir: &Path,
-        processor_lists: BTreeMap<String, String>,
-        block_tags: &BTreeMap<String, Vec<String>>,
+        processor_lists: BTreeMap<String, String>, // LOOKUP
+        block_tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Self {
-        let mut sources = BTreeSet::new();
+        let mut sources = BTreeSet::new(); // LOOKUP
         let fluids = crate::fluid::FluidStateTable::new(registry).ok();
-        let mut jigsaw_states = BTreeMap::new();
-        let mut waterlogged = HashMap::new();
+        let mut jigsaw_states = BTreeMap::new(); // LOOKUP
+        let mut waterlogged = FxHashMap::default(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             let state = registry.state(id).unwrap();
@@ -391,7 +407,7 @@ impl StructureResources {
                 registry,
                 transforms,
                 dir: dir.to_owned(),
-                loaded: RwLock::new(HashMap::new()),
+                loaded: RwLock::new(FxHashMap::default()),
                 pack_templates: BTreeMap::new(),
             }),
             processor_lists,
@@ -406,13 +422,13 @@ impl StructureResources {
     }
     pub fn with_templates(
         mut self,
-        resources: BTreeMap<String, sunrise_assets::resource_source::Resource>,
+        resources: BTreeMap<String, sunrise_assets::resource_source::Resource>, // LOOKUP
     ) -> Self {
         self.templates = Arc::new(TemplateStore {
             registry: self.registry,
             transforms: self.transforms.clone(),
             dir: self.templates.dir.clone(),
-            loaded: RwLock::new(HashMap::new()),
+            loaded: RwLock::new(FxHashMap::default()),
             pack_templates: resources,
         });
         self

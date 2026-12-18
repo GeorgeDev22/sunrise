@@ -9,7 +9,7 @@ pub struct FeatureIdentity(pub u32);
 #[derive(Clone, Debug)]
 pub struct StepFeatureData {
     features: Vec<FeatureIdentity>,
-    indices: BTreeMap<FeatureIdentity, usize>,
+    indices: BTreeMap<FeatureIdentity, usize>, // LOOKUP
 }
 impl StepFeatureData {
     pub fn features(&self) -> &[FeatureIdentity] {
@@ -36,6 +36,8 @@ impl std::fmt::Display for FeatureSortError {
 }
 impl std::error::Error for FeatureSortError {}
 
+const MAX_ORDER_WORK: usize = 1_048_576; // 2^20: about 13x headroom over the largest known mod pack (80,816); bounds CPU and memory of hostile input
+
 /// Inputs preserve biome order, step order and each holder set's encounter order.
 pub fn build_features_per_step(
     biomes: &[Vec<Vec<FeatureIdentity>>],
@@ -44,11 +46,11 @@ pub fn build_features_per_step(
         return Err(FeatureSortError::WorkLimit);
     }
     type Node = (usize, usize); // Native comparator: step, then first identity index.
-    let mut identities = BTreeMap::new();
+    let mut identities = BTreeMap::new(); // LOOKUP
     let mut encountered = Vec::new();
-    let mut graph = BTreeMap::<Node, BTreeSet<Node>>::new();
+    let mut graph = BTreeMap::<Node, BTreeSet<Node>>::new(); // LOOKUP
     let mut steps = 0;
-    let mut remaining = 65536usize;
+    let mut remaining = MAX_ORDER_WORK;
     for biome in biomes {
         if biome.len() > 8192 {
             return Err(FeatureSortError::WorkLimit);
@@ -76,9 +78,10 @@ pub fn build_features_per_step(
             }
         }
     }
-    let mut colors = BTreeMap::<Node, u8>::new();
+    let mut colors = BTreeMap::<Node, u8>::new(); // LOOKUP
     let mut ordered = Vec::with_capacity(graph.len());
     let mut stack = Vec::new();
+    // ORDER-FREE: sorted keys
     for &root in graph.keys() {
         if colors.get(&root) == Some(&2) {
             continue;

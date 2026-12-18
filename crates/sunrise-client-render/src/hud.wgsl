@@ -1,8 +1,7 @@
 struct Hud {
     size: vec4<f32>,
-    // Blend::EndPortal: atlas rects (u0, v0, width, height) of end_sky.png and
-    // end_portal.png, then vanilla's GameTime in x and PvP & HUD's glint colour in yzw
-    // (y below 0: vanilla's).
+    origin: vec4<f32>,
+    // Blend::EndPortal: end_sky/end_portal atlas rects, then (game_time, sky_flags, portal_flags, 0).
     end_portal: array<vec4<f32>, 3>,
 }
 @group(0) @binding(0) var<uniform> hud: Hud;
@@ -14,6 +13,8 @@ struct Hud {
 @group(0) @binding(5) var linear_sampler: sampler;
 // enchanted_glint_armor, the armour layers' GlintSampler (entity.wgsl's glint_armor_tex).
 @group(0) @binding(6) var glint_armor_tex: texture_2d<f32>;
+// The frame's 16x16 lightmap, sampled when a HUD item vertex carries explicit packed light.
+@group(0) @binding(7) var lightmap: texture_2d<f32>;
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -21,15 +22,20 @@ struct Out {
     // projection_from_position(gl_Position): the End portal's texProj0.
     @location(2) proj: vec4<f32>,
     @location(3) glint_uv: vec2<f32>,
+    // Packed explicit light flags & byte lanes:
+    // bit 24: sample lightmap (bits 0..8 = block, bits 8..16 = sky);
+    // bit 25: explicit item alpha cutoff 0.1 (`ITEM_CUTOUT` / `ITEM_TRANSLUCENT`).
+    @location(4) @interpolate(flat) light: u32,
 }
-@vertex fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) depth: f32, @location(4) glint_uv: vec2<f32>) -> Out {
-    let pixels = pos * hud.size.z;
+@vertex fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) depth: f32, @location(4) glint_uv: vec2<f32>, @location(5) light: u32) -> Out {
+    let pixels = (pos + hud.origin.xy) * hud.size.z;
     var out: Out;
     out.clip = vec4(pixels.x / hud.size.x * 2.0 - 1.0, 1.0 - pixels.y / hud.size.y * 2.0, depth, 1.0);
     out.uv = uv;
     out.color = color;
     out.proj = vec4(out.clip.xy * 0.5 + 0.5, out.clip.zw);
     out.glint_uv = glint_uv;
+    out.light = light;
     return out;
 }
 @fragment fn fs_main(in: Out) -> @location(0) vec4<f32> {
@@ -43,16 +49,33 @@ struct Out {
         let item_sample = textureSample(glint_tex, glint_sampler, in.glint_uv);
         let armor_sample = textureSample(glint_armor_tex, glint_sampler, in.glint_uv);
         if mask < 0.1 { discard; }
-        var glint = hud.size.w * select(item_sample, armor_sample, armor);
-        let tint = hud.end_portal[2].yzw;
-        if tint.x >= 0.0 {
-            glint = vec4(max(glint.r, max(glint.g, glint.b)) * tint, glint.a);
-        }
-        return vec4(glint.rgb * glint.rgb, mask);
+        let glint = hud.size.w * select(item_sample, armor_sample, armor);
+        // The vertex colour multiplies the glint as it does the item under it: white (every
+        // glint the game draws) leaves it; a mod's tinted item (`GuiCanvas::item_tinted`) fades
+        // and colours it with the item.
+        return vec4(glint.rgb * glint.rgb * in.color.rgb * in.color.a, mask * in.color.a);
     }
-    let c = textureSample(atlas, atlas_sampler, in.uv) * in.color;
-    if c.a < 0.004 { discard; }
+    return textured(in);
+}
+// The bound texture, tinted: what `fs_main` draws below its glint markers.
+fn textured(in: Out) -> vec4<f32> {
+    var c = textureSample(atlas, atlas_sampler, in.uv) * in.color;
+    let cutoff = select(0.004, 0.1, (in.light & 0x02000000u) != 0u);
+    if c.a < cutoff { discard; }
+    if (in.light & 0x01000000u) != 0u {
+        let block_l = f32(in.light & 0xFFu);
+        let sky_l = f32((in.light >> 8u) & 0xFFu);
+        let lm_uv = clamp(vec2(block_l, sky_l) / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
+        let lm = textureSampleLevel(lightmap, linear_sampler, lm_uv, 0.0);
+        c = vec4(c.rgb * lm.rgb, c.a);
+    }
     return c;
+}
+// A standalone picture (hud/pictures.rs) with its own texture and sampler bound as `atlas`:
+// every UV is the picture's, unclamped (`innerBlit`), so a repeating picture at u >= 2 is not
+// read as a glint marker.
+@fragment fn fs_picture(in: Out) -> @location(0) vec4<f32> {
+    return textured(in);
 }
 // OptiFine CIT glint layers (hud/cit_glint.rs): every rule's texture in one array, the slot in
 // the vertex colour's red and the layer's intensity in its alpha. Masked by the item's texture
@@ -86,6 +109,28 @@ struct CitSlots {
     if t.a < 0.1 { discard; }
     return t;
 }
+// A non-negative IEEE half (`quad_tiled`'s extent halves) in the low 16 bits of `bits`, decoded
+// with integer and `exp2` arithmetic only: GLSL 330, which the OpenGL backend runs, has no
+// `unpackHalf2x16`.
+fn half_bits(bits: u32) -> f32 {
+    let exponent = (bits >> 10u) & 0x1Fu;
+    let mantissa = f32(bits & 0x3FFu);
+    if exponent == 0u {
+        return mantissa * exp2(-24.0);
+    }
+    return (1.0 + mantissa / 1024.0) * exp2(f32(exponent) - 15.0);
+}
+// Blend::Tiled (HudBatch::quad_tiled): `uv` is the place on a grid repeating the sprite whose
+// atlas origin is `glint_uv` and whose atlas extent is the two halves of `light`. Each pixel
+// samples the texel its centre's place falls on, at level 0 of the atlas (its only one) through
+// the atlas sampler, so the wrap's jump at a repeat's edge never picks a level.
+@fragment fn fs_tiled(in: Out) -> @location(0) vec4<f32> {
+    let extent = vec2(half_bits(in.light & 0xFFFFu), half_bits(in.light >> 16u));
+    let uv = in.glint_uv + fract(in.uv) * extent;
+    let c = textureSampleLevel(atlas, atlas_sampler, uv, 0.0) * in.color;
+    if c.a < 0.004 { discard; }
+    return c;
+}
 @fragment fn fs_crosshair(in: Out) -> @location(0) vec4<f32> {
     let c = textureSample(atlas, atlas_sampler, in.uv) * in.color;
     if c.a == 0.0 { discard; }
@@ -116,9 +161,14 @@ const PORTAL_COLORS = array<vec3<f32>, 16>(
     vec3(0.204675, 0.390010, 0.302066),
     vec3(0.080955, 0.314821, 0.661491),
 );
-fn portal_sample(rect: vec4<f32>, p: vec4<f32>) -> vec3<f32> {
-    let st = fract(p.xy / p.w);
-    return textureSampleLevel(atlas, atlas_sampler, rect.xy + st * rect.zw, 0.0).rgb;
+fn portal_sample(rect: vec4<f32>, p: vec4<f32>, flags: u32) -> vec3<f32> {
+    let raw = p.xy / p.w;
+    let st = select(fract(raw), clamp(raw, vec2(0.0), vec2(1.0)), (flags & 2u) != 0u);
+    let uv = rect.xy + st * rect.zw;
+    if ((flags & 1u) != 0u) {
+        return textureSampleLevel(atlas, linear_sampler, uv, 0.0).rgb;
+    }
+    return textureSampleLevel(atlas, atlas_sampler, uv, 0.0).rgb;
 }
 fn portal_layer(p: vec4<f32>, layer: f32) -> vec4<f32> {
     let a = radians((layer * layer * 4321.0 + layer * 9.0) * 2.0);
@@ -129,12 +179,13 @@ fn portal_layer(p: vec4<f32>, layer: f32) -> vec4<f32> {
     v = vec4(v.x + 17.0 / layer * v.w, v.y + (2.0 + layer / 1.5) * (hud.end_portal[2].x * 1.5) * v.w, v.z, v.w);
     return vec4(0.5 * v.x + 0.25 * v.w, 0.5 * v.y + 0.25 * v.w, v.z, v.w);
 }
-// RenderPipelines.END_PORTAL (WinScreen's poem background): end_sky and 15
-// layers of end_portal.png.
+// RenderPipelines.END_PORTAL (WinScreen's poem background): end_sky plus 15 layers of end_portal.png.
 @fragment fn fs_end_portal(in: Out) -> @location(0) vec4<f32> {
-    var c = portal_sample(hud.end_portal[0], in.proj) * PORTAL_COLORS[0];
+    let sky_flags = u32(hud.end_portal[2].y);
+    let portal_flags = u32(hud.end_portal[2].z);
+    var c = portal_sample(hud.end_portal[0], in.proj, sky_flags) * PORTAL_COLORS[0];
     for (var i = 0; i < 15; i++) {
-        c += portal_sample(hud.end_portal[1], portal_layer(in.proj, f32(i + 1))) * PORTAL_COLORS[i];
+        c += portal_sample(hud.end_portal[1], portal_layer(in.proj, f32(i + 1)), portal_flags) * PORTAL_COLORS[i];
     }
     return vec4(c, 1.0);
 }

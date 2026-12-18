@@ -120,6 +120,10 @@ pub trait PlacementContext {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// `WorldGenLevel.getLevel().dimension()`: the level being decorated or placed in.
+    fn level_key(&mut self) -> Result<sunrise_core::level_key::LevelKey, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     /// Set the entity type of the spawner block entity at `position`, when one
     /// exists. The caller has already drawn the native entity choice.
     fn configure_spawner(
@@ -128,6 +132,13 @@ pub trait PlacementContext {
         _entity: &str,
     ) -> Result<(), PlacementQueryError> {
         Ok(())
+    }
+    /// Custom weighted entity-type table from `neoforge:monster_room_mobs` when modified
+    /// from vanilla's starting entries (`None` preserves vanilla's `Util.getRandom(MOBS)` draw).
+    fn monster_room_mobs(
+        &self,
+    ) -> Option<std::sync::Arc<crate::worldgen::weighted::OptionalWeightedList<String>>> {
+        None
     }
     /// Store worldgen beehive occupants (ticks in hive per bee) in the nest
     /// block entity at `position`. Worlds without block-entity storage drop them.
@@ -322,6 +333,12 @@ pub trait PlacementContext {
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// The mod API's key of the biome [`biome_identity`](Self::biome_identity) reads at
+    /// `position`, in the world's published `ModBiomeKeys`: what a mod feature's
+    /// `FeatureContext::biome` answers.
+    fn biome_key(&mut self, _position: [i32; 3]) -> Result<mod_api::BiomeKey, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         None
     }
@@ -340,7 +357,7 @@ pub trait PlacementContext {
     ) -> Result<crate::registry::BlockStateId, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
-    /// Whether `state` is in block tag `tag` (a mod feature's own staged block).
+    /// Whether `state` is in block tag `tag`.
     fn state_matches_tag(
         &mut self,
         _state: crate::registry::BlockStateId,

@@ -81,10 +81,15 @@ public final class VanillaDispenserOracle {
             int index = 0;
             for (var line : (Iterable<String>) lines::iterator) {
                 var f = JsonParser.parseString(line).getAsJsonObject();
+                EXACT = f.has("exact") && f.get("exact").getAsBoolean();
                 // Three runs: a value from an unseeded random rarely repeats thrice.
                 List<String> a = attempt(f), b = attempt(f), c = attempt(f);
                 out.print("case " + index++ + "\n");
-                for (String s : merge(merge(a, b), c)) out.print(s + "\n");
+                // An exact case is printed whole from its first run, with no merge: any
+                // difference between the runs is reported, never marked or dropped.
+                List<String> kept = EXACT ? a : merge(merge(a, b), c);
+                for (String s : kept) out.print(s + "\n");
+                if (EXACT && !(a.equals(b) && a.equals(c))) out.print("nondeterministic\n");
             }
         }
     }
@@ -126,7 +131,11 @@ public final class VanillaDispenserOracle {
         return out;
     }
 
+    /** The running case is exact (`"exact": true`): `num` prints raw bits. */
+    static boolean EXACT;
+
     static String num(double v) {
+        if (EXACT) return Long.toHexString(Double.doubleToRawLongBits(v));
         return String.format(Locale.ROOT, "%.6f", v);
     }
 
@@ -502,6 +511,25 @@ public final class VanillaDispenserOracle {
             }
         }
         for (BlockPos at : containers) {
+            // A command block's flags: what BlockItem.updateCustomBlockEntityTag loaded and
+            // CommandBlock.setPlacedBy set (CommandBlockEntity.saveAdditional's).
+            if (w.blockEntities.get(at) instanceof net.minecraft.world.level.block.entity.CommandBlockEntity command
+                && w.getBlockEntity(at) == command) {
+                result.add("command_block " + VanillaBlockUpdateOracle.pos(at) + " auto=" + command.isAutomatic()
+                    + " powered=" + command.isPowered() + " condition_met=" + command.wasConditionMet()
+                    + " track_output=" + command.getCommandBlock().isTrackOutput()
+                    + " command=" + command.getCommandBlock().getCommand());
+            }
+        }
+        // The block ticks left pending (a placed command block's first tick, CommandBlockEntity.scheduleTick).
+        if (f.has("pending") && f.get("pending").getAsBoolean()) {
+            StringBuilder pending = new StringBuilder();
+            VanillaBlockUpdateOracle.pending(w, pending);
+            for (String row : pending.toString().split("\n")) {
+                if (!row.isEmpty() && row.startsWith("bt ")) result.add(row);
+            }
+        }
+        for (BlockPos at : containers) {
             if (!(w.blockEntities.get(at) instanceof Container) || w.getBlockEntity(at) != w.blockEntities.get(at)) continue;
             List<ItemStack> items = w.blockEntities.get(at) instanceof Container c && !hasList(c) ? List.of(c.getItem(0)) : slots(w.blockEntities.get(at));
             for (int i = 0; i < items.size(); i++) {
@@ -612,6 +640,11 @@ public final class VanillaDispenserOracle {
     static final class Clicker extends net.minecraft.server.level.ServerPlayer {
         VanillaBlockUpdateOracle.World world;
         boolean creative, sneaking;
+        /**
+         * A case's `game_master`: an operator at game master level or no permission at all
+         * (Player.canUseGameMasterBlocks); null, as before, when the case does not say.
+         */
+        Boolean gameMaster;
         ItemStack hand, offhand;
         List<String> stats;
         String using;
@@ -662,6 +695,11 @@ public final class VanillaDispenserOracle {
             stats.add("stat " + User.key(stat) + " " + BuiltInRegistries.STAT_TYPE.getKey(stat.getType()) + " " + count);
         }
         @Override public net.minecraft.server.players.NameAndId nameAndId() { return new net.minecraft.server.players.NameAndId(new UUID(0L, 0L), "Player"); }
+        @Override public net.minecraft.server.permissions.PermissionSet permissions() {
+            if (gameMaster == null) return super.permissions();
+            return gameMaster ? net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER
+                : net.minecraft.server.permissions.PermissionSet.NO_PERMISSIONS;
+        }
         @Override public void sendSystemMessage(net.minecraft.network.chat.Component message) {
             stats.add("msg " + (message.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t ? t.getKey() : message.getString()));
         }
@@ -698,6 +736,7 @@ public final class VanillaDispenserOracle {
         player.world = w;
         player.creative = use.get("creative").getAsBoolean();
         player.sneaking = use.get("sneaking").getAsBoolean();
+        player.gameMaster = use.has("game_master") ? use.get("game_master").getAsBoolean() : null;
         player.hand = stack(use.get("item").getAsString());
         player.offhand = use.has("offhand") ? stack(use.get("offhand").getAsString()) : ItemStack.EMPTY;
         player.stats = new ArrayList<>();
@@ -744,14 +783,29 @@ public final class VanillaDispenserOracle {
             .add(face.getStepX() * 0.5, face.getStepY() * 0.5, face.getStepZ() * 0.5), face, pos, false);
         // Minecraft.startUseItem: each hand in turn clicks the block, then uses
         // its item unless the click succeeded or failed; a success ends it.
+        // `ended` is the hand whose click ended it and how: a block that answers
+        // SUCCESS and one that answers PASS to an item whose `useOn` then FAILs
+        // change nothing else a server can see (RedStoneOreBlock.useItemOn's gate).
+        String ended = "-";
         for (var hand : net.minecraft.world.InteractionHand.values()) {
+            String name = hand == net.minecraft.world.InteractionHand.MAIN_HAND ? "main" : "off";
             ItemStack held = player.getItemInHand(hand);
             var result = gameMode.useItemOn(player, w, held, hand, hit);
-            if (result instanceof net.minecraft.world.InteractionResult.Success
-                || result instanceof net.minecraft.world.InteractionResult.Fail) break;
-            if (!held.isEmpty() && gameMode.useItem(player, w, held, hand) instanceof net.minecraft.world.InteractionResult.Success) break;
+            if (result instanceof net.minecraft.world.InteractionResult.Success) {
+                ended = name + " success";
+                break;
+            }
+            if (result instanceof net.minecraft.world.InteractionResult.Fail) {
+                ended = name + " fail";
+                break;
+            }
+            if (!held.isEmpty() && gameMode.useItem(player, w, held, hand) instanceof net.minecraft.world.InteractionResult.Success) {
+                ended = name + " success";
+                break;
+            }
         }
         List<String> out = new ArrayList<>(player.stats);
+        if (use.has("result") && use.get("result").getAsBoolean()) out.add("ended " + ended);
         out.add("held " + ParityData.canon(player.hand) + " offhand " + ParityData.canon(player.offhand)
             + " using " + (player.using == null ? "-" : player.using));
         var respawn = player.getRespawnConfig();

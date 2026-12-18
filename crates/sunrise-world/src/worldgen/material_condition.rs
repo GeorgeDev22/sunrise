@@ -18,7 +18,7 @@ pub use density::MaterialDensitySources;
 pub use library::MaterialRuleLibrary;
 pub use noise::MaterialNoiseSources;
 use rule::CompiledRule;
-pub use rule::{BandRule, CompiledSurfaceRule, SurfaceFill, SurfaceVariants};
+pub use rule::{BandRule, CeilingDepthBound, CompiledSurfaceRule, SurfaceFill, SurfaceVariants};
 pub use rule::{MaterialRule, MaterialRuleError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -214,6 +214,8 @@ pub enum MaterialCondition {
     Reference(MaterialConditionReference),
 }
 
+/// A fresh worker's revisions; conditions compiled before its first update hold the one before, which no update reaches.
+const FIRST_REVISION: i64 = i64::MIN + 1;
 struct Context<S> {
     surface: S,
     generation: WorldGenerationContext,
@@ -230,8 +232,8 @@ struct Context<S> {
     minimum_revision: i64,
     minimum: i32,
     noises: Vec<CachedNoise>,
-    noise_indices: BTreeMap<(String, bool), usize>,
-    possible_biomes: Option<BTreeSet<String>>,
+    noise_indices: BTreeMap<(String, bool), usize>, // LOOKUP
+    possible_biomes: Option<BTreeSet<String>>,      // LOOKUP
     biome: Option<Arc<str>>,
     biome_id: Option<u32>,
 }
@@ -392,7 +394,7 @@ where
 /// A chunk's possible biomes, by name and, where the surface numbers its
 /// biomes, as a bit per index (`Kind::BiomeIds`).
 struct PossibleBiomes<'a> {
-    names: &'a BTreeSet<String>,
+    names: &'a BTreeSet<String>, // LOOKUP
     ids: Vec<u64>,
 }
 impl<R: RandomSource> Compiled<R>
@@ -440,6 +442,20 @@ where
     }
 }
 impl<R: RandomSource> Compiled<R> {
+    /// Forget every cached result, leaving the state `compile` gives a condition in a fresh worker.
+    fn reset_for_chunk(&mut self) {
+        self.revision = FIRST_REVISION.wrapping_sub(1);
+        self.result = None;
+        match &mut self.kind {
+            Kind::Not(child) => child.reset_for_chunk(),
+            Kind::Simple(_)
+            | Kind::Biome(_)
+            | Kind::BiomeIds(_)
+            | Kind::Constant(_)
+            | Kind::Noise { .. }
+            | Kind::Gradient { .. } => {}
+        }
+    }
     /// The value `facts` decide for this condition at every position they
     /// cover. Conditions read the position and the world, never change them,
     /// so one decided in advance gives what testing it would.
@@ -494,48 +510,17 @@ impl<R: RandomSource> Compiled<R> {
             MaterialCondition::Hole | MaterialCondition::Steep
         );
         let kind = match condition {
+            // A bound tag's members were checked against the biome catalog;
+            // vanilla's `HolderSet` has no size limit, so the explicit `biome_is`
+            // list cap below applies to that JSON list alone, not to a tag.
             MaterialCondition::BiomeTag(tag) => {
-                return Self::compile(
-                    MaterialCondition::Biome(tag.members().to_vec()),
-                    root,
-                    context,
-                    depth + 1,
-                );
+                return Self::bind_biomes(tag.members().to_vec(), context);
             }
             MaterialCondition::Biome(names) => {
                 if names.len() > 8192 {
                     return Err(DecodeError::Field("biome condition size"));
                 }
-                let names = names
-                    .iter()
-                    .map(|name| codec::identifier(name))
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                match &context.possible_biomes {
-                    Some(possible) if names.is_disjoint(possible) => Kind::Constant(false),
-                    Some(possible) if possible.is_subset(&names) => Kind::Constant(true),
-                    // An empty list would not ask whether the surface numbers
-                    // its biomes.
-                    _ if names.is_empty() => Kind::Biome(names),
-                    _ => match names
-                        .iter()
-                        .map(|name| context.surface.biome_index(name))
-                        .collect::<Option<Vec<_>>>()
-                    {
-                        // Names no biome has never match the block's biome.
-                        Some(ids) => {
-                            let mut bits = Vec::new();
-                            for id in ids.into_iter().flatten() {
-                                let word = id as usize / 64;
-                                if bits.len() <= word {
-                                    bits.resize(word + 1, 0);
-                                }
-                                bits[word] |= 1 << (id % 64);
-                            }
-                            Kind::BiomeIds(bits)
-                        }
-                        None => Kind::Biome(names),
-                    },
-                }
+                return Self::bind_biomes(names, context);
             }
             MaterialCondition::NoiseThreshold {
                 noise,
@@ -575,6 +560,48 @@ impl<R: RandomSource> Compiled<R> {
                 context.block_revision
             }
             .wrapping_sub(1),
+            result: None,
+        })
+    }
+    /// A biome set's `Kind` after identifier validation, as `Biome` and a
+    /// bound `BiomeTag` both compile it.
+    fn bind_biomes<S: MaterialSurfaceQueries>(
+        names: Vec<String>,
+        context: &mut Context<S>,
+    ) -> Result<Self, DecodeError> {
+        let names = names
+            .iter()
+            .map(|name| codec::identifier(name))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let kind = match &context.possible_biomes {
+            Some(possible) if names.is_disjoint(possible) => Kind::Constant(false),
+            Some(possible) if possible.is_subset(&names) => Kind::Constant(true),
+            // An empty list would not ask whether the surface numbers its
+            // biomes.
+            _ if names.is_empty() => Kind::Biome(names),
+            _ => match names
+                .iter()
+                .map(|name| context.surface.biome_index(name))
+                .collect::<Option<Vec<_>>>()
+            {
+                // Names no biome has never match the block's biome.
+                Some(ids) => {
+                    let mut bits = Vec::new();
+                    for id in ids.into_iter().flatten() {
+                        let word = id as usize / 64;
+                        if bits.len() <= word {
+                            bits.resize(word + 1, 0);
+                        }
+                        bits[word] |= 1 << (id % 64);
+                    }
+                    Kind::BiomeIds(bits)
+                }
+                None => Kind::Biome(names),
+            },
+        };
+        Ok(Self {
+            kind,
+            revision: context.block_revision.wrapping_sub(1),
             result: None,
         })
     }
@@ -717,8 +744,13 @@ pub struct MaterialConditions<R: RandomSource, S: MaterialSurfaceQueries> {
     context: Context<S>,
     conditions: Vec<Compiled<R>>,
     rules: Vec<CompiledRule<R>>,
+    /// The rule `add_shared_rule` lent from its `CompiledSurfaceRule`, until `finish_shared` returns it.
+    lent: Option<usize>,
 }
 impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
+    pub fn surface_mut(&mut self) -> &mut S {
+        &mut self.context.surface
+    }
     pub fn new(generation: WorldGenerationContext, root: R::Positional, surface: S) -> Self {
         let possible_biomes = surface.possible_biomes();
         Self::with_possible_biomes(generation, root, surface, possible_biomes)
@@ -727,15 +759,15 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         generation: WorldGenerationContext,
         root: R::Positional,
         surface: S,
-        possible_biomes: Option<BTreeSet<String>>,
+        possible_biomes: Option<BTreeSet<String>>, // LOOKUP
     ) -> Self {
         Self {
             root,
             context: Context {
                 surface,
                 generation,
-                column_revision: i64::MIN + 1,
-                block_revision: i64::MIN + 1,
+                column_revision: FIRST_REVISION,
+                block_revision: FIRST_REVISION,
                 position: BlockPos::new(0, 0, 0),
                 gradient: [0, 0],
                 depth: 0,
@@ -754,6 +786,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
             },
             conditions: Vec::new(),
             rules: Vec::new(),
+            lent: None,
         }
     }
     /// Compile a condition at the current context revision. Gradient bounds and

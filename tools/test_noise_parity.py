@@ -12,11 +12,11 @@ import random
 import struct
 import subprocess
 
-try:
-    from . import lab, test_rust_parity
-except ImportError:
-    import lab
-    import test_rust_parity
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity
 
 
 def number(value):
@@ -178,9 +178,9 @@ def main():
     run = test_rust_parity.run
     run(["javac", "--release", str(lock["minecraft"]["java_major"]), "-proc:none",
          "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", str(classes), str(source)])
-    run(["cargo", "build", "--release", "--bin", "sunrise-noise-parity"])
+    run(["cargo", "build", "--profile", "fast", "--bin", "sunrise-noise-parity"])
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=lab.ROOT, text=True))
-    binary = Path(metadata["target_directory"]) / "release" / ("sunrise-noise-parity.exe" if os.name == "nt" else "sunrise-noise-parity")
+    binary = Path(metadata["target_directory"]) / "fast" / ("sunrise-noise-parity.exe" if os.name == "nt" else "sunrise-noise-parity")
     candidate = build / "rust.txt"
     with inputs.open("rb") as stdin, candidate.open("wb") as stdout:
         run([str(binary)], stdin=stdin, stdout=stdout)

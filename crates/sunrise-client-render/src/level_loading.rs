@@ -1,49 +1,13 @@
 //! LevelLoadingScreen: "Loading terrain..." over the chunk status map and
 //! the server's load progress while a world opens or a portal is crossed.
 use crate::{
+    dimension_transition::ActiveTransitionScreen,
     hud::{HudAtlas, HudBatch},
     text::Text,
 };
+use std::time::{Duration, Instant};
 
-/// `Minecraft.doWorldLoad`: `max(5, 3) + ChunkLevel.RADIUS_AROUND_FULL_CHUNK + 1`.
-pub const STATUS_RADIUS: i32 = 8;
-/// `LevelLoadProgressTracker.EXPECTED_PLAYER_CHUNKS`: the 7x7 chunks
-/// `PrepareSpawnTask` waits for around the player.
-const PLAYER_CHUNKS: usize = 49;
-/// `LevelLoadProgressTracker.PREPARE_SERVER_WEIGHT`.
-const PREPARE_WEIGHT: usize = 10;
-
-/// `ChunkStatus`, as far as the chunk status map tells them apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Empty,
-    StructureStarts,
-    StructureReferences,
-    Biomes,
-    Terrain,
-    Features,
-    InitializeLight,
-    Light,
-    Spawn,
-    Full,
-}
-impl Status {
-    /// `LevelLoadingScreen.COLORS` (RGB).
-    pub fn color(self) -> u32 {
-        match self {
-            Self::Empty => 0x545454,
-            Self::StructureStarts => 0x999999,
-            Self::StructureReferences => 0x5F6191,
-            Self::Biomes => 0x80B252,
-            Self::Terrain => 0x303572,
-            Self::Features => 0x21C600,
-            Self::InitializeLight => 0xCCCCCC,
-            Self::Light => 0xFFE0A0,
-            Self::Spawn => 0xF26060,
-            Self::Full => 0xFFFFFF,
-        }
-    }
-}
+pub use sunrise_level::level_loading::{STATUS_RADIUS, ServerLoadView, Stage, Status, progress};
 
 /// `LevelLoadingScreen.Reason`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +15,16 @@ pub enum Reason {
     NetherPortal,
     EndPortal,
     Other,
+}
+
+impl From<Reason> for mod_api::DimensionTransitionReason {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::NetherPortal => Self::NetherPortal,
+            Reason::EndPortal => Self::EndPortal,
+            Reason::Other => Self::Other,
+        }
+    }
 }
 
 /// `LevelLoadTracker.CLIENT_WAIT_TIMEOUT_MS`.
@@ -103,10 +77,10 @@ pub struct PlayerCheck {
 
 /// The client half of `LevelLoadTracker`: what the loading screen waits for
 /// after a login or a respawn, and the screen it is shown on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct LevelLoadTracker {
     state: Option<ClientState>,
-    transition_screen: Option<usize>,
+    transition_screen: Option<ActiveTransitionScreen>,
     close_delay_ms: u64,
     /// `LevelLoadingScreen.reason`.
     pub reason: Reason,
@@ -121,12 +95,12 @@ impl LevelLoadTracker {
         }
     }
     /// `startClientLoad`, for the screen `reason` (`startWaitingForNewLevel`).
+    /// Restarting the tracker while the screen is open keeps its presentation.
     pub fn start_client_load(&mut self, now: u64, reason: Reason) {
         self.state = Some(ClientState::WaitingForServer {
             timeout_after: now + CLIENT_WAIT_TIMEOUT_MS,
         });
         self.reason = reason;
-        self.transition_screen = None;
     }
     /// The tracker's work is over and the screen has closed
     /// (`ClientPacketListener.tick` drops it once the level is ready).
@@ -134,15 +108,15 @@ impl LevelLoadTracker {
         self.state = None;
         self.transition_screen = None;
     }
-    /// Retain the presentation selected once at dimension entry, until this load finishes.
-    pub fn set_transition_screen(&mut self, screen: Option<usize>) {
+    /// Install the presentation chosen for a newly opened loading screen.
+    pub fn set_transition_screen(&mut self, screen: ActiveTransitionScreen) {
         if self.is_active() {
-            self.transition_screen = screen;
+            self.transition_screen = Some(screen);
         }
     }
     /// The selected presentation, absent for vanilla or after completion.
-    pub fn transition_screen(&self) -> Option<usize> {
-        self.transition_screen
+    pub fn transition_screen(&self) -> Option<&ActiveTransitionScreen> {
+        self.transition_screen.as_ref()
     }
     /// A load is under way, so its screen is up.
     pub fn is_active(&self) -> bool {
@@ -240,148 +214,40 @@ impl LevelLoadTracker {
     }
 }
 
-/// `LevelLoadListener.Stage`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    StartServer,
-    PrepareGlobalSpawn,
-    LoadInitialChunks,
-    LoadPlayerChunks,
-}
-
-/// `LevelLoadProgressTracker` (with `includePlayerChunks`).
-#[derive(Debug, Default)]
-struct ProgressTracker {
-    total_weight: usize,
-    finalized_weight: usize,
-    segment_weight: usize,
-    segment_fraction: f32,
-    progress: f32,
-}
-impl ProgressTracker {
-    fn tracks(stage: Stage) -> bool {
-        matches!(stage, Stage::LoadInitialChunks | Stage::LoadPlayerChunks)
-    }
-    fn begin_segment(&mut self, weight: usize) {
-        self.segment_weight = weight;
-        self.segment_fraction = 0.0;
-        self.update_progress();
-    }
-    fn finish_segment(&mut self) {
-        self.finalized_weight += self.segment_weight;
-        self.segment_weight = 0;
-        self.update_progress();
-    }
-    fn update_progress(&mut self) {
-        self.progress = if self.total_weight == 0 {
-            0.0
-        } else {
-            (self.finalized_weight as f32 + self.segment_fraction * self.segment_weight as f32)
-                / self.total_weight as f32
-        };
-    }
-    fn start(&mut self, stage: Stage, total_chunks: usize) {
-        match stage {
-            Stage::LoadInitialChunks => {
-                self.total_weight = PREPARE_WEIGHT + total_chunks + PLAYER_CHUNKS;
-                self.begin_segment(PREPARE_WEIGHT);
-                self.finish_segment();
-                self.begin_segment(total_chunks);
-            }
-            Stage::LoadPlayerChunks => self.begin_segment(PLAYER_CHUNKS),
-            _ => {}
-        }
-    }
-    fn update(&mut self, stage: Stage, current: usize, total: usize) {
-        if Self::tracks(stage) {
-            self.segment_fraction = if total == 0 {
-                0.0
-            } else {
-                current as f32 / total as f32
-            };
-            self.update_progress();
-        }
-    }
-    fn finish(&mut self, stage: Stage) {
-        if Self::tracks(stage) {
-            self.finish_segment();
-        }
-    }
-}
-
-/// The integrated server's side of `LevelLoadTracker`: what its
-/// `LevelLoadListener` reported (`serverProgress`, `hasProgress`) and the
-/// chunk status map around the load focus (`ChunkLoadStatusView`), which the
-/// server thread writes and the window's loading screen reads.
-#[derive(Debug, Default)]
-pub struct ServerLoadView {
-    tracker: std::sync::Mutex<ProgressTracker>,
-    /// `serverStage != null`.
-    has_progress: std::sync::atomic::AtomicBool,
-    /// `statusView.get(x, z)` for x and z in `0..=2 * STATUS_RADIUS`.
-    cells: std::sync::Mutex<Vec<Option<Status>>>,
-}
-impl ServerLoadView {
-    /// `LevelLoadListener.start`.
-    pub fn start(&self, stage: Stage, total_chunks: usize) {
-        Self::lock(&self.tracker).start(stage, total_chunks);
-        // `serverStage = stage`, whatever the stage.
-        self.has_progress
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    /// `LevelLoadListener.update`.
-    pub fn update(&self, stage: Stage, current: usize, total: usize) {
-        Self::lock(&self.tracker).update(stage, current, total);
-    }
-    /// `LevelLoadListener.finish`.
-    pub fn finish(&self, stage: Stage) {
-        Self::lock(&self.tracker).finish(stage);
-    }
-    /// `LevelLoadTracker.hasProgress`.
-    pub fn has_progress(&self) -> bool {
-        self.has_progress.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    /// `LevelLoadTracker.serverProgress`.
-    pub fn server_progress(&self) -> f32 {
-        Self::lock(&self.tracker).progress
-    }
-    /// The map `ChunkLoadStatusView.get` reads, replaced as a whole.
-    pub fn set_status(&self, cells: Vec<Option<Status>>) {
-        *Self::lock(&self.cells) = cells;
-    }
-    /// `ChunkLoadStatusView.get`.
-    pub fn status(&self, x: i32, z: i32) -> Option<Status> {
-        let diameter = (STATUS_RADIUS * 2 + 1) as usize;
-        let (x, z) = (usize::try_from(x).ok()?, usize::try_from(z).ok()?);
-        if x >= diameter || z >= diameter {
-            return None;
-        }
-        Self::lock(&self.cells)
-            .get(x * diameter + z)
-            .copied()
-            .flatten()
-    }
-    fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// `LevelLoadProgressTracker.get` once the server is prepared, with `ready`
-/// of the player's 49 chunks loaded (no forced chunks to load first).
-pub fn progress(ready: usize) -> f32 {
-    let total = PREPARE_WEIGHT + PLAYER_CHUNKS;
-    (PREPARE_WEIGHT + ready.min(PLAYER_CHUNKS)) as f32 / total as f32
-}
-
 /// `LevelLoadingScreen.tick`: the bar eases a fifth of the way each tick.
 pub fn smooth(smoothed: f32, progress: f32) -> f32 {
     smoothed + (progress - smoothed) * 0.2
 }
 
-/// `LoadingOverlay.extractRenderState`: each frame the bar moves 5% of the
-/// way to the reload's actual progress, so a jump in stages slides in.
-pub fn ease_overlay(current: f32, actual: f32) -> f32 {
-    (current * 0.95 + actual * 0.050000012).clamp(0.0, 1.0)
+/// How long the overlay takes to fade in, and the least it stays up for.
+pub const OVERLAY_FADE_IN: Duration = Duration::from_millis(150);
+/// How long the bar fades out once the reload is done.
+pub const OVERLAY_BAR_FADE_OUT: Duration = Duration::from_millis(150);
+/// How long the background and logo fade out after the bar.
+pub const OVERLAY_FADE_OUT: Duration = Duration::from_millis(250);
+/// The bar's time constant: it covers 95% of a jump in three of these.
+const OVERLAY_BAR_EASE: Duration = Duration::from_millis(40);
+
+/// Moves the bar by the time since its last frame, so a stage jump slides in at any frame rate.
+pub fn ease_overlay(current: f32, actual: f32, elapsed: Duration) -> f32 {
+    let moved = 1.0 - (-elapsed.as_secs_f32() / OVERLAY_BAR_EASE.as_secs_f32()).exp();
+    (current + (actual - current) * moved).clamp(0.0, 1.0)
+}
+
+/// The bar as drawn (`currentProgress`) and when it last moved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OverlayBar {
+    value: f32,
+    at: Option<Instant>,
+}
+impl OverlayBar {
+    /// This frame's bar, eased toward `actual` since the last frame.
+    pub fn ease(&mut self, actual: f32, now: Instant) -> f32 {
+        let elapsed = self.at.map_or(Duration::ZERO, |at| now.duration_since(at));
+        self.at = Some(now);
+        self.value = ease_overlay(self.value, actual, elapsed);
+        self.value
+    }
 }
 
 /// `ARGB.opaque` as the batch's RGBA.
@@ -476,8 +342,7 @@ fn fill_corners(batch: &mut HudBatch, atlas: &HudAtlas, [x0, y0, x1, y1]: [i32; 
     batch.fill(atlas, left as f32, top as f32, w, h, color);
 }
 
-/// How far `LoadingOverlay` has faded: the background's alpha, the logo's
-/// opacity, and the bar's, which is gone once the fade-out's first second ends.
+/// How far `LoadingOverlay` has faded: background alpha, logo opacity, and the bar's (`None` once faded).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayFade {
     pub background: u8,
@@ -491,25 +356,26 @@ impl OverlayFade {
         logo: 1.0,
         bar: Some(1.0),
     };
-    /// `LoadingOverlay.extractRenderState` for an overlay that fades in
-    /// (`fadeIn`): `fade_in_ms` since its first frame (`fadeInStart`),
-    /// `fade_out_ms` since the reload finished (`fadeOutStart`). It fades in
-    /// over half a second, then on finishing fades its bar out for a second
-    /// and itself for another; `None` once gone (`setOverlay(null)`).
-    pub fn at(fade_in_ms: u64, fade_out_ms: Option<u64>) -> Option<Self> {
-        let fade_out = fade_out_ms.map_or(-1.0, |ms| ms as f32 / 1000.0);
-        if fade_out >= 2.0 {
+    /// `fade_in` since the first frame, `fade_out` since the visual fade-out began (when the reload was applied); `None` once gone.
+    pub fn at(fade_in: Duration, fade_out: Option<Duration>) -> Option<Self> {
+        let bar_out = fade_out.map_or(-1.0, |at| {
+            at.as_secs_f32() / OVERLAY_BAR_FADE_OUT.as_secs_f32()
+        });
+        let out = fade_out.map_or(-1.0, |at| {
+            at.saturating_sub(OVERLAY_BAR_FADE_OUT).as_secs_f32() / OVERLAY_FADE_OUT.as_secs_f32()
+        });
+        let fade_in = fade_in.as_secs_f32() / OVERLAY_FADE_IN.as_secs_f32();
+        if bar_out >= 1.0 && out >= 1.0 {
             return None;
         }
-        let fade_in = fade_in_ms as f32 / 500.0;
-        let (background, logo) = if fade_out >= 1.0 {
-            let logo = 1.0 - (fade_out - 1.0).clamp(0.0, 1.0);
+        let (background, logo) = if bar_out >= 1.0 {
+            let logo = 1.0 - out.clamp(0.0, 1.0);
             ((logo * 255.0).ceil() as u8, logo)
         } else {
             let background = (f64::from(fade_in).clamp(0.15, 1.0) * 255.0).ceil() as u8;
             (background, fade_in.clamp(0.0, 1.0))
         };
-        let bar = (fade_out < 1.0).then(|| 1.0 - fade_out.clamp(0.0, 1.0));
+        let bar = (bar_out < 1.0).then(|| 1.0 - bar_out.clamp(0.0, 1.0));
         Some(Self {
             background,
             logo,
@@ -543,7 +409,7 @@ pub fn draw_loading_overlay(
 ) {
     let (w, h) = (batch.width, batch.height);
     let background = brand_background(dark) & 0x00FF_FFFF | u32::from(fade.background) << 24;
-    batch.fill(atlas, 0.0, 0.0, w, h, background);
+    batch.fill_target(atlas, background);
     let (x, y, half_width, logo_height) = logo_layout(w, h);
     if let Some(r) = atlas.sprites.get(MOJANG_STUDIOS_LOGO).copied() {
         // blit(.., u, v, width, height, 120, 60, 120, 120): the left half
@@ -592,7 +458,7 @@ pub fn draw_loading_overlay(
 
 /// Mods' startup bars under the stage bar, newest first, each with its label above it, as many
 /// as fit and at most four; and their lines in the top left corner (NeoForge's
-/// `StartupNotificationManager`). Labels and lines are cut to one line.
+/// `StartupNotificationManager`). Message lines are cut to one line; labels are stored verbatim.
 pub fn draw_mod_progress(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -678,7 +544,7 @@ pub fn draw_connecting(
     cancel: bool,
 ) {
     let (w, h) = (batch.width, batch.height);
-    crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    crate::ui::menu_background_full(batch, atlas, w, h, false);
     let tw = atlas.font.width_text(status);
     let (x, y) = (((w - tw) / 2.0).trunc(), (h / 2.0).trunc() - 50.0);
     batch.text_styled(atlas, status, x, y, u32::MAX, true);
@@ -744,7 +610,7 @@ pub fn draw_file_fixer(
 ) {
     const GREY: u32 = 0xFFA0_A0A0;
     let (w, h) = (batch.width, batch.height);
-    crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    crate::ui::menu_background_full(batch, atlas, w, h, false);
     let (x_center, y_center) = ((w as i32) / 2, (h as i32) / 2);
     let text_top = y_center - 50;
     centered_line(
@@ -851,16 +717,19 @@ mod tests {
 
     #[test]
     fn the_overlay_bar_slides_toward_a_jump_in_progress() {
-        // A stage jump from 0 to 1/3: the first frame moves 5% of the way.
-        let first = ease_overlay(0.0, 1.0 / 3.0);
-        assert!((first - 1.0 / 60.0).abs() < 1e-6, "{first}");
-        // After 60 frames it covers 1 - 0.95^60, about 95% of the jump.
-        let mut bar = 0.0;
-        for _ in 0..60 {
-            bar = ease_overlay(bar, 1.0);
+        let ms = Duration::from_millis;
+        // No time passed: the bar has not moved yet.
+        assert_eq!(ease_overlay(0.0, 1.0, Duration::ZERO), 0.0);
+        // 120 ms covers 1 - e^-3, about 95% of the jump...
+        let bar = ease_overlay(0.0, 1.0, ms(120));
+        assert!((bar - 0.950_213).abs() < 1e-4, "{bar}");
+        // ...in one slow frame or in many fast ones alike.
+        let mut many = 0.0;
+        for _ in 0..30 {
+            many = ease_overlay(many, 1.0, ms(4));
         }
-        assert!((bar - 0.953_930).abs() < 1e-4, "{bar}");
-        assert_eq!(ease_overlay(1.0, 1.0), 1.0);
+        assert!((many - bar).abs() < 1e-4, "{many}");
+        assert_eq!(ease_overlay(1.0, 1.0, ms(16)), 1.0);
     }
 
     #[test]
@@ -872,17 +741,24 @@ mod tests {
                 bar,
             })
         };
-        // From 15% over the frame to opaque in half a second, the logo from nothing.
-        assert_eq!(OverlayFade::at(0, None), fade(39, 0.0, Some(1.0)));
-        assert_eq!(OverlayFade::at(250, None), fade(128, 0.5, Some(1.0)));
-        assert_eq!(OverlayFade::at(600, None), fade(255, 1.0, Some(1.0)));
-        // Finished: the bar fades out over a second on the full background...
-        assert_eq!(OverlayFade::at(3000, Some(500)), fade(255, 1.0, Some(0.5)));
-        // ...then the background and logo over the next, without the bar.
-        assert_eq!(OverlayFade::at(3000, Some(1500)), fade(128, 0.5, None));
-        assert_eq!(OverlayFade::at(3000, Some(2000)), None);
-        assert!(!OverlayFade::at(250, None).unwrap().opaque());
-        assert!(OverlayFade::at(600, None).unwrap().opaque());
+        let ms = Duration::from_millis;
+        // From 15% over the frame to opaque in 150 ms, the logo from nothing.
+        assert_eq!(OverlayFade::at(ms(0), None), fade(39, 0.0, Some(1.0)));
+        assert_eq!(OverlayFade::at(ms(75), None), fade(128, 0.5, Some(1.0)));
+        assert_eq!(OverlayFade::at(ms(200), None), fade(255, 1.0, Some(1.0)));
+        // Finished: the bar fades out over 150 ms on the full background...
+        assert_eq!(
+            OverlayFade::at(ms(500), Some(ms(75))),
+            fade(255, 1.0, Some(0.5))
+        );
+        // ...then the background and logo over the next 250 ms, without the bar.
+        assert_eq!(
+            OverlayFade::at(ms(500), Some(ms(275))),
+            fade(128, 0.5, None)
+        );
+        assert_eq!(OverlayFade::at(ms(500), Some(ms(400))), None);
+        assert!(!OverlayFade::at(ms(75), None).unwrap().opaque());
+        assert!(OverlayFade::at(ms(200), None).unwrap().opaque());
     }
 
     #[test]
@@ -920,41 +796,6 @@ mod tracker_tests {
         spectator: false,
         alive: true,
     };
-
-    #[test]
-    fn server_progress_follows_the_listener_like_the_progress_tracker() {
-        let view = ServerLoadView::default();
-        assert!(!view.has_progress() && view.server_progress() == 0.0);
-        // A stage the tracker ignores still counts as progress being made.
-        view.start(Stage::StartServer, 0);
-        assert!(view.has_progress() && view.server_progress() == 0.0);
-        // prepareLevels with no forced chunks: the 10 of preparing, of 59.
-        view.start(Stage::LoadInitialChunks, 0);
-        view.finish(Stage::LoadInitialChunks);
-        assert_eq!(view.server_progress(), 10.0 / 59.0);
-        // PrepareSpawnTask: the 49 player chunks.
-        view.start(Stage::LoadPlayerChunks, 49);
-        view.update(Stage::LoadPlayerChunks, 20, 49);
-        assert_eq!(view.server_progress(), (10.0 + 20.0) / 59.0);
-        assert_eq!(view.server_progress(), progress(20));
-        view.update(Stage::LoadPlayerChunks, 49, 49);
-        view.finish(Stage::LoadPlayerChunks);
-        assert_eq!(view.server_progress(), 1.0);
-    }
-
-    #[test]
-    fn the_status_map_is_read_from_the_north_west_corner() {
-        let view = ServerLoadView::default();
-        assert_eq!(view.status(0, 0), None);
-        let diameter = (STATUS_RADIUS * 2 + 1) as usize;
-        let mut cells = vec![None; diameter * diameter];
-        cells[3 * diameter + 5] = Some(Status::Full);
-        view.set_status(cells);
-        assert_eq!(view.status(3, 5), Some(Status::Full));
-        assert_eq!(view.status(5, 3), None);
-        assert_eq!(view.status(-1, 0), None);
-        assert_eq!(view.status(diameter as i32, 0), None);
-    }
 
     #[test]
     fn the_load_waits_for_the_server_then_the_players_section() {

@@ -5,17 +5,23 @@
 //!
 //! cargo run --profile fast -p sunrise-client --example probe -- entity_anim_fixture \
 //!     RESOURCES VANILLA.jsonl OUT.jsonl
+#[path = "living_upside_down_probe.rs"]
+mod living_upside_down_probe;
+
+use mod_api::EntityId;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 use sunrise_client::mesher::Vertex;
 use sunrise_client::mobs::{
-    Mob, MobData, MobTypes, Part, Species, allay,
+    Mob, MobSyncedWork, MobTypes, Part, Species, allay,
     anim::{self, Poses, State},
     aquatic, bat, body_anim as b_anim, equine, guardian,
     keyframes::AnimationState,
     render, shulker, sniffer, species, tame,
 };
+use sunrise_client::mobs_render::{ClientMobData, ClientMobModels};
 use sunrise_core::geometry::Vec3;
+use sunrise_sim::store::base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase};
 
 fn walk(part: &Part, path: &str, poses: &Poses, out: &mut BTreeMap<String, Value>) {
     let p = poses.pose(part);
@@ -104,7 +110,13 @@ fn root_transform(case: &Value) -> glam::Mat4 {
 
 /// The entity-side values behind the render-state fields the case sets, for
 /// the species whose Sunrise animation reads them from the `Mob`.
-fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
+fn entity_state(
+    mob: &mut Mob,
+    body: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    species: Species,
+    case: &Value,
+) {
     let flag = |k: &str| case[k].as_bool().unwrap_or(false);
     let num = |k: &str| case[k].as_f64().unwrap_or(0.0) as f32;
     match species {
@@ -114,12 +126,12 @@ fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
             mob.anim.states[1].started = case["restAnimationState"].as_f64().map(|v| v as f32);
             if let Some(ticks) = case["@batTicks"].as_array() {
                 for (i, flags) in ticks.iter().enumerate() {
-                    mob.age = i as u32 + 1;
+                    body.tick_count = i as u32 + 1;
                     bat::set_resting(mob, flags.as_i64().unwrap_or(0) & 1 != 0);
                     if flag("@batServerTick") {
-                        bat::tick(mob);
+                        bat::tick(mob, body);
                     } else {
-                        bat::setup_animation_states(mob);
+                        bat::setup_animation_states(mob, body);
                     }
                 }
             }
@@ -146,8 +158,8 @@ fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
         | Species::Bogged
         | Species::WitherSkeleton
         | Species::Parched => {
-            mob.ai.aggressive = flag("isAggressive");
-            mob.extra.crouching = flag("isCrouching");
+            synced.set_aggressive(flag("isAggressive"));
+            synced.set_crouching(flag("isCrouching"));
             mob.extra.passenger = flag("isPassenger");
             if flag("isHoldingBow") {
                 mob.extra.set_main_hand(Some("minecraft:bow".into()));
@@ -175,11 +187,11 @@ fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
         }
         Species::Dolphin => {
             if flag("isMoving") {
-                mob.velocity.x = 0.1;
+                body.velocity.x = 0.1;
             }
         }
         Species::Cod | Species::Salmon | Species::TropicalFish | Species::Tadpole => {
-            mob.fluids.in_water = flag("isInWater");
+            body.flags.set(BaseFlags::IN_WATER, flag("isInWater"));
         }
         Species::Allay => {
             mob.extra.flag = flag("isDancing");
@@ -202,8 +214,10 @@ fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
                 mob.anim.v[slot] = num(key);
                 mob.anim.vo[slot] = num(key);
             }
-            mob.fluids.in_water = flag("isInWater");
-            mob.extra.chested = flag("hasChest");
+            body.flags.set(BaseFlags::IN_WATER, flag("isInWater"));
+            synced
+                .species_mut()
+                .map(|s| s.set_chested(flag("hasChest")));
         }
         Species::Camel => {
             for (i, k) in [
@@ -307,9 +321,15 @@ fn entity_state(mob: &mut Mob, species: Species, case: &Value) {
 
 pub fn main() -> sunrise_client::Result<()> {
     let args: Vec<String> = crate::args().skip(1).collect();
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "--living-upside-down"
+    {
+        return living_upside_down_probe::run(rest);
+    }
     let root = PathBuf::from(&args[0]);
     let types = MobTypes::load(&root)?;
-    let animations = MobData::load_animations(&root);
+    let models = ClientMobModels::load(&root)?;
+    let animations = ClientMobData::load_animations(&root)?;
     let mut out = String::new();
     let crystal = sunrise_client::mobs::load_model(&root, "minecraft:end_crystal#main");
     for line in fs::read_to_string(&args[1])?.lines() {
@@ -382,18 +402,25 @@ pub fn main() -> sunrise_client::Result<()> {
             continue;
         };
         let kind = Arc::new(kind.clone());
-        let model = kind
-            .layer(layer)
-            .cloned()
-            .unwrap_or_else(|| kind.model.clone());
-        let mut mob = Mob::new(7, kind, Vec3::new(0.0, 64.0, 0.0), 0.0);
+        let visuals = models
+            .get(&kind.id)
+            .ok_or_else(|| format!("missing model visual for {}", kind.id))?;
+        let model = visuals.layer(layer).unwrap_or(&visuals.model).clone();
+        let mut mob = Mob::new(kind, 0.0);
+        let mut body = EntityBase::new(
+            EntityId::new(7).expect("a probe mob's id is not zero"),
+            mob.kind.type_key,
+            [0; 4],
+            Vec3::new(0.0, 64.0, 0.0),
+            DEFAULT_MAX_AIR,
+        );
         mob.extra.set_main_hand(None);
         let case = &v["case"];
         let f = |k: &str| case[k].as_f64().unwrap_or(0.0) as f32;
         if baby {
             mob.extra.age = -24000;
         }
-        mob.age = f("ageInTicks") as u32;
+        body.tick_count = f("ageInTicks") as u32;
         let mut state = State {
             pos: f("walkAnimationPos"),
             speed: f("walkAnimationSpeed"),
@@ -404,9 +431,14 @@ pub fn main() -> sunrise_client::Result<()> {
             baby,
             partial: 0.0,
             observer: None,
+            data: None,
+            vehicle: None,
+            ridden: false,
+            old: mob.server_old(),
         };
+        let mut synced = MobSyncedWork::for_mob(&mob, None);
         let mut poses = Poses::new(&model);
-        entity_state(&mut mob, def.species, case);
+        entity_state(&mut mob, &mut body, &mut synced, def.species, case);
         if let Some(ticks) = case["@walkTicks"].as_array() {
             for speed in ticks {
                 mob.previous_limb_speed = mob.limb_speed;
@@ -414,9 +446,17 @@ pub fn main() -> sunrise_client::Result<()> {
                 mob.limb_position += mob.limb_speed;
             }
             if !case["@alive"].as_bool().unwrap() {
-                mob.health = 0.0;
+                synced.set_health(0.0);
             }
-            let extracted = anim::state(&mob, f("@partial"));
+            let extracted = anim::state(
+                &mob,
+                &body,
+                synced.read(),
+                None,
+                false,
+                f("@partial"),
+                mob.server_old(),
+            );
             state.pos = extracted.pos;
             state.speed = extracted.speed;
         }
@@ -612,9 +652,9 @@ pub fn main() -> sunrise_client::Result<()> {
                 };
                 mob.extra.passenger = flag("isRiding");
                 mob.extra.using_item = num("ticksUsingItem") as i32;
-                anim_pose(&mob, s, p, pose);
+                anim_pose(&mob, synced.read(), s, p, pose);
             }
-            _ => anim::setup(&mob, s, p, &animations),
+            _ => anim::setup(&mob, &body, synced.read(), s, p, &animations),
         }
         let mut result = emit(&model, &mut poses, case, layer);
         if case["@walkTicks"].is_array() {

@@ -1,5 +1,29 @@
-//! Still-fluid boxes drawn by block entity, mob and player submit hooks
-//! ([`BlockEntityDrawContext::fluid_box`](crate::BlockEntityDrawContext::fluid_box)).
+//! Still-fluid boxes ([`BlockEntityDrawContext::fluid_box`](crate::BlockEntityDrawContext::fluid_box)) and their resolved appearance ([`ClientRenderClientHost::fluid_look`](crate::prelude::ClientRenderClientHost::fluid_look)).
+
+/// A fluid's resolved still appearance ([`ClientRenderClientHost::fluid_look`](crate::prelude::ClientRenderClientHost::fluid_look)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+// no wire: an owned read of the published fluid look, never sent.
+pub struct FluidLook {
+    /// Stitched blocks-atlas sprite key for [`ClientRenderClientHost::texture_sprites`](crate::prelude::ClientRenderClientHost::texture_sprites) (`block/water_still`, a look's stitched `sprite` including checkerboard fallbacks stitched under that ID, `sunrise:flat_color`, or `missingno` when no look or atlas entry exists).
+    pub sprite: String,
+    /// `0xAARRGGBB` fluid tint (`0xFF3F76E4` for water, `0xFFFF_FFFF` for lava, a look's `tint`, or `0xFF9A_9A9A` when omitted).
+    pub tint: u32,
+    /// Fluid block light level in `0..=15` (`15` for lava, `0` for water, or a mod fluid's block `light_level`).
+    pub light: u8,
+}
+
+impl FluidLook {
+    /// Builds a resolved fluid appearance from its blocks-atlas sprite key, `0xAARRGGBB` tint, and block light level (`0..=15`).
+    #[inline]
+    pub fn new(sprite: String, tint: u32, light: u8) -> Self {
+        Self {
+            sprite,
+            tint,
+            light,
+        }
+    }
+}
 
 /// How [`BlockEntityDrawContext::fluid_box`](crate::BlockEntityDrawContext::fluid_box) draws a
 /// still fluid: a machine's tank, a basin's contents.
@@ -12,14 +36,14 @@ pub struct FluidBoxOptions {
     pub argb: Option<u32>,
     /// Whether the box's bottom face is drawn; the other five always are.
     pub render_bottom: bool,
-    /// `TextureAtlasSprite.uvShrinkRatio`, `0.0..=1.0`: how far each face's UVs pull in towards
+    /// `TextureAtlasSprite.uvShrinkRatio`: how far each face's UVs pull in towards
     /// the sprite's centre. A port passes its sprite's own, 4 over the largest dimension of the
     /// atlas it was stitched into; Sunrise keeps block sprites in arrays, so it asks for it.
     pub uv_shrink_ratio: f32,
 }
 
 impl FluidBoxOptions {
-    /// The stack's own tint, `render_bottom` and `uv_shrink_ratio`. The draw call checks the ratio.
+    /// The stack's own tint, `render_bottom` and `uv_shrink_ratio`.
     #[inline]
     pub fn new(render_bottom: bool, uv_shrink_ratio: f32) -> Self {
         Self {
@@ -37,20 +61,4 @@ impl FluidBoxOptions {
             ..self
         }
     }
-}
-
-/// Why [`BlockEntityDrawContext::fluid_box`](crate::BlockEntityDrawContext::fluid_box) drew
-/// nothing. A refused box appends no geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(sunrise_mod_api_macros::Wire)]
-pub enum FluidBoxError {
-    /// The stack is not `minecraft:water` or `minecraft:lava` without components: an
-    /// unresolved fluid, another fluid, or one with a component patch.
-    UnsupportedFluid,
-    /// The loaded resources have no still sprite for the fluid.
-    MissingSprite,
-    /// A bound is not finite or beyond 1,048,576 blocks, a minimum exceeds its maximum, the
-    /// box would tile into more than 65,536 quads, or the shrink ratio is outside `0.0..=1.0`.
-    InvalidBox,
 }

@@ -12,17 +12,8 @@ pub(super) fn java_power(base: f64, exponent: f64) -> f64 {
     }
 }
 
-pub(super) fn java_min(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else if a == 0.0 && b == 0.0 {
-        f32::from_bits(a.to_bits() | b.to_bits())
-    } else if a <= b {
-        a
-    } else {
-        b
-    }
-}
+pub(super) use crate::jmath::min_f32 as java_min;
+
 pub(super) fn java_max(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -148,7 +139,7 @@ impl UnaryOp {
     }
     /// Dispatch once per volume so each loop has one fixed arithmetic operation.
     /// Keep the scalar expression shared, including the bulk min/max behavior.
-    fn apply_bulk(self, buffer: &mut [f32]) {
+    pub(super) fn apply_bulk(self, buffer: &mut [f32]) {
         // Specialization can reverse which NaN operand supplies the payload.
         // Retain the original dispatch for non-finite constant operands.
         let non_finite = match self {
@@ -227,6 +218,12 @@ pub struct UnarySampler {
     pub operation: UnaryOp,
 }
 impl DensitySampler for UnarySampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::Unary {
+            input: &self.input,
+            op: self.operation,
+        })
+    }
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
@@ -298,7 +295,7 @@ impl BinaryOp {
             }
         }
     }
-    fn apply_bulk(self, buffer: &mut [f32], right: &[f32]) {
+    pub(super) fn apply_bulk(self, buffer: &mut [f32], right: &[f32]) {
         macro_rules! apply {
             ($operation:expr) => {
                 for (left, &right) in buffer.iter_mut().zip(right) {
@@ -323,6 +320,13 @@ pub struct BinarySampler {
     pub operation: BinaryOp,
 }
 impl DensitySampler for BinarySampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::Binary {
+            left: &self.left,
+            right: &self.right,
+            op: self.operation,
+        })
+    }
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.left, &self.right])
     }
@@ -349,8 +353,7 @@ impl DensitySampler for BinarySampler {
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_exact_buffer(buffer, volume)?;
-        // Vanilla reads a volume-sized temporary through every output index.
-        // Restrict this API to the valid equal-size case before invoking children.
+        // Vanilla evaluates a volume-sized `right` temporary and never short-circuits on bounds in bulk.
         self.left.sample_volume(context, buffer, volume)?;
         context.with_buffer(volume.size(), |context, right| {
             self.right.sample_volume(context, right, volume)?;

@@ -1,10 +1,12 @@
 //! Late trident pairing and subsequent updates through the production tracker.
+use mod_api::__private::entity_types;
 use std::io::Write;
 use sunrise_client::{
     Result,
     lan::{
         Body,
-        entity::{Entities, EntityState, Riding, Tracker, Viewer},
+        entity::{Entities, FixtureRow, TrackFixture, Tracker, Viewer},
+        track::DataEntry,
     },
 };
 use sunrise_protocol::{
@@ -20,6 +22,7 @@ fn dump(out: &mut impl Write, index: usize, phase: &str, packets: &mut Vec<Body>
         let id = r.varint()?;
         let payload = r.rest();
         let name = match C::decode(id, payload)? {
+            C::BundleDelimiter(_) => continue,
             C::AddEntity(_) => "add",
             C::SetEntityMotion(_) => "motion",
             C::MoveEntityPosRot(_) => "posrot",
@@ -50,6 +53,7 @@ pub fn main() -> Result<()> {
                     entity_id: 1,
                     sunrise: true,
                     general_entity: false,
+                    attachment_sender: None,
                     spectator: false,
                     permission: 0,
                     moved: false,
@@ -57,31 +61,41 @@ pub fn main() -> Result<()> {
                     view_distance: 10,
                     chunks: &chunks,
                     sources: None,
+                    far: &[],
                     tracker: &mut tracker,
                     out: &mut packets,
                 }];
-                let riding = Riding::default();
-                level.tick(&[], &riding, &mut viewers, |_| Some(kind));
-                let mut e = EntityState {
-                    id: 37,
-                    uuid: 37,
-                    kind: "minecraft:trident".into(),
-                    position,
-                    velocity,
-                    ..EntityState::default()
-                };
-                level.pair_after_tick(std::slice::from_ref(&e), &riding, &mut viewers, |_| {
+                level.tick(&[], &mut TrackFixture::new(), &mut viewers, None, |_, _| {
                     Some(kind)
                 });
+                let mut world = TrackFixture::new().with(
+                    FixtureRow::new(37, 37, entity_types::TRIDENT)
+                        .at(position)
+                        .moving(velocity),
+                );
+                let present = world.keys();
+                level.pair_after_tick(
+                    &present,
+                    &mut world,
+                    &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
+                    &mut viewers,
+                    None,
+                    |_, _| Some(kind),
+                );
                 dump(&mut out, index, "pair", viewers[0].out)?;
+                let e = world.get_mut(37).unwrap();
                 e.position[0] += 0.25;
                 e.velocity = [0.0; 3];
                 if landed {
-                    e.meta.push((10, serializer::BOOLEAN, Value::Bool(true)));
+                    e.dirty_data.push(DataEntry {
+                        index: 10,
+                        serializer: serializer::BOOLEAN,
+                        value: Value::Bool(true),
+                    });
                 }
-                level.tick(&[&e], &riding, &mut viewers, |_| Some(kind));
+                level.tick(&present, &mut world, &mut viewers, None, |_, _| Some(kind));
                 dump(&mut out, index, "change", viewers[0].out)?;
-                level.tick(&[&e], &riding, &mut viewers, |_| Some(kind));
+                level.tick(&present, &mut world, &mut viewers, None, |_, _| Some(kind));
                 dump(&mut out, index, "again", viewers[0].out)?;
                 index += 1;
             }

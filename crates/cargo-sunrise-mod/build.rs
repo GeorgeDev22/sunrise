@@ -1,20 +1,8 @@
-//! The commit the tool is built from, for `--version`: `SUNRISE_TOOL_COMMIT` when the build names one (the release
-//! workflows do), else the checkout's `HEAD`, else `unknown` (a source archive has no history).
+//! `SUNRISE_TOOL_CHANNEL` names the release a build is published to; only the rolling `mod-tool`
+//! release sets it, and `self-update` follows only that release. The commit a build is made from
+//! is `sunrise_native_build::contract::TOOL_COMMIT`.
 fn main() {
-    println!("cargo:rerun-if-env-changed=SUNRISE_TOOL_COMMIT");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    let commit = std::env::var("SUNRISE_TOOL_COMMIT")
-        .ok()
-        .filter(|commit| !commit.is_empty())
-        .or_else(|| {
-            let out = std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()?;
-            out.status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=SUNRISE_TOOL_BUILT_FROM={commit}");
+    println!("cargo:rerun-if-env-changed=SUNRISE_TOOL_CHANNEL");
+    let channel = std::env::var("SUNRISE_TOOL_CHANNEL").unwrap_or_default();
+    println!("cargo:rustc-env=SUNRISE_TOOL_CHANNEL={channel}");
 }

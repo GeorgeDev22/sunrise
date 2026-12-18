@@ -4,7 +4,7 @@
 //! (time-based). Also `WeatherAttributes`, `SpatialAttributeInterpolator` and `GaussianSampler`.
 use crate::environment_attributes::{Attribute, AttributeMap, Entry, Lerp, Value};
 use crate::environment_timeline::{Timeline, TrackSampler};
-use std::collections::HashMap;
+use sunrise_core::fast_hash::FxHashMap;
 
 /// `SpatialAttributeInterpolator`: biome attribute maps with their summed weights, in the order
 /// they were first seen. The same map (by identity) only adds to its weight.
@@ -116,7 +116,7 @@ enum Layer {
 /// `EnvironmentAttributeSystem.Builder`.
 #[derive(Default)]
 pub struct Builder {
-    layers: HashMap<&'static str, (&'static Attribute, Vec<Layer>)>,
+    layers: FxHashMap<&'static str, (&'static Attribute, Vec<Layer>)>, // LOOKUP
 }
 
 impl Builder {
@@ -143,16 +143,25 @@ impl Builder {
         &mut self,
         biomes: impl IntoIterator<Item = &'m AttributeMap>,
     ) -> &mut Self {
-        let mut seen: Vec<&'static str> = Vec::new();
         for map in biomes {
             for attribute in map.attributes() {
-                if !seen.contains(&attribute.id) {
-                    seen.push(attribute.id);
-                    self.push(attribute, Layer::Biome);
-                }
+                self.biome_attribute(attribute);
             }
         }
         self
+    }
+
+    /// Include a biome attribute whose map can come from a level's live registry.
+    pub fn biome_attribute(&mut self, attribute: &'static Attribute) {
+        let layers = &mut self
+            .layers
+            .entry(attribute.id)
+            .or_insert_with(|| (attribute, Vec::new()))
+            .1;
+        // ORDER-FREE: any()
+        if !layers.iter().any(|layer| matches!(layer, Layer::Biome)) {
+            layers.push(Layer::Biome);
+        }
     }
 
     /// `EnvironmentAttributeSystem.Builder.addTimelineLayer`: a time-based layer per track
@@ -339,7 +348,7 @@ fn weather(
 
 /// `EnvironmentAttributeSystem`.
 pub struct System {
-    samplers: HashMap<&'static str, Sampler>,
+    samplers: FxHashMap<&'static str, Sampler>, // LOOKUP
 }
 
 impl System {

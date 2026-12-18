@@ -3,6 +3,7 @@
 //! `VanillaMobAiOracle`.
 //!
 //! usage: mob_ai_probe RESOURCES SCENARIOS OUTPUT
+use mod_api::EntityId;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
@@ -19,21 +20,26 @@ use sunrise_client::{
     collisions,
     containers::{BlockEntity, CreakingHeart},
     items::{ItemStack, Items},
-    join_seq::JoinList,
     light::{LightTables, apply_lighting, light_chunk},
     mobs::{
         Damage, MobType, creaking,
         creaking_heart::{self, HeartEvent, HeartHost},
     },
     mobs::{
-        Mob, MobData, MobEvent, MobTypes, MobWorld, PlayerView, Seen, Species, Who,
-        control::Operation, seen_grid::SeenGrid, spawning::LocalDifficulty,
+        LiveMobs, Mob, MobData, MobEvent, MobRead, MobRows, MobSyncedWork, MobTurn, MobTypes,
+        MobWorld, PlayerView, Seen, Species, TeamsView, WeaponAttack, WeaponHit, Who,
+        ai::UntilStab, control::Operation, seen_grid::SeenGrid, spawning::LocalDifficulty,
     },
     world::World,
 };
 use sunrise_core::{
     geometry::{Aabb, Vec3},
-    random::{LegacyRandom, RandomSource},
+    random::{LegacyRandom, LevelRandom, RandomSource},
+};
+use sunrise_sim::store::{
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase, RemovalReason},
+    key::EntityKey,
+    synced::types::SlotComponent,
 };
 use sunrise_world::loot::PackOverlay;
 use sunrise_world::{chunk::BlockState, registry::BlockRegistry, registry::BlockStateId};
@@ -328,20 +334,158 @@ fn spawn_seed(index: usize) -> i64 {
     1000 + 7919 * index as i64
 }
 
-/// `Villager.spawnGolemIfNeeded` for villager `a`, the game's way: the golem
+/// A mob, its base and its synced slots, the mob's random seeded by its id and place.
+fn spawn(
+    kind: Arc<MobType>,
+    id: u32,
+    at: Vec3,
+    yaw: f32,
+    variants: Option<&sunrise_client::mobs::variants::VariantTables>,
+) -> Row {
+    let mut m = Mob::with_random(kind, yaw, sunrise_client::mobs::entity_random(id, at));
+    let base = base_of(&mut m, id, at, yaw);
+    let synced = MobSyncedWork::for_mob(&m, variants);
+    (m, base, synced)
+}
+
+/// The base of `m` standing at `at`, with the mob's positioned state set up.
+fn base_of(m: &mut Mob, id: u32, at: Vec3, yaw: f32) -> EntityBase {
+    let id = EntityId::new(id).expect("a probe mob's id is not zero");
+    let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, DEFAULT_MAX_AIR);
+    base.yaw = yaw;
+    m.init_positioned(&base);
+    base
+}
+
+/// A probe mob with its base and its synced slots.
+type Row = (Mob, EntityBase, MobSyncedWork);
+
+fn is_gone(base: &EntityBase, synced: &MobSyncedWork) -> bool {
+    base.is_removed() || synced.pending_removal().is_some()
+}
+
+/// The scenario's mobs beside their bases, a mob's key being its index.
+struct Rows(Vec<Row>);
+
+fn turn_of(row: &mut Row) -> MobTurn<'_> {
+    let (mob, base, synced) = row;
+    MobTurn { mob, base, synced }
+}
+
+struct Others<'a>(Vec<MobRead<'a>>);
+
+impl LiveMobs for Others<'_> {
+    fn find(&self, id: u32) -> Option<MobRead<'_>> {
+        self.0.iter().copied().find(|r| r.base.id.get() == id)
+    }
+
+    fn for_each(&self, visitor: &mut dyn FnMut(MobRead<'_>)) {
+        self.0.iter().for_each(|&r| visitor(r));
+    }
+}
+
+impl Rows {
+    fn key(slot: usize) -> EntityKey {
+        EntityKey::from_parts(slot as u32, 1)
+    }
+
+    fn slot(&self, key: EntityKey) -> Option<usize> {
+        // A base here keeps the unset key (generation 0), which a warden's hearing reads as its own.
+        let slot = if key.r#gen() == 0 {
+            self.0
+                .iter()
+                .position(|(m, _, _)| m.species() == Species::Warden)?
+        } else {
+            key.slot() as usize
+        };
+        (slot < self.0.len()).then_some(slot)
+    }
+}
+
+impl MobRows for Rows {
+    fn key_of(&self, id: u32) -> Option<EntityKey> {
+        let slot = self.0.iter().position(|(_, base, _)| base.id.get() == id)?;
+        Some(Self::key(slot))
+    }
+
+    fn row(&self, key: EntityKey) -> Option<MobRead<'_>> {
+        let (mob, base, synced) = self.0.get(self.slot(key)?)?;
+        Some(MobRead {
+            mob,
+            base,
+            synced: synced.read(),
+        })
+    }
+
+    fn row_mut(&mut self, key: EntityKey) -> Option<MobTurn<'_>> {
+        let slot = self.slot(key)?;
+        self.0.get_mut(slot).map(turn_of)
+    }
+
+    fn pair_mut(&mut self, a: EntityKey, b: EntityKey) -> Option<(MobTurn<'_>, MobTurn<'_>)> {
+        let slots = [self.slot(a)?, self.slot(b)?];
+        let [x, y] = self.0.get_disjoint_mut(slots).ok()?;
+        Some((turn_of(x), turn_of(y)))
+    }
+
+    fn for_each(&self, visitor: &mut dyn FnMut(MobRead<'_>)) {
+        for (mob, base, synced) in &self.0 {
+            visitor(MobRead {
+                mob,
+                base,
+                synced: synced.read(),
+            });
+        }
+    }
+
+    fn with_rest<R>(
+        &mut self,
+        a: EntityKey,
+        b: Option<EntityKey>,
+        f: impl FnOnce(&mut MobTurn<'_>, Option<&mut MobTurn<'_>>, &dyn LiveMobs) -> R,
+    ) -> Option<R> {
+        let a = self.slot(a)?;
+        let b = match b {
+            Some(b) => Some(self.slot(b)?),
+            None => None,
+        };
+        let (mut first, mut second, mut rest) = (None, None, Vec::new());
+        for (slot, row) in self.0.iter_mut().enumerate() {
+            if slot == a {
+                first = Some(turn_of(row));
+            } else if b == Some(slot) {
+                second = Some(turn_of(row));
+            } else {
+                let (mob, base, synced) = &*row;
+                rest.push(MobRead {
+                    mob,
+                    base,
+                    synced: synced.read(),
+                });
+            }
+        }
+        let mut first = first?;
+        if b.is_some() && second.is_none() {
+            return None;
+        }
+        Some(f(&mut first, second.as_mut(), &Others(rest)))
+    }
+}
+
+/// `Villager.spawnGolemIfNeeded` for the villager at index `a`, the game's way: the golem
 /// draws from the level's random and joins the scenario's mobs next tick,
 /// seeded as the oracle seeds what a tick spawned.
 fn summon_golem(
-    mobs: &mut JoinList<Mob>,
+    mobs: &mut Rows,
     a: usize,
     needed: usize,
     w: &MobWorld,
     types: &MobTypes,
-    born: &mut Vec<Mob>,
-    level_random: &mut LegacyRandom,
+    born: &mut Vec<Row>,
+    level_random: &mut impl RandomSource,
 ) {
     use sunrise_client::mobs::{villager, villager_brain};
-    let Some(near) = villager::golem_summoners(mobs, a, w.game_time, needed) else {
+    let Some(near) = villager::golem_summoners(&*mobs, Rows::key(a), w.game_time, needed) else {
         return;
     };
     let kind = Arc::new(
@@ -351,41 +495,48 @@ fn summon_golem(
             .expect("iron golem")
             .clone(),
     );
-    let index = mobs.len() + born.len();
-    let p = mobs[a].position;
+    let index = mobs.0.len() + born.len();
+    let p = mobs.0[a].1.position();
     let start = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
     let golem = villager::summon_golem(w, start, level_random, |random, at, yaw| {
-        let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
+        let (mut m, base, mut synced) = spawn(
+            kind.clone(),
+            100_000 + index as u32,
+            at,
+            yaw,
+            w.variant_tables,
+        );
+        villager::finalize_summoned_golem(&mut m, &mut synced, random);
+        (m, base, synced)
     });
-    let Some(mut golem) = golem else {
+    let Some((mut golem, base, synced)) = golem else {
         return;
     };
     golem.random.set_seed(spawn_seed(index));
-    born.push(golem);
-    for j in near {
-        villager_brain::golem_detected(&mut mobs[j], w.game_time);
+    born.push((golem, base, synced));
+    for key in near {
+        villager_brain::golem_detected(&mut mobs.0[key.slot() as usize].0, w.game_time);
     }
 }
 
 /// Villager events that act at once in vanilla (`TradeWithVillager` and
 /// `VillagerMakeLove` write the other villager directly).
 fn villager_events(
-    mobs: &mut JoinList<Mob>,
+    mobs: &mut Rows,
     events: &mut Vec<MobEvent>,
     from: usize,
     w: &MobWorld,
     types: &MobTypes,
     items: &Items,
-    born: &mut Vec<Mob>,
+    born: &mut Vec<Row>,
     day_time: i64,
-    level_random: &mut LegacyRandom,
+    level_random: &mut impl RandomSource,
 ) {
     use sunrise_client::mobs::villager;
-    let index = |mobs: &[Mob], id: u32| {
-        mobs.iter()
-            .position(|m| m.id == id && m.species() == Species::Villager)
+    let index = |mobs: &Rows, id: u32| {
+        mobs.0
+            .iter()
+            .position(|(m, base, _)| base.id.get() == id && m.species() == Species::Villager)
     };
     let mut i = from;
     while i < events.len() {
@@ -393,13 +544,22 @@ fn villager_events(
             MobEvent::VillagerMeet { mob, other } => {
                 events.remove(i);
                 if let (Some(a), Some(b)) = (index(mobs, mob), index(mobs, other)) {
-                    let meeting = villager::meet(mobs, a, b, w.game_time, items, w.professions);
-                    assert!(
-                        meeting.thrown.is_empty(),
-                        "villagers toss items: not modelled here"
+                    let meeting = villager::meet(
+                        mobs,
+                        Rows::key(a),
+                        Rows::key(b),
+                        w.game_time,
+                        items,
+                        w.professions,
                     );
-                    if meeting.gossiped {
-                        summon_golem(mobs, a, 5, w, types, born, level_random);
+                    if let Some(meeting) = meeting {
+                        assert!(
+                            meeting.thrown.is_empty(),
+                            "villagers toss items: not modelled here"
+                        );
+                        if meeting.gossiped {
+                            summon_golem(mobs, a, 5, w, types, born, level_random);
+                        }
                     }
                 }
             }
@@ -418,15 +578,21 @@ fn villager_events(
                 let (Some(a), Some(b)) = (index(mobs, parent), index(mobs, partner)) else {
                     continue;
                 };
-                villager::ext_mut(&mut mobs[b]).eat_and_digest(items);
+                villager::ext_mut(&mut mobs.0[b].0).eat_and_digest(items);
                 let Some((bed, variant)) = child else {
                     continue;
                 };
-                mobs[b].extra.age = 6000;
-                let index = mobs.len() + born.len();
+                mobs.0[b].0.extra.age = 6000;
+                let index = mobs.0.len() + born.len();
                 let kind = types.types.get("minecraft:villager").expect("villager");
-                let p = mobs[a].position;
-                let mut child = Mob::new(100_000 + index as u32, Arc::new(kind.clone()), p, 0.0);
+                let p = mobs.0[a].1.position();
+                let (mut child, child_base, child_synced) = spawn(
+                    Arc::new(kind.clone()),
+                    100_000 + index as u32,
+                    p,
+                    0.0,
+                    w.variant_tables,
+                );
                 child.persistent = true;
                 // The flat world is all plains (type 0).
                 child.extra.variant = variant.unwrap_or(0);
@@ -436,7 +602,7 @@ fn villager_events(
                 let seed = spawn_seed(index);
                 child.random.set_seed(seed);
                 sunrise_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
-                born.push(child);
+                born.push((child, child_base, child_synced));
             }
             _ => i += 1,
         }
@@ -446,39 +612,166 @@ fn villager_events(
 /// The player's UUID (the oracle's `PLAYER_UUID`).
 const PLAYER_UUID: [i32; 4] = [0, 0x1234, 0, 0x5678];
 
-fn seen(m: &Mob, items: &Items) -> Seen {
-    m.seen(Some(PLAYER_UUID), items)
+/// A probe mob's UUID: its id in the last int.
+fn mob_uuid(id: u32) -> [i32; 4] {
+    [0, 0, 0, id as i32]
+}
+
+/// The attack of a hit on another mob, as the game builds it (its attack_of_who): the
+/// causing mob and the UUID that `Villager.setLastHurtByMob` gossips about.
+fn mob_attack(source: &Damage) -> sunrise_client::health::Attack {
+    match source.attacker {
+        Some(Who::Mob(id)) => sunrise_client::health::Attack {
+            attacker: id as i32,
+            attacker_uuid: Some(mob_uuid(id)),
+            ..Default::default()
+        },
+        _ => Default::default(),
+    }
+}
+
+/// The events a hit on a mob raised: its outbox, then the hurt sounds a villager
+/// holds until the game settles its hurt (`playHurtSound`, then
+/// `playSecondaryHurtSound`).
+fn take_hurt_events(m: &mut Mob) -> Vec<MobEvent> {
+    let mut raised = std::mem::take(&mut m.outbox);
+    if let Some(e) = m.extra.villager.as_mut() {
+        e.pending_hurt_player = None;
+        e.pending_hurt_damage = None;
+        for sunrise_client::mobs::villager::HurtSound(name, at, volume, pitch) in
+            std::mem::take(&mut e.pending_hurt_sounds)
+                .into_iter()
+                .flatten()
+        {
+            raised.push(MobEvent::Sound(name, at, volume, pitch));
+        }
+    }
+    raised
+}
+
+/// `LivingEntity.stabAttack` of a spear, for the stabs in `events[from..]`: on another mob
+/// the hurt, then `causeExtraKnockback` with 0.4 and with the weapon's knockback, each push
+/// slowing the attacker. The scenario's player is hurt where the events are printed
+/// ([`player_hurt`]); its pushes slow the attacker the same. Enchantments are left out.
+fn settle_stabs(
+    mobs: &mut Rows,
+    test_level: &mut sunrise_client::health::TestLevel,
+    variants: &sunrise_client::mobs::variants::VariantTables,
+    events: &mut Vec<MobEvent>,
+    from: usize,
+) {
+    let mut k = from;
+    while k < events.len() {
+        let MobEvent::WeaponAttack(WeaponHit {
+            target,
+            amount,
+            source,
+            knockback,
+            direction: [x, z],
+            attack:
+                WeaponAttack::Stab {
+                    deals_damage,
+                    deals_knockback,
+                    ..
+                },
+            ..
+        }) = events[k]
+        else {
+            k += 1;
+            continue;
+        };
+        let powers = [0.4, knockback / 2.0].map(|power| deals_knockback && power > 0.0);
+        let mut raised = Vec::new();
+        let landed = match target {
+            Who::Player => true,
+            Who::Mob(target) => match mobs.0.iter_mut().find(|row| row.1.id.get() == target) {
+                Some(row) => {
+                    let (t, tb, ts) = &mut *row;
+                    if deals_damage {
+                        let attack = mob_attack(&source);
+                        t.damage(
+                            tb,
+                            ts,
+                            &mut test_level
+                                .level()
+                                .with_variants(variants)
+                                .attacked_by(&attack),
+                            amount,
+                            source,
+                        );
+                    }
+                    for (power, pushes) in [0.4, knockback / 2.0].into_iter().zip(powers) {
+                        if pushes {
+                            let level = &mut test_level.level().with_variants(variants);
+                            t.knockback(tb, ts, level, f64::from(power), x, z, &source, amount);
+                        }
+                    }
+                    raised = take_hurt_events(t);
+                    true
+                }
+                None => false,
+            },
+        };
+        if landed
+            && let Some(Who::Mob(id)) = source.attacker
+            && let Some((_, attacker, _)) = mobs.0.iter_mut().find(|row| row.1.id.get() == id)
+        {
+            for _ in powers.iter().filter(|&&pushes| pushes) {
+                attacker.velocity.x *= 0.6;
+                attacker.velocity.z *= 0.6;
+            }
+        }
+        let n = raised.len();
+        events.splice(k + 1..k + 1, raised);
+        k += n + 1;
+    }
+}
+
+fn seen(m: &Mob, base: &EntityBase, synced: &MobSyncedWork, items: &Items) -> Seen {
+    m.seen(
+        base,
+        synced.read(),
+        &sunrise_client::mobs::EmptyRides,
+        Some(PLAYER_UUID),
+        items,
+    )
 }
 
 /// The probe's mobs as a creaking heart sees them: creakings it creates take
 /// the n-th seed from 1000, as the oracle's do.
 struct Host<'a> {
-    mobs: &'a mut JoinList<Mob>,
-    added: Vec<Mob>,
+    mobs: &'a mut Rows,
+    added: Vec<Row>,
     types: &'a MobTypes,
     created: &'a mut i64,
     spawning: bool,
 }
 impl HeartHost for Host<'_> {
-    fn mob(&self, id: u32) -> Option<&Mob> {
+    fn mob(&self, id: u32) -> Option<(&Mob, &EntityBase)> {
         self.mobs
+            .0
             .iter()
             .chain(self.added.iter())
-            .find(|m| m.id == id)
+            .find(|row| row.1.id.get() == id)
+            .map(|(m, base, _)| (m, base))
     }
-    fn mob_mut(&mut self, id: u32) -> Option<&mut Mob> {
+    fn mob_mut(&mut self, id: u32) -> Option<MobTurn<'_>> {
         self.mobs
+            .0
             .iter_mut()
             .chain(self.added.iter_mut())
-            .find(|m| m.id == id)
+            .find(|row| row.1.id.get() == id)
+            .map(turn_of)
     }
     fn mob_for_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
-        self.mob(uuid[3] as u32)
-            .filter(|m| !m.removed)
-            .map(|m| m.id)
-    }
-    fn uuid_for(&mut self, id: u32) -> [i32; 4] {
-        [0, 0, 0, id as i32]
+        let id = uuid[3] as u32;
+        self.mobs
+            .0
+            .iter()
+            .chain(self.added.iter())
+            .find(|row| row.1.id.get() == id)
+            .filter(|(_, base, synced)| !is_gone(base, synced))
+            .map(|(_, base, _)| base.id.get())
     }
     fn creaking_type(&self) -> Option<Arc<MobType>> {
         self.types
@@ -486,16 +779,20 @@ impl HeartHost for Host<'_> {
             .get("minecraft:creaking")
             .map(|t| Arc::new(t.clone()))
     }
-    fn create_mob(&mut self, kind: Arc<MobType>, at: Vec3) -> Mob {
+    fn create_mob(&mut self, kind: Arc<MobType>, at: Vec3) -> (u32, [i32; 4], Mob) {
         let seed = 1000 + *self.created;
         *self.created += 1;
-        let mut m = Mob::new(200_000 + seed as u32, kind, at, 0.0);
+        let id = 200_000 + seed as u32;
+        let mut m = Mob::with_random(kind, 0.0, sunrise_client::mobs::entity_random(id, at));
         m.random.set_seed(seed);
         sunrise_client::mobs::monster_brain::init(&mut m, seed);
-        m
+        (id, mob_uuid(id), m)
     }
-    fn add_mob(&mut self, m: Mob) {
-        self.added.push(m);
+    fn add_mob(&mut self, id: u32, uuid: [i32; 4], at: Vec3, mut m: Mob, synced: MobSyncedWork) {
+        let yaw = m.server_old().yaw;
+        let mut base = base_of(&mut m, id, at, yaw);
+        base.uuid = uuid;
+        self.added.push((m, base, synced));
     }
     fn spawning_monsters(&self) -> bool {
         self.spawning
@@ -505,16 +802,17 @@ impl HeartHost for Host<'_> {
 /// the bees let out are newcomers seeded as the oracle seeds them.
 struct ProbeHive<'a, 'w> {
     w: &'a MobWorld<'w>,
-    random: &'a mut LegacyRandom,
+    random: &'a mut LevelRandom,
     types: &'a HashMap<String, Arc<MobType>>,
     /// The index of the first newcomer of this tick.
     first: usize,
-    added: &'a mut Vec<Mob>,
+    added: &'a mut Vec<Row>,
     honey: &'a mut Vec<([i32; 3], i32)>,
     events: &'a mut Vec<MobEvent>,
 }
 impl HiveHost for ProbeHive<'_, '_> {
-    fn random(&mut self) -> &mut LegacyRandom {
+    type Random = LevelRandom;
+    fn random(&mut self) -> &mut LevelRandom {
         self.random
     }
     fn bees_stay_in_hive(&self, _at: [i32; 3]) -> bool {
@@ -526,9 +824,9 @@ impl HiveHost for ProbeHive<'_, '_> {
     fn set_honey_level(&mut self, at: [i32; 3], level: i32) {
         self.honey.push((at, level));
     }
-    fn load(&mut self, tag: &sunrise_core::nbt::Tag) -> Option<Mob> {
+    fn load(&mut self, tag: &sunrise_core::nbt::Tag) -> Option<(EntityBase, Mob, MobSyncedWork)> {
         let index = self.first + self.added.len();
-        let mut m = sunrise_client::entity_nbt::mob_from_nbt(
+        let (base, mut m, synced) = sunrise_client::entity_nbt::mob_from_nbt(
             tag,
             self.types,
             100_000 + index as u32,
@@ -539,10 +837,10 @@ impl HiveHost for ProbeHive<'_, '_> {
         }
         m.random.set_seed(spawn_seed(index));
         sunrise_client::mobs::bee::draw_cooldowns(&mut m);
-        Some(m)
+        Some((base, m, synced))
     }
-    fn add(&mut self, m: Mob) -> bool {
-        self.added.push(m);
+    fn add(&mut self, base: EntityBase, m: Mob, synced: MobSyncedWork) -> bool {
+        self.added.push((m, base, synced));
         true
     }
     fn sound(&mut self, name: &'static str, at: [f64; 3]) {
@@ -574,7 +872,7 @@ fn print_heart(
     world: &World,
     at: [i32; 3],
     heart: &CreakingHeart,
-    lr: &LegacyRandom,
+    lr: &LevelRandom,
 ) {
     let state = registry
         .state(world.block(at[0], at[1], at[2]))
@@ -602,7 +900,7 @@ fn print_heart(
 /// The damage of a mob's direct hit on the player (others count as none).
 fn player_damage(e: &MobEvent) -> f32 {
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -620,6 +918,14 @@ fn player_damage(e: &MobEvent) -> f32 {
             target: Who::Player,
             ..
         } => 10.0,
+        MobEvent::WeaponAttack(WeaponHit {
+            target: Who::Player,
+            amount,
+            attack: WeaponAttack::Stab {
+                deals_damage: true, ..
+            },
+            ..
+        }) => *amount,
         _ => 0.0,
     }
 }
@@ -630,7 +936,7 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
         return false;
     };
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -648,6 +954,14 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
             target: Who::Player,
             ..
         } => true,
+        MobEvent::WeaponAttack(WeaponHit {
+            target: Who::Player,
+            amount,
+            attack: WeaponAttack::Stab {
+                deals_damage: true, ..
+            },
+            ..
+        }) => *amount > 0.0,
         // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
         MobEvent::Explode(at, radius, _, _) => {
             let d = Vec3::new(at[0], at[1], at[2])
@@ -662,17 +976,21 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
 
 /// `player_down`: the scenario's player is no valid target (creative, or
 /// killed this tick).
-fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i64) {
+fn print(out: &mut String, t: i32, i: usize, (m, base, synced): &Row, player_down: bool, now: i64) {
     let _ = write!(out, "{t} {i}");
-    if m.removed {
+    if is_gone(base, synced) {
         // Entity.RemovalReason: the end of the death animation, else a discard.
-        let reason = if m.alive() { "DISCARDED" } else { "KILLED" };
+        let reason = if synced.alive() {
+            "DISCARDED"
+        } else {
+            "KILLED"
+        };
         let _ = writeln!(out, " removed {reason}");
         return;
     }
     let _ = write!(out, "\tleashed {}", u8::from(m.extra.leash.is_some()));
-    let p = m.position;
-    let v = m.velocity;
+    let p = base.position();
+    let v = base.velocity;
     let _ = write!(
         out,
         "\tp {},{},{}\tv {},{},{}",
@@ -686,17 +1004,17 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let _ = write!(
         out,
         "\tr {},{},{},{}",
-        f(m.yaw),
-        f(m.head_pitch),
+        f(base.yaw),
+        f(base.pitch),
         f(m.head_yaw),
         f(m.body_yaw)
     );
     let _ = write!(
         out,
         "\tg {}{}\thp {}",
-        u8::from(m.on_ground),
-        u8::from(m.horizontal_collision),
-        f(m.health)
+        u8::from(base.flags.contains(BaseFlags::ON_GROUND)),
+        u8::from(m.ground.horizontal_collision),
+        f(synced.health())
     );
     let _ = write!(
         out,
@@ -832,10 +1150,12 @@ fn villager(m: &Mob) -> String {
     while slots.last().is_some_and(|s| s == "-") {
         slots.pop();
     }
-    // Villagers gossip about players only.
+    // The oracle's `uuidLabel`.
     let label = |t: [i32; 4]| {
         if t == PLAYER_UUID {
             "player".to_owned()
+        } else if t == mob_uuid(t[3] as u32) {
+            who(Some(Who::Mob(t[3] as u32)))
         } else {
             format!("{t:?}")
         }
@@ -905,11 +1225,15 @@ pub fn main() -> sunrise_client::Result<()> {
     let registry = assets.registry;
     let facts = BlockFacts::load(root, registry)?;
     let motion = sunrise_client::motion::MotionResources::load(root, &assets)?;
-    let data = MobData::load(
+    let mut data = MobData::load(
         &sunrise_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        &facts,
-    );
+        facts.states.len(),
+    )?;
+    data.populate_adjacent_flags(&facts);
     let types = MobTypes::load(root)?;
+    // The world's sound variant registries: a pig, cow, chicken, wolf or cat voices its
+    // sound variant's sounds (`getSoundSet`), as the server's mob world lends them.
+    let variants = sunrise_client::mobs::variants::VariantTables::load_prepared(root);
     // The types a bee leaving its hive is loaded with (EntityType.loadEntityRecursive).
     let arc_types: HashMap<String, Arc<MobType>> = types
         .types
@@ -937,6 +1261,8 @@ pub fn main() -> sunrise_client::Result<()> {
     for s in parse(&fs::read_to_string(&args[1])?) {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
+        let mut game_time: i64;
+        let mut day_time: i64;
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
         const R: i32 = 4;
         for cz in ocz - R..=ocz + R {
@@ -1026,19 +1352,20 @@ pub fn main() -> sunrise_client::Result<()> {
         for (k, c) in lit {
             world.chunks.insert(k, Arc::new(c));
         }
-        world.day_time = s.time;
-        world.game_time = 1000;
-        let mut mobs = JoinList::<Mob>::default();
+        day_time = s.time;
+        game_time = 1000;
+        let mut mobs = Rows(Vec::new());
         for (i, spec) in s.mobs.iter().enumerate() {
             let kind = types
                 .types
                 .get(&spec.kind)
                 .ok_or_else(|| format!("unknown mob {}", spec.kind))?;
-            let mut m = Mob::new(
-                100_000 + i as u32,
+            let (mut m, base, mut synced) = spawn(
                 Arc::new(kind.clone()),
+                100_000 + i as u32,
                 Vec3::new(spec.pos[0], spec.pos[1], spec.pos[2]),
                 spec.yaw,
+                Some(&variants),
             );
             if spec.baby {
                 // AgeableMob.setBaby: the species' getBabyStartAge (a sniffer's is -48000).
@@ -1048,18 +1375,24 @@ pub fn main() -> sunrise_client::Result<()> {
                 match flag.as_str() {
                     "persistent" => m.persistent = true,
                     "named" => {
-                        m.custom_name = Some("Peaceful regression".into());
+                        synced.set_custom_name(Some(SlotComponent(
+                            sunrise_core::nbt::Tag::String("Peaceful regression".into()),
+                        )));
                         m.persistent = true;
                     }
                     "ridden" => {
                         m.extra.set_body(Some("minecraft:red_harness".into()));
                         m.rider = Some(sunrise_client::mobs::equine::Rider::default());
                     }
-                    "noai" => m.no_ai = true,
-                    "agelocked" => m.extra.age_locked = true,
+                    "noai" => synced.set_no_ai(true),
+                    "agelocked" => {
+                        synced.set_age_locked(true);
+                    }
                     // Warden.finalizeSpawn's own part.
                     "digcooldown" | "emerge" => sunrise_client::mobs::warden::finalize(
                         &mut m,
+                        &base,
+                        synced.read(),
                         flag == "emerge",
                         &mut Vec::new(),
                     ),
@@ -1067,7 +1400,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     "nectar" => sunrise_client::mobs::bee::set_has_nectar(&mut m, true),
                     "tame" => m.extra.tame = true,
                     "owned" => {
-                        sunrise_client::mobs::tame::set_tame(&mut m, true);
+                        sunrise_client::mobs::tame::set_tame(&mut m, &mut synced, true);
                         m.extra.owner = Some(PLAYER_UUID);
                     }
                     x if x.starts_with("age=") => m.extra.age = x[4..].parse().unwrap(),
@@ -1080,13 +1413,13 @@ pub fn main() -> sunrise_client::Result<()> {
                     }
                     // Set once the brain exists (below).
                     x if x.starts_with("cooldown=") => {}
-                    "dead" => m.health = 0.0,
+                    "dead" => synced.set_health(0.0),
                     // effect=<name>:<amplifier>, never running out.
                     x if x.starts_with("effect=") => {
                         let (name, amp) = x[7..].split_once(':').unwrap();
                         let name: &'static str =
                             Box::leak(format!("minecraft:{name}").into_boxed_str());
-                        m.add_effect(name, -1, amp.parse().unwrap());
+                        m.add_effect(&mut synced, name, -1, amp.parse().unwrap());
                     }
                     "leashed" => m.extra.leash = Some(sunrise_client::mobs::leash::Holder::Player),
                     x if x.starts_with("leashto=") => {
@@ -1118,12 +1451,7 @@ pub fn main() -> sunrise_client::Result<()> {
             if m.species() == Species::Villager {
                 // The oracle seeds the random after the brain is built, then
                 // delays the sensors again and seeds the gates' shuffles.
-                sunrise_client::mobs::villager_brain::init(
-                    &mut m,
-                    world.game_time,
-                    s.time,
-                    spec.seed,
-                );
+                sunrise_client::mobs::villager_brain::init(&mut m, game_time, s.time, spec.seed);
             }
             if m.species() == Species::Warden {
                 // As for villagers: the sensors delayed again, the RunOne seeded.
@@ -1139,7 +1467,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     c.parse().unwrap(),
                 );
             }
-            mobs.push(m);
+            mobs.0.push((m, base, synced));
         }
         // Without a player of its own a scenario still has the oracle's,
         // 5000 blocks east (Mob.checkDespawn draws for it).
@@ -1178,7 +1506,6 @@ pub fn main() -> sunrise_client::Result<()> {
                 hero: false,
                 effects: Vec::new(),
                 uuid: PLAYER_UUID,
-                allies: Default::default(),
                 remote: false,
                 sleeping: false,
                 sleep_timer: 0,
@@ -1192,8 +1519,8 @@ pub fn main() -> sunrise_client::Result<()> {
         // The level random for eating sounds: only goats and sniffers draw
         // from it, and the scenarios feed neither.
         let mut level_random = LegacyRandom::new(0);
-        for (i, m) in mobs.iter().enumerate() {
-            print(&mut out, 0, i, m, s.creative, world.game_time);
+        for (i, row) in mobs.0.iter().enumerate() {
+            print(&mut out, 0, i, row, s.creative, game_time);
         }
         // No player has a chest open in the scenarios.
         let lid_openers = std::collections::HashMap::new();
@@ -1204,16 +1531,21 @@ pub fn main() -> sunrise_client::Result<()> {
             };
             ($snapshot:expr, $grid:expr) => {
                 MobWorld {
+                    rides: &sunrise_client::mobs::EmptyRides,
+                    side: sunrise_client::motion::dry_side(),
+                    variant_tables: Some(&variants),
                     mob_maps: sunrise_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
                     goal_host: None,
-                    teams: Default::default(),
+                    teams: TeamsView::empty(),
+                    tags: None,
                     professions: sunrise_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
                     world: &world,
+                    chunk_cursor: None,
                     registry,
                     facts: &facts,
                     fluid_tables: &motion.fluids,
-                    attributes: &motion.attributes,
+                    attributes: motion.attributes(),
                     movement: &motion.blocks,
                     collision: &collision,
                     suffocation: &suffocation,
@@ -1227,6 +1559,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     others: $snapshot,
                     live_mobs: None,
                     dragon: None,
+                    armor_stands: None,
                     leash_boats: &[],
                     who_lookup: None,
                     others_grid: $grid,
@@ -1234,10 +1567,21 @@ pub fn main() -> sunrise_client::Result<()> {
                     passenger_objects: &[],
                     others_villagers: None,
                     others_solid: None,
-                    daylight: (world.day_time.rem_euclid(24000)) < 12000,
-                    monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
-                    game_time: world.game_time,
-                    day_time: world.day_time,
+                    daylight: (day_time.rem_euclid(24000)) < 12000,
+                    env: sunrise_sim::mobs::world::MobEnv {
+                        sky_darken: if (day_time.rem_euclid(24000)) < 12000 {
+                            0
+                        } else {
+                            11
+                        },
+                        bees_stay_in_hive: (12542..23460).contains(&day_time.rem_euclid(24000))
+                            || s.rain
+                            || s.thunder,
+                        inputs: None,
+                    },
+                    monsters_burn: !(12542..23460).contains(&day_time.rem_euclid(24000)),
+                    game_time,
+                    day_time,
                     raining: s.rain,
                     thundering: s.thunder,
                     level: sunrise_core::LevelKey::OVERWORLD,
@@ -1247,9 +1591,10 @@ pub fn main() -> sunrise_client::Result<()> {
                     biomes: &biomes,
                     mob_griefing: true,
                     universal_anger: false,
+                    pvp: false,
                     mob_drops: true,
                     max_entity_cramming: 24,
-                    difficulty: LocalDifficulty::new(s.difficulty, world.day_time, 0, 0.0),
+                    difficulty: LocalDifficulty::new(s.difficulty, day_time, 0, 0.0),
                     dimension_type: sunrise_world::dimension_type::DimensionFacts::overworld(),
                     world_seed: 0,
                     // FlatLevelSource.getSeaLevel.
@@ -1263,14 +1608,15 @@ pub fn main() -> sunrise_client::Result<()> {
                     asks_baby_spawn: false,
                     border: None,
                     section_writer: None,
+                    trading_players: None,
                 }
             };
         }
         let mut dropped_leads = 0;
         for t in 1..=s.ticks {
-            world.game_time += 1;
+            game_time += 1;
             if s.daycycle {
-                world.day_time = s.time + i64::from(t);
+                day_time = s.time + i64::from(t);
             }
             let mut heart_events_later: Vec<HeartEvent> = Vec::new();
             // Creaking.tick reads the heart's block entity.
@@ -1317,9 +1663,10 @@ pub fn main() -> sunrise_client::Result<()> {
                 p.yaw = yaw;
             }
             let mut snapshot: Vec<Seen> = mobs
+                .0
                 .iter()
-                .filter(|m| !m.removed)
-                .map(|m| seen(m, &items))
+                .filter(|(_, base, synced)| !is_gone(base, synced))
+                .map(|(m, base, synced)| seen(m, base, synced, &items))
                 .collect();
             // The snapshot by position, kept as the game keeps it.
             let mut grid = SeenGrid::new(snapshot.iter().map(|e| e.bounds));
@@ -1328,24 +1675,36 @@ pub fn main() -> sunrise_client::Result<()> {
             let mut heart_events = Vec::new();
             let mut added = Vec::new();
             for &(tick, i) in &s.hurts {
-                if tick != t || i >= mobs.len() || mobs[i].removed {
+                if tick != t || i >= mobs.0.len() || is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
                 let at = player
                     .as_ref()
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
-                mobs[i].damage(&mut test_level.level(), 1.0, Damage::player(at));
+                let (m, base, synced) = &mut mobs.0[i];
+                m.damage(
+                    base,
+                    synced,
+                    &mut test_level.level().with_variants(&variants),
+                    1.0,
+                    Damage::player(at),
+                );
                 // Creaking.hurtServer: the heart's reaction, then the sway.
-                if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
-                    if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
-                    {
-                        let mut host = Host {
-                            mobs: &mut mobs,
-                            added: Vec::new(),
-                            types: &types,
-                            created: &mut created,
-                            spawning: s.spawning,
-                        };
+                let (m, base, _) = &mut mobs.0[i];
+                let hurt = creaking::take_hurt(m, base, &mut events);
+                if let Some((home, by_player)) = hurt
+                    && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
+                {
+                    let id = mobs.0[i].1.id.get();
+                    let mut host = Host {
+                        mobs: &mut mobs,
+                        added: Vec::new(),
+                        types: &types,
+                        created: &mut created,
+                        spawning: s.spawning,
+                    };
+                    let protects = creaking_heart::protector(h, &host) == Some(id);
+                    if protects && by_player {
                         creaking_heart::creaking_hurt(
                             h,
                             home,
@@ -1366,19 +1725,25 @@ pub fn main() -> sunrise_client::Result<()> {
                             _ => {}
                         }
                     }
-                    creaking::sway(&mut mobs[i], &mut events);
+                    if protects {
+                        let (m, base, synced) = &mut mobs.0[i];
+                        creaking::sway(m, base, synced.read(), &mut events);
+                    }
                 }
-                events.append(&mut mobs[i].outbox);
+                events.append(&mut mobs.0[i].0.outbox);
             }
             for (tick, i, item) in &s.feeds {
                 let (tick, i) = (*tick, *i);
-                if tick != t || i >= mobs.len() || mobs[i].removed {
+                if tick != t || i >= mobs.0.len() || is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
+                let (m, base, synced) = &mut mobs.0[i];
                 // Horse.mobInteract's held-item branch (makeMad).
                 if let Some(item) = item {
                     sunrise_client::mobs::equine::held_item(
-                        &mut mobs[i],
+                        m,
+                        base,
+                        synced.read(),
                         item,
                         false,
                         item == "minecraft:golden_dandelion",
@@ -1387,26 +1752,72 @@ pub fn main() -> sunrise_client::Result<()> {
                     continue;
                 }
                 if let Some(Some((name, volume, pitch))) =
-                    sunrise_client::mobs::ai::feed_animal(&mut mobs[i], &mut level_random, None)
+                    sunrise_client::mobs::ai::feed_animal_with_variants(
+                        m,
+                        base,
+                        synced,
+                        &mut level_random,
+                        None,
+                        Some(&variants),
+                    )
                 {
-                    events.push(MobEvent::Sound(name, [0.0; 3], volume, pitch));
+                    let id = sunrise_client::mobs::entity_sounds::full_id(&name).into_owned();
+                    events.push(MobEvent::SoundId(id, [0.0; 3], volume, pitch));
                 }
             }
             #[allow(unused_mut)] // filled only with the rng-trace feature
             let mut traces: Vec<String> = Vec::new();
             let mut pushes = sunrise_client::mobs::PendingPushes::default();
             let mut born = Vec::new();
-            for i in 0..mobs.len() {
-                if mobs[i].removed {
+            for i in 0..mobs.0.len() {
+                if is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
                 let w = mob_world!(&snapshot, Some(&grid));
-                let m = &mut mobs[i];
-                sunrise_client::mobs::apply_mob_pushes(m, &mut pushes);
+                let (m, base, synced) = &mut mobs.0[i];
+                let gone = is_gone(base, synced);
+                sunrise_client::mobs::apply_mob_pushes(
+                    &mut pushes,
+                    base.id.get(),
+                    Rows::key(i),
+                    base,
+                    gone,
+                );
                 let from = events.len();
                 #[cfg(feature = "rng-trace")]
                 sunrise_core::random::trace::set(true);
-                let alive = m.tick(&w, &mut test_level.level(), &mut events);
+                // The stabs land inside the attacker's tick, before its `aiStep`.
+                let alive = match m.tick_until_stab(
+                    base,
+                    synced,
+                    &w,
+                    &mut test_level.level().with_variants(&variants),
+                    &mut events,
+                ) {
+                    UntilStab::Complete(alive) => alive,
+                    UntilStab::Stabbed { events: raised } => {
+                        let stabs = events.len() - raised;
+                        settle_stabs(&mut mobs, &mut test_level, &variants, &mut events, stabs);
+                        // The game reads every mob again after a pause.
+                        for (m, base, synced) in mobs.0.iter() {
+                            if let Some(k) = snapshot.iter().position(|e| e.id == base.id.get()) {
+                                snapshot[k] = seen(m, base, synced, &items);
+                                snapshot[k].alive &= !is_gone(base, synced);
+                                grid.update(k, snapshot[k].bounds);
+                            }
+                        }
+                        let w = mob_world!(&snapshot, Some(&grid));
+                        let (m, base, synced) = &mut mobs.0[i];
+                        m.resume_after_stab(
+                            base,
+                            synced,
+                            &w,
+                            &mut test_level.level().with_variants(&variants),
+                            &mut events,
+                        )
+                    }
+                };
+                let w = mob_world!(&snapshot, Some(&grid));
                 #[cfg(feature = "rng-trace")]
                 {
                     sunrise_core::random::trace::set(false);
@@ -1416,12 +1827,13 @@ pub fn main() -> sunrise_client::Result<()> {
                 }
                 sunrise_client::mobs::take_mob_pushes(&mut events, from, &mut pushes);
                 if !alive {
-                    m.removed = true;
+                    mobs.0[i].2.mark_removed(RemovalReason::Discarded);
                 }
                 // Apply the same detach/drop event as Game::break_leash.
                 for event in &events[from..] {
                     if let MobEvent::LeashBreak { mob, drop, .. } = event
-                        && let Some(m) = mobs.iter_mut().find(|m| m.id == *mob)
+                        && let Some((m, _, _)) =
+                            mobs.0.iter_mut().find(|row| row.1.id.get() == *mob)
                         && sunrise_client::mobs::leash::remove(m).is_some()
                         && *drop
                     {
@@ -1430,9 +1842,10 @@ pub fn main() -> sunrise_client::Result<()> {
                 }
                 sunrise_client::mobs::apply_brain_events(
                     &mut mobs,
-                    &mut test_level.level(),
+                    &mut test_level.level().with_variants(&variants),
                     &mut events,
                     from,
+                    w.teams,
                 );
                 villager_events(
                     &mut mobs,
@@ -1445,7 +1858,13 @@ pub fn main() -> sunrise_client::Result<()> {
                     s.time,
                     test_level.random(),
                 );
-                sunrise_client::mobs::warden::hear_mob_events(&mut mobs, &events, from, &w);
+                sunrise_client::mobs::warden::hear_mob_events(
+                    &mut mobs,
+                    &events,
+                    from,
+                    &w,
+                    &items.game_event_tags,
+                );
                 // Melee hits on other mobs land during the attacker's tick
                 // (LivingEntity.hurtServer), with the sounds they raise.
                 let mut k = from;
@@ -1455,6 +1874,7 @@ pub fn main() -> sunrise_client::Result<()> {
                             target,
                             amount,
                             source,
+                            ..
                         } => (Some((target, amount, source)), false),
                         // IronGolem.doHurtTarget: thrown up only if the hit landed.
                         MobEvent::IronGolemHit {
@@ -1465,14 +1885,24 @@ pub fn main() -> sunrise_client::Result<()> {
                         _ => (None, false),
                     };
                     if let Some((target, amount, source)) = hit
-                        && let Some(t) = mobs.iter_mut().find(|m| m.id == target)
-                        && t.damage(&mut test_level.level(), amount, source)
+                        && let Some((t, tb, ts)) =
+                            mobs.0.iter_mut().find(|row| row.1.id.get() == target)
+                        && t.damage(
+                            tb,
+                            ts,
+                            &mut test_level
+                                .level()
+                                .with_variants(&variants)
+                                .attacked_by(&mob_attack(&source)),
+                            amount,
+                            source,
+                        )
                     {
                         if toss {
-                            t.velocity.y +=
+                            tb.velocity.y +=
                                 f64::from(0.4f32) * (1.0 - t.knockback_resistance()).max(0.0);
                         }
-                        let raised = std::mem::take(&mut t.outbox);
+                        let raised = take_hurt_events(t);
                         let n = raised.len();
                         events.splice(k + 1..k + 1, raised);
                         k += n;
@@ -1497,12 +1927,14 @@ pub fn main() -> sunrise_client::Result<()> {
                         _ => None,
                     };
                     if let Some(id) = attacker
-                        && let Some(b) = mobs.iter_mut().find(|m| m.id == id)
+                        && let Some((b, bee_base, bee_synced)) =
+                            mobs.0.iter_mut().find(|row| row.1.id.get() == id)
                     {
                         if !player_hurt(player.as_ref(), &events[k]) {
                             sunrise_client::mobs::bee::sting_refused(b);
-                        } else if sunrise_client::mobs::bee::sting_landed(b) {
-                            let at = [b.position.x, b.position.y, b.position.z];
+                        } else if sunrise_client::mobs::bee::sting_landed(b, bee_synced.read()) {
+                            let p = bee_base.position();
+                            let at = [p.x, p.y, p.z];
                             events.insert(k + 1, MobEvent::Sound("entity.bee.sting", at, 1.0, 1.0));
                             k += 1;
                         }
@@ -1553,15 +1985,18 @@ pub fn main() -> sunrise_client::Result<()> {
                     else {
                         continue;
                     };
+                    let (entering_mob, entering_base, entering_synced) = &mobs.0[i];
                     let tag = sunrise_client::entity_nbt::mob_to_nbt(
-                        &mobs[i],
-                        [0; 4],
+                        entering_mob,
+                        entering_base,
+                        entering_synced.read(),
                         None,
                         None,
                         |_| None,
                         &Default::default(),
                     );
-                    let flower = sunrise_client::mobs::bee::get(&mobs[i]).and_then(|b| b.flower);
+                    let flower =
+                        sunrise_client::mobs::bee::get(entering_mob).and_then(|b| b.flower);
                     let mut honey = Vec::new();
                     let stored = {
                         let w = mob_world!(&snapshot);
@@ -1578,19 +2013,27 @@ pub fn main() -> sunrise_client::Result<()> {
                     };
                     world.block_entities.insert(key, BlockEntity::Beehive(hive));
                     if stored {
-                        mobs[i].removed = true;
+                        mobs.0[i].2.mark_removed(RemovalReason::Discarded);
                     }
                 }
                 // ServerLevel ticks entities one after another: the ones
                 // after this mob see it as it is now.
-                if let Some(k) = snapshot.iter().position(|e| e.id == mobs[i].id) {
-                    snapshot[k] = seen(&mobs[i], &items);
-                    snapshot[k].alive &= !mobs[i].removed;
+                let (m, base, synced) = &mobs.0[i];
+                if let Some(k) = snapshot.iter().position(|e| e.id == base.id.get()) {
+                    snapshot[k] = seen(m, base, synced, &items);
+                    snapshot[k].alive &= !is_gone(base, synced);
                     grid.update(k, snapshot[k].bounds);
                 }
             }
-            for m in &mut mobs {
-                sunrise_client::mobs::apply_mob_pushes(m, &mut pushes);
+            for (i, (_, base, synced)) in mobs.0.iter_mut().enumerate() {
+                let gone = is_gone(base, synced);
+                sunrise_client::mobs::apply_mob_pushes(
+                    &mut pushes,
+                    base.id.get(),
+                    Rows::key(i),
+                    base,
+                    gone,
+                );
             }
             let w = mob_world!(&snapshot);
             // ServerLevel.tickBlockEntities: the hearts (none ticks once uprooted).
@@ -1642,7 +2085,7 @@ pub fn main() -> sunrise_client::Result<()> {
                         w: &w,
                         random: test_level.random(),
                         types: &arc_types,
-                        first: mobs.len() + born.len(),
+                        first: mobs.0.len() + born.len(),
                         added: &mut added,
                         honey: &mut honey,
                         events: &mut events,
@@ -1701,8 +2144,8 @@ pub fn main() -> sunrise_client::Result<()> {
                     }
                 }
             }
-            mobs.extend(born);
-            mobs.extend(added);
+            mobs.0.extend(born);
+            mobs.0.extend(added);
             for e in &heart_events {
                 match e {
                     HeartEvent::SetBlock(at, st) => world.set(at[0], at[1], at[2], *st)?,
@@ -1718,15 +2161,8 @@ pub fn main() -> sunrise_client::Result<()> {
             let player_killed = events
                 .iter()
                 .any(|e| player_hurt(player.as_ref(), e) && player_damage(e) >= 20.0);
-            for (i, m) in mobs.iter().enumerate() {
-                print(
-                    &mut out,
-                    t,
-                    i,
-                    m,
-                    s.creative || player_killed,
-                    world.game_time,
-                );
+            for (i, row) in mobs.0.iter().enumerate() {
+                print(&mut out, t, i, row, s.creative || player_killed, game_time);
             }
             if s.name.starts_with("leash_death_") {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
@@ -1754,6 +2190,12 @@ pub fn main() -> sunrise_client::Result<()> {
                     );
                 } else if let MobEvent::SoundId(name, _, volume, pitch) = e {
                     let _ = writeln!(out, "{t} sound {name} {} {}", f(*volume), f(*pitch));
+                } else if let MobEvent::ConsumeSound(sound, _) = e {
+                    use sunrise_client::items::ConsumeSound;
+                    let name = match sound {
+                        ConsumeSound::Registered(id) | ConsumeSound::Direct { id, .. } => id,
+                    };
+                    let _ = writeln!(out, "{t} sound {name} {} {}", f(1.0), f(1.0));
                 } else if player_hurt(player.as_ref(), e) {
                     // The oracle's survival player, healed and made hurtable every tick,
                     // takes the damage (LivingEntity.playHurtSound).
@@ -1769,7 +2211,7 @@ pub fn main() -> sunrise_client::Result<()> {
                 }
             }
             for (at, h) in &hearts {
-                print_heart(&mut out, t, registry, &world, *at, h, test_level.random());
+                print_heart(&mut out, t, registry, &world, *at, h, &*test_level.random());
             }
             for b in s.blocks.iter().filter(|b| b[0] == "chest") {
                 let n = |i: usize| b[i].parse::<i32>().unwrap();

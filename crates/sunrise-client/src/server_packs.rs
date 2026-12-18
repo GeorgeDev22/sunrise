@@ -48,8 +48,11 @@ pub fn valid_url(url: &str) -> bool {
 
 /// `DownloadedPackSource.tryParseSha1Hash`: 40 hex digits, else no check.
 pub fn parse_sha1(hash: &str) -> Option<String> {
-    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| hash.to_ascii_lowercase())
+    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        hash.chars()
+            .map(sunrise_core::java_string::to_lower_char)
+            .collect()
+    })
 }
 
 /// One pack to download (`DownloadQueue.DownloadRequest`).
@@ -164,6 +167,8 @@ pub struct ServerPacks {
     /// statuses are only logged, as for a local world.
     reporting: bool,
     replies: Vec<(u128, i32)>,
+    #[cfg(any(test, feature = "test-pack-feedback"))]
+    recorded_feedback: Option<Vec<(u128, i32)>>,
 }
 impl Default for ServerPacks {
     fn default() -> Self {
@@ -176,6 +181,8 @@ impl Default for ServerPacks {
             update: false,
             reporting: false,
             replies: Vec::new(),
+            #[cfg(any(test, feature = "test-pack-feedback"))]
+            recorded_feedback: None,
         }
     }
 }
@@ -190,9 +197,28 @@ impl ServerPacks {
     }
     fn report(&mut self, id: u128, status: i32) {
         log::debug!("Sunrise: server pack {id:032x} changed status to {status}");
+        #[cfg(any(test, feature = "test-pack-feedback"))]
+        if let Some(recorded) = &mut self.recorded_feedback {
+            recorded.push((id, status));
+        }
         if self.reporting {
             self.replies.push((id, status));
         }
+    }
+    /// Observe every status reported through [`Self::report`], including local-only feedback.
+    #[cfg(any(test, feature = "test-pack-feedback"))]
+    #[doc(hidden)]
+    pub fn record_feedback(&mut self) {
+        self.recorded_feedback = Some(Vec::new());
+    }
+    /// Drain the statuses observed since [`Self::record_feedback`].
+    #[cfg(any(test, feature = "test-pack-feedback"))]
+    #[doc(hidden)]
+    pub fn take_recorded_feedback(&mut self) -> Vec<(u128, i32)> {
+        self.recorded_feedback
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
     /// The statuses to send the server, oldest first.
     pub fn take_replies(&mut self) -> Vec<(u128, i32)> {

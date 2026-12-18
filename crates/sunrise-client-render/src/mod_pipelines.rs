@@ -1,49 +1,233 @@
 //! Render pipelines mods register (`Hooks::register_render_pipelines`, NeoForge's
 //! `RegisterRenderPipelinesEvent`): the registrations, kept once at start, and what each
-//! resource load makes of them. A load reads every registered pipeline's fragment file
-//! (`assets/<namespace>/shaders/pipeline/<path>.wgsl`), puts Sunrise's prelude before it and its
-//! entry points after it, and checks the whole shader, so the renderer (`gfx::mod_pipelines`) is
-//! only ever handed WGSL that compiles. A required pipeline the load cannot build fails the load;
-//! an optional one is logged and left out. A frame reads none of this by name.
-//! The shader's composition and checks live in `sunrise_shader_api::mod_pipeline`, shared with
-//! `cargo sunrise-mod check`.
+//! resource load makes of them. A load reads every registered pipeline's GLSL core shader
+//! program (`assets/<namespace>/shaders/<path>.vsh` and `.fsh`, resolving `#include <ns:path>`,
+//! `#include "relative"` and `#moj_import` through the active resource stack), translates it
+//! through [`sunrise_mod_pipeline`] on top of [`sunrise_glsl`], and hands validated naga modules
+//! to the renderer (`gfx::mod_pipelines`). A required pipeline the load cannot build fails the
+//! load; an optional one is logged and left out. A frame reads none of this by name.
 use mod_api::{
-    Identifier, PipelineBlend, PipelineTexture, PipelineTextureError, RenderPipeline,
-    RenderPipelineError, RenderPipelineRef, WorldDepth,
+    BUILTIN_RENDER_TYPE_IDS, BlendFactor, ColorTargetState, DepthCompare, Identifier,
+    LayeringTransform, OutlineProperty, PackGlslInput, PackPassSlot, PackUniformType,
+    PackUniformValue, PipelineBlend, PipelineModifier, PipelineModifierRef, PipelineState,
+    PipelineTexture, PipelineTextureError, PrimitiveTopology, RenderPipeline, RenderPipelineError,
+    RenderPipelineRef, RenderSetup, RenderTypeError, RenderTypeRef, RenderTypeTextureSource,
+    TextureTransform,
 };
-use std::sync::OnceLock;
-use sunrise_shader_api::mod_pipeline::{FOLDER, compose_with};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use sunrise_mod_pipeline::{Options as PipelineOptions, ProgramSources};
 
 static REGISTERED: OnceLock<Vec<RenderPipeline>> = OnceLock::new();
+static REGISTERED_RENDER_TYPES: OnceLock<Vec<RenderSetup>> = OnceLock::new();
+static REGISTERED_MODIFIERS: OnceLock<Vec<PipelineModifier>> = OnceLock::new();
+static PACK_UNIFORMS: OnceLock<HashMap<&'static str, PackUniformType>> = OnceLock::new();
 
-/// Publish the mods' registrations once at startup, as `register_render_pipelines` left them:
-/// each id once, in a namespace its mod owns. A pipeline's place in the list is its slot.
-pub fn register(pipelines: Vec<RenderPipeline>) {
-    if REGISTERED.set(pipelines).is_err() {
-        log::warn!("Render pipelines already registered; keeping the first list");
+mod registration;
+
+pub use registration::*;
+#[cfg(test)]
+use registration::{
+    VanillaPipelines, reserved_pack_identifier, validate_pack_bindings, validate_render_types,
+};
+
+/// Interned pipeline modifier stacks: stack id `0` is always the empty stack (no modifiers).
+/// Each non-zero stack id names a distinct sequence of registered modifier slots in push order
+/// (outermost first, innermost last). Applying a stack runs innermost first so the outermost
+/// modifier wins on any field both set, matching NeoForge's `PipelineModifierStack.apply`.
+#[derive(Clone, Debug)]
+pub struct ModifierStacks {
+    stacks: Vec<Vec<u32>>,
+    index: HashMap<Vec<u32>, u32>,
+}
+
+impl Default for ModifierStacks {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// The registered pipelines; none until registration publishes them.
-fn registered() -> &'static [RenderPipeline] {
-    REGISTERED.get().map_or(&[], Vec::as_slice)
+impl ModifierStacks {
+    /// The empty stack id (no active modifiers).
+    pub const EMPTY: u32 = 0;
+
+    pub fn new() -> Self {
+        Self {
+            stacks: vec![Vec::new()],
+            index: HashMap::new(),
+        }
+    }
+
+    /// Clear interned non-empty stacks while retaining allocations for the next view.
+    pub fn clear(&mut self) {
+        self.stacks.truncate(1);
+        self.index.clear();
+    }
+
+    /// Intern `stack` (modifier slots in push order: outermost first, innermost last).
+    pub fn intern(&mut self, stack: &[u32]) -> u32 {
+        if stack.is_empty() {
+            return Self::EMPTY;
+        }
+        if let Some(&id) = self.index.get(stack) {
+            return id;
+        }
+        let id = self.stacks.len() as u32;
+        let owned = stack.to_vec();
+        self.index.insert(owned.clone(), id);
+        self.stacks.push(owned);
+        id
+    }
+
+    /// Modifier slots in push order for `id` (empty for `0` or out-of-range).
+    pub fn get(&self, id: u32) -> &[u32] {
+        self.stacks.get(id as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Apply stack `id` to `base` using `modifiers`: innermost applies first, then older ones,
+    /// so for any field two modifiers set the outermost wins (`PipelineModifierStack.apply`).
+    pub fn apply(
+        &self,
+        id: u32,
+        state: PipelineState,
+        modifiers: &[PipelineModifier],
+    ) -> PipelineState {
+        Self::apply_slots(self.get(id), state, modifiers)
+    }
+
+    /// [`apply`](Self::apply) for a modifier slot sequence (push order).
+    pub fn apply_slots(
+        slots: &[u32],
+        mut state: PipelineState,
+        modifiers: &[PipelineModifier],
+    ) -> PipelineState {
+        for &slot in slots.iter().rev() {
+            if let Some(m) = modifiers.get(slot as usize) {
+                state = m.apply(state);
+            }
+        }
+        state
+    }
+
+    /// Format NeoForge's `<pipeline>/transform/<ns>/<path>` label for a modified variant.
+    pub fn label(&self, id: u32, base_id: &str, modifiers: &[PipelineModifier]) -> String {
+        Self::label_slots(self.get(id), base_id, modifiers)
+    }
+
+    /// [`label`](Self::label) for a modifier slot sequence (push order).
+    pub fn label_slots(slots: &[u32], base_id: &str, modifiers: &[PipelineModifier]) -> String {
+        let mut out = base_id.to_owned();
+        for &slot in slots.iter().rev() {
+            if let Some(m) = modifiers.get(slot as usize) {
+                out.push_str("/transform/");
+                out.push_str(m.id.namespace());
+                out.push('/');
+                out.push_str(m.id.path());
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.stacks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stacks.len() <= 1
+    }
 }
 
-/// A registered pipeline one resource load built: a shader that compiles and its fixed state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A registered pipeline one resource load built: validated GLSL naga modules (plus expanded
+/// source and defines for lazy linear-light fragment translation) and its fixed state.
+#[derive(Clone, Debug)]
 pub struct Built {
     /// The owning mod, not necessarily the pipeline namespace.
     pub owner: String,
     /// The pipeline's id, for the log.
     pub id: Identifier,
-    /// The whole shader: prelude, the mod's file, entry points.
-    pub shader: String,
-    pub blend: PipelineBlend,
-    pub depth: WorldDepth,
+    /// The validated vertex and fragment naga modules and set-0 binding usage.
+    pub program: Arc<sunrise_glsl::Translated>,
+    /// Expanded vertex GLSL kept for lazy linear-light fragment re-translation.
+    pub vertex_expanded: Arc<str>,
+    /// Expanded fragment GLSL kept for lazy linear-light fragment re-translation.
+    pub fragment_expanded: Arc<str>,
+    /// Pipeline defines (`NAME` or `NAME value`) applied during translation.
+    pub defines: Arc<[String]>,
+    pub state: PipelineState,
+    /// Per-target colour blend and write-mask states (`1..=MAX_COLOR_TARGETS`).
+    pub color_targets: Vec<Option<ColorTargetState>>,
+    /// Effective vertex buffer bindings sorted by binding index.
+    pub vertex_bindings: Vec<(u8, mod_api::VertexFormat)>,
+    /// Whether this pipeline uses the default vertex format (`VertexFormat::position_tex_color`).
+    pub uses_default_vertex_format: bool,
+    /// Whether the pipeline opted in to OIT (`RenderPipeline::order_independent()`).
+    pub order_independent: bool,
+    /// Three translated OIT variants (`DepthBounds`, `Transmittance`, `Accumulate`) when
+    /// `order_independent && state.blend != PipelineBlend::Opaque`.
+    pub oit: Option<Arc<[sunrise_glsl::Translated; 3]>>,
     /// Whether the load may go on without it ([`RenderPipeline::optional()`]).
     pub optional: bool,
     /// What its shader samples, if anything.
     pub texture: Option<BuiltTexture>,
+    /// Mod-declared set-1 bind-group layout (`#5428`).
+    pub bind_group_layout: mod_api::BindGroupLayout,
+    /// Declared push-constant byte size (`0..=128`, multiple of 4).
+    pub push_constant_size: u32,
+}
+
+impl Built {
+    /// Convert this pipeline's set-1 [`mod_api::BindGroupLayout`] into [`sunrise_mod_pipeline::ModBinding`]
+    /// entries for shader translation.
+    pub fn mod_bindings(&self) -> Vec<sunrise_mod_pipeline::ModBinding<'_>> {
+        mod_bindings_from_layout(&self.bind_group_layout)
+    }
+}
+
+pub(crate) fn mod_bindings_from_layout(
+    layout: &mod_api::BindGroupLayout,
+) -> Vec<sunrise_mod_pipeline::ModBinding<'_>> {
+    layout
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let kind = match e.kind {
+                mod_api::BindingKind::UniformBuffer { .. } => {
+                    sunrise_mod_pipeline::ModBindingKind::UniformBuffer
+                }
+                mod_api::BindingKind::CombinedImageSampler { .. } => {
+                    sunrise_mod_pipeline::ModBindingKind::CombinedImageSampler
+                }
+                mod_api::BindingKind::TexelBuffer { .. } => {
+                    sunrise_mod_pipeline::ModBindingKind::TexelBuffer
+                }
+                mod_api::BindingKind::StorageBuffer { read_only, .. } => {
+                    sunrise_mod_pipeline::ModBindingKind::StorageBuffer { read_only }
+                }
+                mod_api::BindingKind::StorageImage { access } => {
+                    sunrise_mod_pipeline::ModBindingKind::StorageImage {
+                        access: match access {
+                            mod_api::StorageImageAccess::WriteOnly => {
+                                sunrise_glsl::ImageAccess::WriteOnly
+                            }
+                            mod_api::StorageImageAccess::ReadOnly => {
+                                sunrise_glsl::ImageAccess::ReadOnly
+                            }
+                            mod_api::StorageImageAccess::ReadWrite => {
+                                sunrise_glsl::ImageAccess::ReadWrite
+                            }
+                            _ => return None,
+                        },
+                    }
+                }
+                _ => return None,
+            };
+            Some(sunrise_mod_pipeline::ModBinding {
+                name: e.name.as_str(),
+                kind,
+            })
+        })
+        .collect()
 }
 
 /// A textured pipeline's texture as a load found it ([`PipelineTexture`]).
@@ -58,11 +242,25 @@ pub enum BuiltTexture {
 /// load refused has no shader here and resolves to [`RenderPipelineError::Invalid`].
 #[derive(Clone, Debug, Default)]
 pub struct Pipelines {
-    ids: Vec<Identifier>,
-    built: Vec<Option<Built>>,
+    keys: Vec<Identifier>,
+    built: Vec<Option<Arc<Built>>>,
     /// The render assets' generation this set was loaded for; 0 for none.
     generation: u64,
     invalid: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    oit_ineligible_logged: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    /// The texture-taking built-in render types made so far, shared by clones of this set.
+    textured: std::sync::Arc<std::sync::Mutex<TexturedRenderTypes>>,
+    /// The registered compute pipelines of the same load (`mod_compute`).
+    compute: crate::mod_compute::ComputeSet,
+}
+
+/// The texture-taking built-in render types of one load (`RenderTypes.entitySolid(Identifier)`,
+/// `entityCutout`, `entityTranslucent`): one per built-in and texture, in the order they were
+/// first asked for, which is their slot after the built-in and custom ones.
+#[derive(Debug, Default)]
+struct TexturedRenderTypes {
+    by_texture: BTreeMap<(u32, Identifier), u32>,
+    made: Vec<(BuiltinRenderType, Identifier)>,
 }
 
 impl Pipelines {
@@ -73,60 +271,170 @@ impl Pipelines {
         source: &crate::resource_source::ResourceSource,
         generation: u64,
     ) -> Result<Self, String> {
-        Self::build(registered(), generation, |file| {
-            source.read_to_string(file).map_err(|e| e.to_string())
-        })
+        let read = |file: &str| match source.read_to_string(file) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        let mut set = Self::build(registered(), generation, read)?;
+        set.compute = crate::mod_compute::ComputeSet::build(
+            crate::mod_compute::registered(),
+            generation,
+            read,
+        );
+        Ok(set)
     }
 
-    /// Build every registered pipeline, reading fragment files with `read`. A pipeline's
-    /// texture is named here; its sprite is looked up when the renderer builds it.
+    /// Build every registered pipeline, reading `.vsh`, `.fsh`, and include files via `read`
+    /// (returning `Ok(None)` when absent, `Err(why)` when unreadable). A pipeline's texture is
+    /// named here; its sprite is looked up when the renderer builds it.
     pub(crate) fn build(
         registered: &[RenderPipeline],
         generation: u64,
-        read: impl Fn(&str) -> Result<String, String>,
+        read: impl Fn(&str) -> Result<Option<String>, String> + Sync,
     ) -> Result<Self, String> {
         let mut required = Vec::new();
+        let read_stage = |file: &str| -> Result<String, String> {
+            read(file)
+                .map_err(|cause| format!("{file}: {cause}"))?
+                .ok_or_else(|| format!("{file}: not found"))
+        };
+        let include = |id: &str| -> Result<Option<String>, String> {
+            let Some((ns, rest)) = id.split_once(':') else {
+                return Ok(None);
+            };
+            let asset = format!("assets/{ns}/{rest}");
+            read(&asset)
+        };
         let built = registered
             .iter()
             .map(|pipeline| {
-                let file = fragment_file(&pipeline.fragment);
-                // A refusal reads `<file>[:<line>:<column>]: <message>`, the shader's own
-                // `Problem`s printed as the pack checker prints them. The checks run contained:
-                // a panic in naga on a mod's shader refuses the pipeline, with no crash report.
-                let loaded = read(&file)
-                    .map_err(|cause| format!("{file}: {cause}"))
-                    .and_then(|text| {
-                        crate::crash::contain(|| {
-                            compose_with(&file, &text, pipeline.texture.is_some())
+                let vertex_id = pipeline
+                    .vertex_shader
+                    .as_ref()
+                    .unwrap_or(&pipeline.fragment);
+                let vertex_file = shader_file(vertex_id, "vsh");
+                let vertex_dir = shader_dir(vertex_id);
+                let fragment_file = shader_file(&pipeline.fragment, "fsh");
+                let fragment_dir = shader_dir(&pipeline.fragment);
+                let defines_owned: Vec<String> = pipeline
+                    .defines
+                    .iter()
+                    .map(|(name, value)| match value {
+                        Some(v) => format!("{name} {v}"),
+                        None => name.clone(),
+                    })
+                    .collect();
+                let define_refs: Vec<&str> = defines_owned.iter().map(String::as_str).collect();
+                let vertex_bindings = pipeline.effective_vertex_bindings();
+                let vertex_inputs_owned: Vec<(String, &'static str)> = vertex_bindings
+                    .iter()
+                    .flat_map(|(_, fmt)| {
+                        fmt.attributes
+                            .iter()
+                            .map(|a| (a.name.clone(), a.format.glsl_type()))
+                    })
+                    .collect();
+                let vertex_input_refs: Vec<(&str, &str)> = vertex_inputs_owned
+                    .iter()
+                    .map(|(name, ty)| (name.as_str(), *ty))
+                    .collect();
+                let mod_bindings = mod_bindings_from_layout(&pipeline.bind_group_layout);
+                let loaded = pipeline
+                    .validate_defines()
+                    .and_then(|()| pipeline.validate_state())
+                    .and_then(|()| pipeline.validate_vertex_bindings())
+                    .and_then(|()| {
+                        pipeline
+                            .validate_bind_group_layout()
+                            .map_err(|e| e.to_string())
+                    })
+                    .and_then(|()| {
+                        let vertex = read_stage(&vertex_file)?;
+                        let fragment = read_stage(&fragment_file)?;
+                        let sources = ProgramSources {
+                            vertex_file: &vertex_file,
+                            vertex_dir: &vertex_dir,
+                            vertex: &vertex,
+                            fragment_file: &fragment_file,
+                            fragment_dir: &fragment_dir,
+                            fragment: &fragment,
+                        };
+                        let options = PipelineOptions {
+                            textured: pipeline.texture.is_some(),
+                            defines: &define_refs,
+                            vertex_inputs: &vertex_input_refs,
+                            mod_bindings: &mod_bindings,
+                            push_constant_size: pipeline.push_constant_size,
+                            linear_light: false,
+                            check_backends: false,
+                            interface: sunrise_mod_pipeline::DEVICELESS_INTERFACE_LIMITS,
+                        };
+                        let built_program = crate::crash::contain(|| {
+                            sunrise_mod_pipeline::translate(&sources, &options, &include)
                         })
-                        .map_err(|panic| format!("{file}: checking it panicked: {panic}"))?
+                        .map_err(|panic| format!("{fragment_file}: checking it panicked: {panic}"))?
                         .map_err(|problems| {
                             problems
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect::<Vec<_>>()
                                 .join("; ")
-                        })
+                        })?;
+                        let oit = if pipeline.order_independent
+                            && pipeline.state.blend != PipelineBlend::Opaque
+                        {
+                            let additive = pipeline.state.blend == PipelineBlend::Additive;
+                            let variants = crate::crash::contain(|| {
+                                sunrise_mod_pipeline::translate_oit(
+                                    &sources, &options, additive, &include,
+                                )
+                            })
+                            .map_err(|panic| {
+                                format!("{fragment_file}: checking OIT variants panicked: {panic}")
+                            })?
+                            .map_err(|problems| {
+                                problems
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })?;
+                            let [d, t, a] = variants;
+                            Some(Arc::new([d.translated, t.translated, a.translated]))
+                        } else {
+                            None
+                        };
+                        Ok((built_program, oit))
                     })
-                    .and_then(|shader| {
+                    .and_then(|(built_program, oit)| {
                         let texture = match &pipeline.texture {
                             None => None,
                             Some(texture) => Some(load_texture(texture).map_err(|cause| {
                                 format!("its texture: {}", texture_refusal(cause))
                             })?),
                         };
-                        Ok((shader, texture))
+                        Ok((built_program, oit, texture))
                     });
                 match loaded {
-                    Ok((shader, texture)) => Some(Built {
+                    Ok((built_program, oit, texture)) => Some(Arc::new(Built {
                         owner: pipeline.owner().to_owned(),
                         id: pipeline.id.clone(),
-                        shader,
-                        blend: pipeline.blend,
-                        depth: pipeline.depth,
+                        program: Arc::new(built_program.translated),
+                        vertex_expanded: Arc::from(built_program.vertex_expanded),
+                        fragment_expanded: Arc::from(built_program.fragment_expanded),
+                        defines: Arc::from(defines_owned),
+                        state: pipeline.state,
+                        color_targets: pipeline.effective_color_targets(),
+                        vertex_bindings,
+                        uses_default_vertex_format: pipeline.uses_default_vertex_format(),
+                        order_independent: pipeline.order_independent,
+                        oit,
                         optional: pipeline.optional,
                         texture,
-                    }),
+                        bind_group_layout: pipeline.bind_group_layout.clone(),
+                        push_constant_size: pipeline.push_constant_size,
+                    })),
                     Err(reason) => {
                         let refusal = format!(
                             "render pipeline {} from mod {} refused: {reason}",
@@ -147,11 +455,101 @@ impl Pipelines {
             return Err(required.join("; "));
         }
         Ok(Self {
-            ids: registered.iter().map(|p| p.id.clone()).collect(),
+            keys: registered.iter().map(|p| p.id.clone()).collect(),
             built,
             generation,
             invalid: Default::default(),
+            oit_ineligible_logged: Default::default(),
+            textured: Default::default(),
+            compute: Default::default(),
         })
+    }
+
+    /// The compute pipelines of this load: what `RenderAssets::compute_pipeline` resolves in and
+    /// the renderer builds on its device.
+    pub fn compute(&self) -> &crate::mod_compute::ComputeSet {
+        &self.compute
+    }
+
+    /// The registered [`PrimitiveTopology`] of `slot`, or `None` if `slot` is out of range or
+    /// was not built.
+    pub fn topology(&self, slot: u32) -> Option<PrimitiveTopology> {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .map(|b| b.state.topology)
+    }
+
+    /// The effective vertex buffer bindings of `slot`, or `None` if `slot` is out of range or
+    /// was not built.
+    pub fn vertex_bindings(&self, slot: u32) -> Option<&[(u8, mod_api::VertexFormat)]> {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .map(|b| b.vertex_bindings.as_slice())
+    }
+
+    /// The mod-declared set-1 [`mod_api::BindGroupLayout`] and `push_constant_size` of `slot`,
+    /// or `None` if `slot` is out of range or was not built.
+    pub fn bind_group_layout(&self, slot: u32) -> Option<(&mod_api::BindGroupLayout, u32)> {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .map(|b| (&b.bind_group_layout, b.push_constant_size))
+    }
+
+    /// Whether `slot` writes depth (`depth_stencil.is_some_and(|d| d.write)`).
+    pub fn writes_depth(&self, slot: u32) -> bool {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .is_some_and(|b| b.state.depth_stencil.is_some_and(|d| d.write))
+    }
+
+    /// Whether `slot` uses the default vertex format (`VertexFormat::position_tex_color`), which
+    /// makes it eligible for `pipeline_quads`.
+    pub fn uses_default_vertex_format(&self, slot: u32) -> bool {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .is_some_and(|b| b.uses_default_vertex_format)
+    }
+
+    /// Whether `slot` may draw at `RenderLevelStage::OitTranslucent`: opted in via
+    /// `.order_independent()` with a non-`Opaque` blend mode and compiled OIT variants.
+    pub fn is_oit_eligible(&self, slot: u32) -> bool {
+        self.built
+            .get(slot as usize)
+            .and_then(|b| b.as_ref())
+            .is_some_and(|b| {
+                b.order_independent && b.state.blend != PipelineBlend::Opaque && b.oit.is_some()
+            })
+    }
+
+    /// Log once per `(mod, pipeline)` when an ineligible pipeline is submitted to
+    /// `RenderLevelStage::OitTranslucent`.
+    pub fn warn_oit_ineligible(&self, slot: u32) {
+        let slot = slot as usize;
+        let mut logged = self
+            .oit_ineligible_logged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if logged.contains(&slot) {
+            return;
+        }
+        logged.push(slot);
+        if let Some(Some(built)) = self.built.get(slot) {
+            let reason = if built.state.blend == PipelineBlend::Opaque {
+                "Opaque pipelines cannot draw at OitTranslucent"
+            } else {
+                "pipeline was not registered with .order_independent()"
+            };
+            log::warn!(
+                "Sunrise: mod {} pipeline {} refused at OitTranslucent: {reason}",
+                built.owner,
+                built.id
+            );
+        }
     }
 
     /// Marks `slot` as one the GPU refused; false when it already was, so it is reported once.
@@ -178,14 +576,14 @@ impl Pipelines {
     }
 
     /// Every slot in order, with what the load built for it.
-    pub fn built(&self) -> &[Option<Built>] {
+    pub fn built(&self) -> &[Option<Arc<Built>>] {
         &self.built
     }
 
     /// The handle of the registered pipeline `id` in this load.
     pub fn resolve(&self, id: &Identifier) -> Result<RenderPipelineRef, RenderPipelineError> {
         let slot = self
-            .ids
+            .keys
             .iter()
             .position(|registered| registered == id)
             .ok_or(RenderPipelineError::Unknown)?;
@@ -225,209 +623,190 @@ impl Pipelines {
             None => Err(RenderPipelineError::Unknown),
         }
     }
-}
 
-/// `mymod:beam/glow` is `assets/mymod/shaders/pipeline/beam/glow.wgsl`.
-fn fragment_file(fragment: &Identifier) -> String {
-    format!(
-        "assets/{}/{FOLDER}/{}.wgsl",
-        fragment.namespace(),
-        fragment.path()
-    )
-}
+    /// Resolve a built-in ([`BUILTIN_RENDER_TYPE_IDS`]) or registered custom [`RenderSetup`]
+    /// into a generational [`RenderTypeRef`] for this resource load.
+    pub fn resolve_render_type(&self, id: &Identifier) -> Result<RenderTypeRef, RenderTypeError> {
+        self.resolve_render_type_in(registered_render_types(), id)
+    }
 
-/// `texture` as a load finds it, or its named refusal.
-fn load_texture(texture: &PipelineTexture) -> Result<BuiltTexture, PipelineTextureError> {
-    match texture {
-        PipelineTexture::Sprite(id) => {
-            // A file's path or name is not a sprite key.
-            let path = id.path();
-            if path.starts_with("textures/") || path.ends_with(".png") {
-                return Err(PipelineTextureError::NotASpriteKey);
-            }
-            // Named as the 2D atlas names the blocks and items atlases' sprites.
-            Ok(BuiltTexture::Sprite(match id.namespace() {
-                "minecraft" => path.to_owned(),
-                _ => id.to_string(),
-            }))
+    pub(crate) fn resolve_render_type_in(
+        &self,
+        custom: &[RenderSetup],
+        id: &Identifier,
+    ) -> Result<RenderTypeRef, RenderTypeError> {
+        if self.generation == 0 {
+            return Err(RenderTypeError::Unknown);
         }
-        // A texture kind a later API adds is one this game has no route for yet.
-        _ => Err(PipelineTextureError::NoSuchTextureFile),
+        if let Some(slot) = builtin_render_type_slot(id) {
+            return Ok(mod_api::__private::built::render_type_ref(
+                self.generation,
+                slot,
+            ));
+        }
+        let index = custom
+            .iter()
+            .position(|setup| &setup.id == id)
+            .ok_or(RenderTypeError::Unknown)?;
+        let setup = &custom[index];
+        // If backed by a registered mod pipeline, reflect its build validity in this load.
+        if let Some(pipeline_slot) = self.keys.iter().position(|k| k == &setup.pipeline)
+            && (self.built[pipeline_slot].is_none()
+                || self
+                    .invalid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&pipeline_slot))
+        {
+            return Err(RenderTypeError::Invalid);
+        }
+        Ok(mod_api::__private::built::render_type_ref(
+            self.generation,
+            (BUILTIN_RENDER_TYPE_IDS.len() + index) as u32,
+        ))
+    }
+
+    /// The handle of the built-in entity render type `kind` (`EntitySolid`, `EntityCutout` or
+    /// `EntityTranslucent`; another built-in takes no texture and is
+    /// [`RenderTypeError::Invalid`]) drawing the dynamic texture `texture`, as vanilla's
+    /// `RenderTypes.entitySolid(Identifier)` and its siblings are memoized per texture
+    /// (`RenderTypes.java`): the same texture gives the same handle. It does not ask whether the
+    /// texture exists; a draw does.
+    pub fn textured_render_type(
+        &self,
+        kind: BuiltinRenderType,
+        texture: &Identifier,
+    ) -> Result<RenderTypeRef, RenderTypeError> {
+        self.textured_render_type_in(registered_render_types().len(), kind, texture)
+    }
+
+    pub(crate) fn textured_render_type_in(
+        &self,
+        custom: usize,
+        kind: BuiltinRenderType,
+        texture: &Identifier,
+    ) -> Result<RenderTypeRef, RenderTypeError> {
+        let key = match kind {
+            BuiltinRenderType::EntitySolid => 3,
+            BuiltinRenderType::EntityCutout => 4,
+            BuiltinRenderType::EntityTranslucent => 5,
+            _ => return Err(RenderTypeError::Invalid),
+        };
+        // An unpublished set has no generation to name a handle in.
+        if self.generation == 0 {
+            return Err(RenderTypeError::Unknown);
+        }
+        let mut table = self.textured.lock().unwrap_or_else(|e| e.into_inner());
+        let index = match table.by_texture.get(&(key, texture.clone())) {
+            Some(&index) => index,
+            None => {
+                let index =
+                    u32::try_from(table.made.len()).map_err(|_| RenderTypeError::Invalid)?;
+                table.made.push((kind, texture.clone()));
+                table.by_texture.insert((key, texture.clone()), index);
+                index
+            }
+        };
+        let slot = (BUILTIN_RENDER_TYPE_IDS.len() + custom)
+            .checked_add(index as usize)
+            .and_then(|slot| u32::try_from(slot).ok())
+            .ok_or(RenderTypeError::Invalid)?;
+        Ok(mod_api::__private::built::render_type_ref(
+            self.generation,
+            slot,
+        ))
+    }
+
+    /// The built-in entity render type and the dynamic texture a handle from
+    /// [`Self::textured_render_type`] names: `Unknown` for any other handle (a plain built-in or
+    /// a custom render type), `Stale` for one of an earlier load.
+    pub fn textured_render_type_of(
+        &self,
+        handle: RenderTypeRef,
+    ) -> Result<(BuiltinRenderType, Identifier), RenderTypeError> {
+        self.textured_render_type_of_in(registered_render_types().len(), handle)
+    }
+
+    pub(crate) fn textured_render_type_of_in(
+        &self,
+        custom: usize,
+        handle: RenderTypeRef,
+    ) -> Result<(BuiltinRenderType, Identifier), RenderTypeError> {
+        use mod_api::__private::game::Fields;
+        let fields = handle.fields();
+        if fields.generation != self.generation {
+            return Err(RenderTypeError::Stale);
+        }
+        let index = (fields.slot as usize)
+            .checked_sub(BUILTIN_RENDER_TYPE_IDS.len() + custom)
+            .ok_or(RenderTypeError::Unknown)?;
+        self.textured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .made
+            .get(index)
+            .cloned()
+            .ok_or(RenderTypeError::Unknown)
+    }
+
+    /// Validate a [`RenderTypeRef`] against this load and return its resolved descriptor.
+    pub fn render_type_slot(
+        &self,
+        handle: RenderTypeRef,
+    ) -> Result<ResolvedRenderType<'static>, RenderTypeError> {
+        self.render_type_slot_in(registered_render_types(), handle)
+    }
+
+    pub(crate) fn render_type_slot_in<'a>(
+        &self,
+        custom: &'a [RenderSetup],
+        handle: RenderTypeRef,
+    ) -> Result<ResolvedRenderType<'a>, RenderTypeError> {
+        use mod_api::__private::game::Fields;
+        let fields = handle.fields();
+        if fields.generation != self.generation {
+            return Err(RenderTypeError::Stale);
+        }
+        if let Some(builtin) = BuiltinRenderType::from_slot(fields.slot) {
+            return Ok(ResolvedRenderType::Builtin(builtin));
+        }
+        let Some(index) = (fields.slot as usize).checked_sub(BUILTIN_RENDER_TYPE_IDS.len()) else {
+            return Err(RenderTypeError::Unknown);
+        };
+        let setup = custom.get(index).ok_or(RenderTypeError::Unknown)?;
+        let mod_pipeline_slot =
+            if let Some(pipeline_slot) = self.keys.iter().position(|k| k == &setup.pipeline) {
+                if self.built[pipeline_slot].is_none()
+                    || self
+                        .invalid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&pipeline_slot)
+                {
+                    return Err(RenderTypeError::Invalid);
+                }
+                Some(pipeline_slot as u32)
+            } else {
+                None
+            };
+        Ok(ResolvedRenderType::Custom {
+            slot: index as u32,
+            setup,
+            mod_pipeline_slot,
+        })
     }
 }
 
-/// The diagnostics line of a refused texture: its named cause, then what it means.
-pub fn texture_refusal(cause: PipelineTextureError) -> String {
-    format!("{cause:?}: {cause}")
-}
+/// `mymod:core/beam/glow` is `assets/mymod/shaders/core/beam/glow.<ext>`.
+mod pack;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+use pack::lookup_pack_uniform_type_in;
+pub use pack::*;
+use pack::{load_texture, shader_dir, shader_file};
+#[cfg(test)]
+pub(crate) use pack::{pack_defines_of, pack_program_requests_of, pack_runtime_specs_of};
+pub(crate) use pack::{wgpu_compare, wgpu_depth_bias};
 
-    const GLOW: &str = "\
-fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
-    return vec4<f32>(input.color.rgb * (1.0 + sin(frame.time)), input.color.a * input.uv.y);
-}
-";
-
-    fn pipeline(id: &str, fragment: &str) -> RenderPipeline {
-        RenderPipeline::new(
-            Identifier::parse(id).unwrap(),
-            Identifier::parse(fragment).unwrap(),
-            PipelineBlend::Additive,
-            WorldDepth::ThroughWalls,
-        )
-    }
-    fn id(text: &str) -> Identifier {
-        Identifier::parse(text).unwrap()
-    }
-
-    #[test]
-    fn an_optional_pipeline_that_fails_leaves_the_others_drawing_and_refuses_its_own_use() {
-        let registered = [
-            pipeline("example:glow", "example:glow"),
-            pipeline("example:broken", "example:broken").optional(),
-            pipeline("example:missing", "example:nested/missing").optional(),
-            pipeline("example:driver", "example:glow").optional(),
-        ];
-        let read = |file: &str| match file {
-            "assets/example/shaders/pipeline/glow.wgsl" => Ok(GLOW.to_owned()),
-            "assets/example/shaders/pipeline/broken.wgsl" => Ok("fn nothing() {}".to_owned()),
-            "assets/example/shaders/pipeline/nested/missing.wgsl" => Err("not found".to_owned()),
-            other => panic!("read {other}"),
-        };
-        let set = Pipelines::build(&registered, 7, read).unwrap();
-
-        let glow = set.resolve(&id("example:glow")).unwrap();
-        assert_eq!(set.slot(glow), Ok(0));
-        let built = set.built()[0].as_ref().unwrap();
-        assert_eq!(
-            (built.blend, built.depth),
-            (PipelineBlend::Additive, WorldDepth::ThroughWalls)
-        );
-        assert_eq!(
-            set.resolve(&id("example:broken")),
-            Err(RenderPipelineError::Invalid)
-        );
-        assert_eq!(
-            set.resolve(&id("example:missing")),
-            Err(RenderPipelineError::Invalid)
-        );
-        assert_eq!(
-            set.resolve(&id("example:never")),
-            Err(RenderPipelineError::Unknown)
-        );
-
-        // The GPU turns down a pipeline the load built: it is reported once, a handle taken
-        // before is refused, and the rest still draw.
-        let driver = set.resolve(&id("example:driver")).unwrap();
-        assert!(set.invalidate(3));
-        assert!(!set.invalidate(3));
-        assert_eq!(set.slot(driver), Err(RenderPipelineError::Invalid));
-        assert_eq!(
-            set.resolve(&id("example:driver")),
-            Err(RenderPipelineError::Invalid)
-        );
-        assert_eq!(set.slot(glow), Ok(0));
-    }
-
-    #[test]
-    fn a_required_pipeline_that_fails_fails_the_load_by_name() {
-        let registered = [
-            pipeline("example:glow", "example:glow"),
-            pipeline("example:beam", "example:beam"),
-            pipeline("example:extra", "example:extra").optional(),
-        ];
-        let before = Pipelines::build(&registered, 7, |_| Ok(GLOW.to_owned())).unwrap();
-        let handle = before.resolve(&id("example:beam")).unwrap();
-
-        // A pack broke the required beam and the optional extra: the load fails naming the
-        // required one only, so nothing of it is published and the previous load still draws.
-        let error = Pipelines::build(&registered, 8, |file| match file {
-            "assets/example/shaders/pipeline/glow.wgsl" => Ok(GLOW.to_owned()),
-            _ => Ok("garbage".to_owned()),
-        })
-        .unwrap_err();
-        assert!(
-            error.starts_with(
-                "required render pipeline example:beam from mod  refused: assets/example/shaders/pipeline/beam.wgsl:1:1: "
-            ),
-            "{error}"
-        );
-        assert!(!error.contains("example:glow"), "{error}");
-        assert!(!error.contains("example:extra"), "{error}");
-        assert_eq!(before.slot(handle), Ok(1));
-    }
-
-    #[test]
-    fn initial_required_failure_has_a_literal_message() {
-        let registered = [pipeline("example:glow", "example:glow")];
-        let error = Pipelines::build(&registered, 7, |_| Err("not found".to_owned())).unwrap_err();
-        assert_eq!(
-            error,
-            "required render pipeline example:glow from mod  refused: assets/example/shaders/pipeline/glow.wgsl: not found"
-        );
-    }
-
-    #[test]
-    fn a_reload_makes_old_handles_stale_and_can_fix_or_break_a_pipeline() {
-        let registered = [pipeline("example:glow", "example:glow").optional()];
-        let before = Pipelines::build(&registered, 7, |_| Ok(GLOW.to_owned())).unwrap();
-        let handle = before.resolve(&id("example:glow")).unwrap();
-
-        // A pack replaced the file with one that doesn't compile: the pipeline is invalid in
-        // the new load, and the old handle is stale there, not silently redirected.
-        let broken = Pipelines::build(&registered, 8, |_| Ok("garbage".to_owned())).unwrap();
-        assert_eq!(broken.slot(handle), Err(RenderPipelineError::Stale));
-        assert_eq!(
-            broken.resolve(&id("example:glow")),
-            Err(RenderPipelineError::Invalid)
-        );
-
-        let fixed = Pipelines::build(&registered, 9, |_| Ok(GLOW.to_owned())).unwrap();
-        assert_eq!(fixed.slot(handle), Err(RenderPipelineError::Stale));
-        let again = fixed.resolve(&id("example:glow")).unwrap();
-        assert_eq!(fixed.slot(again), Ok(0));
-    }
-
-    /// Sprites are named as the 2D atlas names them; an id naming a file is refused by name,
-    /// and a required pipeline's refusal fails the load with the named cause.
-    #[test]
-    fn a_textured_pipeline_names_its_sprite_and_refuses_a_file_path() {
-        use mod_api::PipelineTexture;
-        let pipeline = |id: &str| {
-            let name = Identifier::parse("test:glow").unwrap();
-            RenderPipeline::new(
-                name.clone(),
-                name,
-                PipelineBlend::Additive,
-                WorldDepth::Tested,
-            )
-            .textured(PipelineTexture::Sprite(Identifier::parse(id).unwrap()))
-        };
-        let shader = |_: &str| Ok(GLOW.to_owned());
-        let built = |id| {
-            Pipelines::build(&[pipeline(id)], 1, shader)
-                .map(|set| set.built()[0].as_ref().unwrap().texture.clone().unwrap())
-        };
-        assert_eq!(
-            built("minecraft:block/stone"),
-            Ok(BuiltTexture::Sprite("block/stone".into()))
-        );
-        assert_eq!(
-            built("powah:block/energy_charge"),
-            Ok(BuiltTexture::Sprite("powah:block/energy_charge".into()))
-        );
-        assert_eq!(
-            load_texture(&PipelineTexture::Sprite(
-                Identifier::parse("test:textures/glow").unwrap()
-            )),
-            Err(PipelineTextureError::NotASpriteKey)
-        );
-        assert_eq!(
-            built("test:effect/glow.png"),
-            Err("required render pipeline test:glow from mod  refused: its texture: NotASpriteKey: the id names a file, not a sprite key".into())
-        );
-    }
-}
+#[cfg(test)]
+mod tests;

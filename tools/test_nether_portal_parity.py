@@ -24,13 +24,12 @@ import json
 import os
 import random
 import struct
-try:
-    from . import block_update_harness as h, lab, test_dispenser_parity as d, test_rust_parity as base
-except ImportError:
-    import block_update_harness as h
-    import lab
-    import test_dispenser_parity as d
-    import test_rust_parity as base
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import block_update_harness as h, lab, test_dispenser_parity as d, test_rust_parity as base
 
 PARITY_RUST_SCOPE = ['crates/sunrise-world/', 'crates/sunrise-core/']
 
@@ -282,7 +281,7 @@ def main():
            '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/sunriselab/parity/VanillaPortalOracle.java')])
     h.run(['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.sunriselab.parity.VanillaPortalOracle',
            str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
-    h.run(['cargo', 'run', '-q', '--release', '-p', 'sunrise-world', '--example', 'world_probe', '--',
+    h.run(['cargo', 'run', '-q', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe', '--',
            'portal_travel_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')], cwd=lab.ROOT)
     native = h.split_cases((work / 'native.txt').read_text(), ())
     rust = h.split_cases((work / 'rust.txt').read_text(), ())

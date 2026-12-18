@@ -127,13 +127,16 @@ pub fn main() {
                 let next = cart_ids.len() as u32 + 1;
                 let id = *cart_ids.entry(a[1].to_owned()).or_insert(next);
                 ctx.carts.retain(|c| c.id != id);
+                let silent = a.get(9) == Some(&"1");
                 let cart = CartSound {
                     id,
                     position: [d(a[2]), d(a[3]), d(a[4])],
                     // Vec3.horizontalDistance.
                     speed: (d(a[5]) * d(a[5]) + d(a[7]) * d(a[7])).sqrt(),
+                    new_behavior: false,
+                    on_rails: false,
+                    silent,
                 };
-                let silent = a.get(9) == Some(&"1");
                 if a[0] == "cartnew"
                     && let Some(old) = bound_entities.remove(a[1])
                 {

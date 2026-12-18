@@ -12,12 +12,11 @@ import random
 import struct
 import subprocess
 
-try:
-    from . import lab, oracle_harness as h, test_rust_parity as base
-except ImportError:
-    import lab
-    import oracle_harness as h
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as h, test_rust_parity as base
 
 
 def fixtures(broad=False):
@@ -74,11 +73,11 @@ def main():
         {'client': jars['server']}, libraries, lock['minecraft']['java_major'])
     h.java_run(build, classes, dependencies, 'VanillaFloatTextOracle', [inputs, build / 'java.txt'], 'java')
     # The release world_probe every other sunrise-world harness builds, so CI reuses it.
-    h.run_logged(['cargo', 'build', '--release', '--locked', '-p', 'sunrise-world',
+    h.run_logged(['cargo', 'build', '--profile', 'fast', '--locked', '-p', 'sunrise-world',
                   '--example', 'world_probe'], build, 'compile-rust')
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
-    binary = Path(metadata['target_directory']) / 'release/examples' / (
+    binary = Path(metadata['target_directory']) / 'fast/examples' / (
         'world_probe.exe' if os.name == 'nt' else 'world_probe')
     h.run_logged([binary, 'float_text_fixture', inputs, build / 'rust.txt'], build, 'rust')
     expected = (build / 'java.txt').read_text(encoding='utf-8').splitlines()

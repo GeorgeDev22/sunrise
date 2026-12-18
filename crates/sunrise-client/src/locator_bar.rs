@@ -5,10 +5,12 @@
 //! that draws a dot per waypoint within 60 degrees of the view, with an
 //! arrow when it is above or below the screen.
 use crate::hud_layout::{Blend, GuiDraw};
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
 use sunrise_assets::animation::{AnimationClip, AnimationMetadata};
 use sunrise_assets::resource_source::ResourceSource;
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::geometry::trig;
+use sunrise_core::mth;
 use sunrise_core::random::java_string_hash;
 use sunrise_protocol::packets::play::{
     TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
@@ -93,7 +95,7 @@ impl SpriteFrames {
     /// None for a still sprite or invalid metadata.
     fn load(root: &ResourceSource, png: &str) -> Option<Self> {
         let text = root.read_to_string(&format!("{png}.mcmeta")).ok()?;
-        let meta: HashMap<String, Box<serde_json::value::RawValue>> =
+        let meta: FxHashMap<String, Box<serde_json::value::RawValue>> = // LOOKUP
             serde_json::from_str(&text).ok()?;
         let animation = AnimationMetadata::from_json(meta.get("animation")?.get()).ok()?;
         // The PNG header: width and height at bytes 16..24 of IHDR.
@@ -128,12 +130,12 @@ impl SpriteFrames {
 /// plus the animations of the bar's own sprites (the arrows blink).
 #[derive(Clone, Debug, Default)]
 pub struct WaypointStyles(
-    HashMap<String, WaypointStyle>,
-    HashMap<String, SpriteFrames>,
+    FxHashMap<String, WaypointStyle>, // LOOKUP
+    FxHashMap<String, SpriteFrames>,  // LOOKUP
 );
 impl WaypointStyles {
     pub fn load(root: &ResourceSource) -> Self {
-        let mut frames = HashMap::new();
+        let mut frames = FxHashMap::default(); // LOOKUP
         let base = "assets/minecraft/textures/gui/sprites/";
         let hud = format!("{base}hud/");
         let dots = root.list(&format!("{hud}locator_bar_dot/"));
@@ -150,7 +152,7 @@ impl WaypointStyles {
                 frames.insert(name.to_owned(), frame);
             }
         }
-        let mut out = HashMap::new();
+        let mut out = FxHashMap::default(); // LOOKUP
         for namespace in root.namespaces("assets") {
             let prefix = format!("assets/{namespace}/waypoint_style/");
             for path in root.list(&prefix) {
@@ -232,6 +234,21 @@ impl ClientWaypoints {
     pub fn has_waypoints(&self) -> bool {
         !self.waypoints.is_empty()
     }
+    /// The tracked waypoints in the order the server sent them, for reads that must not
+    /// change them.
+    pub fn entries(&self) -> &[TrackedWaypoint] {
+        &self.waypoints
+    }
+    /// `ClientWaypointManager.forEachWaypoint`'s read order: with a camera entity, the
+    /// tracked waypoints farthest first by `distanceSquared`, ties in no promised order;
+    /// without one, in no promised order.
+    pub fn for_read(&self, camera_entity_pos: Option<[f64; 3]>) -> Vec<&TrackedWaypoint> {
+        let mut rows: Vec<&TrackedWaypoint> = self.waypoints.iter().collect();
+        if let Some(pos) = camera_entity_pos {
+            rows.sort_by(|a, b| distance_sq(pos, b).total_cmp(&distance_sq(pos, a)));
+        }
+        rows
+    }
     pub fn clear(&mut self) {
         self.waypoints.clear();
     }
@@ -241,8 +258,8 @@ impl ClientWaypoints {
 pub struct View<'a> {
     pub gui_width: i32,
     pub gui_height: i32,
-    /// The camera entity's UUID, its block position and its position.
-    pub camera_uuid: u128,
+    /// The camera entity's UUID, if known, and its current feet position.
+    pub camera_uuid: Option<u128>,
     pub camera_entity_pos: [f64; 3],
     /// `Camera.position()` and `yRot()`, `xRot()`, `getFov()` in degrees.
     pub camera_pos: [f64; 3],
@@ -282,7 +299,7 @@ pub fn set_brightness(color: u32, brightness: f32) -> u32 {
     let saturation = if max != 0 { range / max as f32 } else { 0.0 };
     let argb =
         |r: i32, g: i32, b: i32| u32::from_be_bytes([alpha as u8, r as u8, g as u8, b as u8]);
-    let round = |v: f32| (v * 255.0).round() as i32;
+    let round = |v: f32| sunrise_core::jmath::round_f32(v * 255.0);
     if saturation == 0.0 {
         let v = round(brightness);
         return argb(v, v, v);
@@ -319,18 +336,6 @@ pub fn set_brightness(color: u32, brightness: f32) -> u32 {
     }
 }
 
-/// `Mth.wrapDegrees`.
-fn wrap_degrees(angle: f32) -> f32 {
-    let mut a = angle % 360.0;
-    if a >= 180.0 {
-        a -= 360.0;
-    }
-    if a < -180.0 {
-        a += 360.0;
-    }
-    a
-}
-
 fn centre(v: [i32; 3]) -> [f64; 3] {
     v.map(|c| f64::from(c) + 0.5)
 }
@@ -342,8 +347,10 @@ impl View<'_> {
         if let WaypointId::Uuid(uuid) = w.id
             && let Some((block, eyes)) = (self.entity)(uuid)
         {
-            let manhattan: i32 = (0..3).map(|i| (block[i] - v[i]).abs()).sum();
-            if manhattan <= 3 {
+            // Vec3i.distManhattan uses Java int differences and abs, then a float sum.
+            let [dx, dy, dz] =
+                std::array::from_fn(|i| v[i].wrapping_sub(block[i]).wrapping_abs() as f32);
+            if (dx + dy + dz) as i32 <= 3 {
                 return eyes;
             }
         }
@@ -356,22 +363,22 @@ impl View<'_> {
         // Vec3.rotateClockwise90: (-z, y, x).
         let (x, z) = (-(c[2] - p[2]), c[0] - p[0]);
         let angle = trig::atan2(z, x) as f32 * (180.0 / std::f32::consts::PI);
-        f64::from(wrap_degrees(angle - self.yaw))
+        f64::from(mth::wrap_degrees_f32(angle - self.yaw))
     }
     /// `ChunkPos.getMiddleBlockPosition(y)`'s centre.
     fn chunk_middle(chunk: [i32; 2], y: i32) -> [f64; 3] {
         centre([chunk[0] * 16 + 8, y, chunk[1] * 16 + 8])
     }
-    fn yaw_angle(&self, w: &TrackedWaypoint) -> f64 {
+    fn yaw_angle(&self, w: &TrackedWaypoint, block_pos: Option<[f64; 3]>) -> f64 {
         match w.target {
             WaypointTarget::Empty => f64::NAN,
-            WaypointTarget::Block(v) => self.yaw_to(self.block_position(w, v)),
+            WaypointTarget::Block(v) => self.yaw_to(block_pos.unwrap_or_else(|| centre(v))),
             WaypointTarget::Chunk(c) => {
                 self.yaw_to(Self::chunk_middle(c, self.camera_pos[1] as i32))
             }
-            WaypointTarget::Azimuth(a) => {
-                f64::from(wrap_degrees(a * (180.0 / std::f32::consts::PI) - self.yaw))
-            }
+            WaypointTarget::Azimuth(a) => f64::from(mth::wrap_degrees_f32(
+                a * (180.0 / std::f32::consts::PI) - self.yaw,
+            )),
         }
     }
     /// `GameRenderer.projectSunriseToScreen`.
@@ -384,9 +391,10 @@ impl View<'_> {
         }
         // Math.tan of the float products, in double.
         let rad = std::f32::consts::PI / 180.0;
-        f64::from(self.pitch * rad).tan() / f64::from(self.fov / 2.0 * rad).tan()
+        sunrise_core::jmath::tan(f64::from(self.pitch * rad))
+            / sunrise_core::jmath::tan(f64::from(self.fov / 2.0 * rad))
     }
-    fn pitch_direction(&self, w: &TrackedWaypoint) -> Pitch {
+    fn pitch_direction(&self, w: &TrackedWaypoint, block_pos: Option<[f64; 3]>) -> Pitch {
         let by = |y: f64| {
             if y < -1.0 {
                 Pitch::Down
@@ -400,7 +408,7 @@ impl View<'_> {
             WaypointTarget::Empty => Pitch::None,
             WaypointTarget::Chunk(_) | WaypointTarget::Azimuth(_) => by(self.sunrise()),
             WaypointTarget::Block(v) => {
-                let p = self.block_position(w, v);
+                let p = block_pos.unwrap_or_else(|| centre(v));
                 let c = self.camera_pos;
                 let s = (self.project)([p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
                 let behind = s[2] > 1.0;
@@ -412,22 +420,23 @@ impl View<'_> {
             }
         }
     }
-    /// `distanceSquared` from the camera entity.
-    fn distance_sq(&self, w: &TrackedWaypoint) -> f64 {
-        let e = self.camera_entity_pos;
-        let d = |p: [f64; 3]| (0..3).map(|i| (p[i] - e[i]).powi(2)).sum::<f64>();
-        match w.target {
-            WaypointTarget::Block(v) => d(centre(v)),
-            WaypointTarget::Chunk(c) => d(Self::chunk_middle(c, e[1].floor() as i32)),
-            WaypointTarget::Empty | WaypointTarget::Azimuth(_) => f64::INFINITY,
-        }
+}
+
+/// `distanceSquared` from the camera entity.
+pub fn distance_sq(camera_entity_pos: [f64; 3], w: &TrackedWaypoint) -> f64 {
+    let e = camera_entity_pos;
+    let d = |p: [f64; 3]| (0..3).map(|i| (p[i] - e[i]).powi(2)).sum::<f64>();
+    match w.target {
+        WaypointTarget::Block(v) => d(centre(v)),
+        WaypointTarget::Chunk(c) => d(View::chunk_middle(c, e[1].floor() as i32)),
+        WaypointTarget::Empty | WaypointTarget::Azimuth(_) => f64::INFINITY,
     }
 }
 
 /// `LocatorBar.extractBackground`: the nine-sliced sprite and its rectangle.
 pub fn background(gui_width: i32, gui_height: i32) -> (&'static str, [i32; 4]) {
     (
-        "gui/sprites/hud/locator_bar_background",
+        "hud/locator_bar_background",
         [gui_width / 2 - 91, gui_height - 32 + 3, 182, 5],
     )
 }
@@ -452,21 +461,28 @@ impl ClientWaypoints {
         let mut sorted: Vec<(f64, &TrackedWaypoint)> = self
             .waypoints
             .iter()
-            .map(|w| (view.distance_sq(w), w))
+            .map(|w| (distance_sq(view.camera_entity_pos, w), w))
             .collect();
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut out = Vec::new();
         for (distance_sq, w) in sorted {
-            if w.id == WaypointId::Uuid(view.camera_uuid) {
+            if view
+                .camera_uuid
+                .is_some_and(|uuid| w.id == WaypointId::Uuid(uuid))
+            {
                 continue;
             }
-            let angle = view.yaw_angle(w);
+            let block_pos = match w.target {
+                WaypointTarget::Block(v) => Some(view.block_position(w, v)),
+                _ => None,
+            };
+            let angle = view.yaw_angle(w, block_pos);
             // `!(angle <= -60) && !(angle > 60)`: NaN draws, at the centre.
             if angle <= -60.0 || angle > 60.0 {
                 continue;
             }
             let middle = ((view.gui_width - 9) as f32 / 2.0).ceil() as i32;
-            let style = view.styles.get(&w.style);
+            let style = view.styles.get(w.style.as_str());
             let distance = (distance_sq as f32).sqrt();
             let color = w.color.map_or_else(
                 || {
@@ -488,7 +504,7 @@ impl ClientWaypoints {
                 color,
                 view.tick,
             ));
-            let arrow = match view.pitch_direction(w) {
+            let arrow = match view.pitch_direction(w, block_pos) {
                 Pitch::None => continue,
                 Pitch::Down => (6, "hud/locator_bar_arrow_down"),
                 Pitch::Up => (-6, "hud/locator_bar_arrow_up"),
@@ -552,7 +568,7 @@ mod tests {
         TrackedWaypoint {
             operation,
             id: WaypointId::Uuid(id),
-            style: "minecraft:default".into(),
+            style: sunrise_core::identifier::Identifier::parse("minecraft:default").unwrap(),
             color: None,
             target,
         }
@@ -695,15 +711,16 @@ mod tests {
                     sprites: vec!["hud/locator_bar_dot/default_0".into()],
                 },
             )]
-            .into(),
-            HashMap::new(),
+            .into_iter()
+            .collect(),
+            FxHashMap::default(),
         );
         let project = |p: [f64; 3]| [p[0], p[1], 0.5];
         let entity = |_: u128| None;
         let view = View {
             gui_width: 427,
             gui_height: 240,
-            camera_uuid: 9,
+            camera_uuid: Some(9),
             camera_entity_pos: [0.5, 64.0, 0.5],
             camera_pos: [0.5, 65.62, 0.5],
             yaw: 0.0,
@@ -750,6 +767,54 @@ mod tests {
             panic!();
         };
         assert_eq!(x, 209 + 43);
+    }
+
+    #[test]
+    fn block_waypoint_manhattan_distance_uses_java_wrapping_int_arithmetic() {
+        let styles = WaypointStyles::default();
+        let project = |p: [f64; 3]| [p[0], p[1], 0.5];
+        let eyes = [10.0, 65.62, 20.0];
+        let mut block = [i32::MAX - 2, 0, 0];
+        let make_view = |block: [i32; 3]| {
+            let entity = move |uuid: u128| (uuid == 7).then_some((block, eyes));
+            (entity,)
+        };
+        let waypoint = tracked(
+            waypoint_operation::TRACK,
+            7,
+            WaypointTarget::Block([i32::MIN, 0, 0]),
+        );
+        // Java Vec3i.distManhattan: (int)((float)Math.abs(Integer.MIN_VALUE - (Integer.MAX_VALUE - 2))) == 3 <= 3.
+        let (entity_within,) = make_view(block);
+        let view_within = View {
+            gui_width: 427,
+            gui_height: 240,
+            camera_uuid: Some(1),
+            camera_entity_pos: [0.0, 64.0, 0.0],
+            camera_pos: [0.0, 65.62, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 70.0,
+            project: &project,
+            entity: &entity_within,
+            styles: &styles,
+            tick: 0,
+        };
+        assert_eq!(
+            view_within.block_position(&waypoint, [i32::MIN, 0, 0]),
+            eyes
+        );
+        // One step further wraps to 4 > 3 and falls back to the block centre.
+        block = [i32::MAX - 3, 0, 0];
+        let (entity_far,) = make_view(block);
+        let view_far = View {
+            entity: &entity_far,
+            ..view_within
+        };
+        assert_eq!(
+            view_far.block_position(&waypoint, [i32::MIN, 0, 0]),
+            [f64::from(i32::MIN) + 0.5, 0.5, 0.5]
+        );
     }
 
     #[test]

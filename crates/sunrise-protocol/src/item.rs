@@ -3,14 +3,21 @@
 //! client sends back in container clicks (HashedStack).
 use crate::{
     Result,
-    buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos},
+    buf::{Codec, Reader, pack_block_pos, unpack_block_pos},
 };
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
+use sunrise_core::vanilla_bytes::Writer;
 
+/// `minecraft:data_component_type` registry ids, generated from the jar.
+pub use sunrise_world::component_value::component;
+#[cfg(test)]
+mod component_tests;
 #[doc(hidden)]
+pub mod consume_effects;
 pub mod custom;
 mod hash;
+pub mod persistent;
 mod skip;
 mod trim;
 pub use trim::{TrimHolder, TrimMaterial, TrimPattern};
@@ -48,74 +55,6 @@ impl Drop for Nested {
     fn drop(&mut self) {
         NESTING.with(|n| n.set(n.get() - 1));
     }
-}
-
-/// minecraft:data_component_type registry ids (26.3).
-pub mod component {
-    pub const CUSTOM_DATA: i32 = 0;
-    pub const MAX_STACK_SIZE: i32 = 1;
-    pub const MAX_DAMAGE: i32 = 2;
-    pub const DAMAGE: i32 = 3;
-    pub const UNBREAKABLE: i32 = 4;
-    pub const CUSTOM_NAME: i32 = 6;
-    pub const ITEM_NAME: i32 = 9;
-    pub const ITEM_MODEL: i32 = 10;
-    pub const LORE: i32 = 11;
-    pub const RARITY: i32 = 12;
-    pub const ENCHANTMENTS: i32 = 13;
-    /// `AdventureModePredicate`: the blocks an adventure player may place on.
-    pub const CAN_PLACE_ON: i32 = 14;
-    /// `AdventureModePredicate`: the blocks an adventure player may break.
-    pub const CAN_BREAK: i32 = 15;
-    /// `ItemAttributeModifiers`: a list of entries, each with a display from 1.21.6 on.
-    pub const ATTRIBUTE_MODIFIERS: i32 = 16;
-    pub const CUSTOM_MODEL_DATA: i32 = 17;
-    pub const TOOLTIP_DISPLAY: i32 = 18;
-    pub const REPAIR_COST: i32 = 19;
-    pub const CREATIVE_SLOT_LOCK: i32 = 20;
-    pub const ENCHANTMENT_GLINT_OVERRIDE: i32 = 21;
-    /// `Consumable.STREAM_CODEC`: consumeSeconds first.
-    pub const CONSUMABLE: i32 = 24;
-    /// `AttackRange`: six floats, in the record's field order.
-    pub const ATTACK_RANGE: i32 = 30;
-    pub const EQUIPPABLE: i32 = 32;
-    pub const GLIDER: i32 = 34;
-    /// `DeathProtection`: the `death_effects` a stack runs when it saves its holder.
-    pub const DEATH_PROTECTION: i32 = 36;
-    pub const BLOCKS_ATTACKS: i32 = 37;
-    pub const KINETIC_WEAPON: i32 = 39;
-    pub const STORED_ENCHANTMENTS: i32 = 45;
-    pub const PROFILE: i32 = 72;
-    pub const BANNER_PATTERNS: i32 = 74;
-    pub const BASE_COLOR: i32 = 75;
-    pub const DYED_COLOR: i32 = 47;
-    pub const MAP_ID: i32 = 48;
-    pub const MAP_POST_PROCESSING: i32 = 50;
-    pub const CHARGED_PROJECTILES: i32 = 51;
-    pub const BUNDLE_CONTENTS: i32 = 52;
-    pub const POTION_CONTENTS: i32 = 53;
-    pub const SUSPICIOUS_STEW_EFFECTS: i32 = 55;
-    pub const WRITABLE_BOOK_CONTENT: i32 = 56;
-    pub const WRITTEN_BOOK_CONTENT: i32 = 57;
-    pub const TRIM: i32 = 58;
-    pub const INSTRUMENT: i32 = 63;
-    pub const PROVIDES_TRIM_MATERIAL: i32 = 64;
-    pub const PROVIDES_BANNER_PATTERNS: i32 = 67;
-    pub const LODESTONE_TRACKER: i32 = 69;
-    pub const FIREWORK_EXPLOSION: i32 = 70;
-    pub const FIREWORKS: i32 = 71;
-    pub const BLOCK_ENTITY_DATA: i32 = 62;
-    pub const OMINOUS_BOTTLE_AMPLIFIER: i32 = 65;
-    pub const USE_REMAINDER: i32 = 25;
-    pub const POT_DECORATIONS: i32 = 76;
-    /// `Tool`: rules, default mining speed, wear per block, creative breaking.
-    pub const TOOL: i32 = 28;
-    pub const CONTAINER: i32 = 77;
-    pub const SULFUR_CUBE_CONTENT: i32 = 80;
-    pub const PAINTING_VARIANT: i32 = 109;
-    /// `SignText.STREAM_CODEC`: a sign item's text, front and back.
-    pub const SIGN_TEXT_FRONT: i32 = 118;
-    pub const SIGN_TEXT_BACK: i32 = 119;
 }
 
 /// `EquipmentSlotGroup`'s serialized names by network id (`EquipmentSlotGroup.BY_ID`): the slot
@@ -330,6 +269,30 @@ impl SkinPatch {
 impl Component {
     pub(crate) fn read(kind: i32, r: &mut Reader) -> Result<Self> {
         use component::*;
+        match kind {
+            CHARGED_PROJECTILES | BUNDLE_CONTENTS => {
+                // Each template needs bytes; the codec has no item-count cap.
+                let n = r.count(r.remaining())?;
+                let mut stacks = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    stacks.push(Template::read(r)?);
+                }
+                Ok(Self::Stacks(stacks))
+            }
+            CAN_PLACE_ON | CAN_BREAK | USE_REMAINDER | SULFUR_CUBE_CONTENT | POT_DECORATIONS
+            | CONTAINER => Self::read_raw(kind, r),
+            _ => Self::read_flat(kind, r),
+        }
+    }
+    fn read_raw(kind: i32, r: &mut Reader) -> Result<Self> {
+        let start = r.position();
+        skip::component(kind, r)?;
+        Ok(Self::Raw(r.since(start).to_vec()))
+    }
+    // Keep the large typed decoder's locals off every recursive template/predicate frame.
+    #[inline(never)]
+    fn read_flat(kind: i32, r: &mut Reader) -> Result<Self> {
+        use component::*;
         Ok(match kind {
             MAX_STACK_SIZE
             | MAX_DAMAGE
@@ -366,22 +329,17 @@ impl Component {
                     resolved: r.bool()?,
                 })
             }
-            CHARGED_PROJECTILES | BUNDLE_CONTENTS => {
-                let n = r.count(1024)?;
-                Self::Stacks((0..n).map(|_| Template::read(r)).collect::<Result<_>>()?)
-            }
             DYED_COLOR => Self::Int(r.i32()?),
             UNBREAKABLE | CREATIVE_SLOT_LOCK => Self::Unit,
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
             CUSTOM_DATA => Self::Nbt(r.nbt()?),
-            ITEM_MODEL => Self::Ident(r.string(32767)?),
+            // A tooltip style names the `tooltip/<path>_background` and `_frame` sprites.
+            ITEM_MODEL | TOOLTIP_STYLE => Self::Ident(r.string(32767)?),
             LORE => {
                 let n = r.count(256)?;
                 Self::Lore((0..n).map(|_| r.nbt()).collect::<Result<_>>()?)
             }
-            // SuspiciousStewEffects.Entry.STREAM_CODEC: MobEffect.STREAM_CODEC
-            // (the registry id), then the duration, both varints.
             SUSPICIOUS_STEW_EFFECTS => {
                 let n = r.count(r.remaining())?;
                 Self::StewEffects(
@@ -414,6 +372,7 @@ impl Component {
                     rest,
                 }
             }
+            // In the record's field order.
             ATTACK_RANGE => {
                 let mut values = [0.0f32; 6];
                 for v in &mut values {
@@ -437,9 +396,7 @@ impl Component {
                     }
                     Ok(out)
                 }
-                // Either<GameProfile, Partial>: the partial form carries
-                // optional fields, the resolved one a UUID, a name and the
-                // properties.
+                // 0 is the partial profile, anything else the resolved one.
                 let (name, id, properties) = if r.u8()? == 0 {
                     let name = if r.bool()? { Some(r.string(64)?) } else { None };
                     let id = if r.bool()? { Some(r.uuid()?) } else { None };
@@ -449,7 +406,6 @@ impl Component {
                     let name = Some(r.string(64)?);
                     (name, id, properties(r)?)
                 };
-                // PlayerSkin.Patch: three texture ids and the model type.
                 Self::Profile(Profile {
                     name,
                     id,
@@ -514,8 +470,7 @@ impl Component {
                     (material, pattern) => Self::TrimDirect { material, pattern },
                 }
             }
-            // InstrumentComponent.STREAM_CODEC: a holder, a reference's id plus one.
-            // A direct instrument has no registry name: read past.
+            // A direct instrument has no registry name, so it stays raw.
             INSTRUMENT => {
                 let start = r.position();
                 skip::component(INSTRUMENT, r)?;
@@ -526,8 +481,7 @@ impl Component {
                     _ => Self::Raw(bytes.to_vec()),
                 }
             }
-            // Holder<PaintingVariant>: a reference's id plus one, or 0 and
-            // the variant itself (no registry name: read past).
+            // A direct variant has no registry name, so it stays raw.
             PAINTING_VARIANT => {
                 let start = r.position();
                 skip::component(PAINTING_VARIANT, r)?;
@@ -538,10 +492,7 @@ impl Component {
                     _ => Self::Raw(bytes.to_vec()),
                 }
             }
-            // DyeColor.STREAM_CODEC: its id.
             BASE_COLOR => Self::Int(r.varint()?),
-            // BannerPatternLayers.STREAM_CODEC: a list of a pattern holder (a
-            // reference's id plus one, or 0 and the pattern itself) and a dye.
             BANNER_PATTERNS => {
                 let start = r.position();
                 skip::component(BANNER_PATTERNS, r)?;
@@ -552,11 +503,7 @@ impl Component {
                 }
             }
             other if custom::contains(other) => Self::Nbt(r.nbt()?),
-            other => {
-                let start = r.position();
-                skip::component(other, r)?;
-                Self::Raw(r.since(start).to_vec())
-            }
+            other => Self::read_raw(other, r)?,
         })
     }
     /// The layers of encoded `BannerPatternLayers` whose patterns are all
@@ -782,23 +729,66 @@ impl WirePatch {
     /// The components and removals a patch in this form holds, read as
     /// [`DelimitedSlot`] does.
     pub fn decode(patch: &[u8]) -> Result<(Vec<(i32, Component)>, Vec<i32>)> {
-        let mut r = Reader::new(patch);
+        Self::decode_reader(Reader::new(patch))
+    }
+
+    pub fn decode_reader(r: Reader<'_>) -> Result<(Vec<(i32, Component)>, Vec<i32>)> {
+        Self::select(r, |_| true)
+    }
+
+    /// Read selected components of a patch whose values were already framed.
+    pub fn select(
+        mut r: Reader<'_>,
+        include: impl Fn(i32) -> bool,
+    ) -> Result<(Vec<(i32, Component)>, Vec<i32>)> {
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;
         let mut added = Vec::with_capacity(positive.min(64));
         for _ in 0..positive {
             let kind = r.varint()?;
             let len = r.count(r.remaining())?;
-            let (component, _) = read_added(kind, &mut Reader::new(r.bytes(len)?))?;
+            let mut value = r.subreader(len)?;
+            if !include(kind) {
+                continue;
+            }
+            let (component, _) = read_added(kind, &mut value)?;
+            if value.remaining() != 0 {
+                return Err(crate::Error::new("trailing retained component data"));
+            }
             added.push((kind, component));
         }
-        Ok((added, read_removed(&mut r, negative)?))
+        let removed = read_removed(&mut r, negative)?;
+        if r.remaining() != 0 {
+            return Err(crate::Error::new("trailing retained patch data"));
+        }
+        Ok((added, removed))
     }
 }
 impl PartialEq for WirePatch {
     fn eq(&self, _: &Self) -> bool {
         true
     }
+}
+
+// The stream reads every set before every removal, into one map. Walking the
+// retained wire groups must give the same last-entry result.
+fn effective_wire_patch<'a>(
+    sets: &'a [(i32, Component)],
+    removals: &[i32],
+) -> (impl Iterator<Item = &'a (i32, Component)>, Vec<i32>) {
+    let mut seen = std::collections::HashSet::with_capacity(sets.len() + removals.len());
+    let mut removed: Vec<_> = removals
+        .iter()
+        .rev()
+        .copied()
+        .filter(|kind| seen.insert(*kind))
+        .collect();
+    removed.reverse();
+    let sets = sets
+        .iter()
+        .rev()
+        .filter(move |(kind, _)| seen.insert(*kind));
+    (sets, removed)
 }
 
 /// A non-empty item stack.
@@ -882,7 +872,7 @@ fn read_stack(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
         let kind = r.varint()?;
         let (component, value) = if delimited {
             let len = r.count(r.remaining())?;
-            let mut component_reader = Reader::new(r.bytes(len)?);
+            let mut component_reader = r.subreader(len)?;
             let read = read_added(kind, &mut component_reader)?;
             if custom::contains(kind) && component_reader.remaining() != 0 {
                 return Err(crate::Error::new("trailing custom component data"));
@@ -952,6 +942,11 @@ impl Codec<Stack> for Template {
     fn read(r: &mut Reader) -> Result<Stack> {
         let item = r.varint()?;
         let count = r.varint()?;
+        if item <= 0 || count == 0 {
+            return Err(crate::Error::new(
+                "item template must have a non-air item and nonzero count",
+            ));
+        }
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;
         let mut added = Vec::with_capacity(positive.min(64));
@@ -985,10 +980,25 @@ pub struct Hashed {
     pub added: Vec<(i32, i32)>,
     pub removed: Vec<i32>,
 }
+/// The wire patch or a component's persistent hash could not be produced.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StackHashError {
+    Wire(crate::Error),
+    Component(i32),
+}
+impl std::fmt::Display for StackHashError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wire(error) => write!(f, "invalid retained item patch: {error}"),
+            Self::Component(id) => write!(f, "cannot hash component {id}"),
+        }
+    }
+}
+impl std::error::Error for StackHashError {}
 impl Hashed {
-    /// The stack hashed without registry names: only components that hold no
-    /// registry id get a hash (see [`Hashed::create`]).
-    pub fn of(stack: &Stack) -> Self {
+    /// Hash a stack with only components that don't require registry names.
+    pub fn of(stack: &Stack) -> std::result::Result<Self, StackHashError> {
         Self::create(stack, &NoNames)
     }
 }
@@ -1000,12 +1010,26 @@ impl Codec<Option<Hashed>> for HashedSlot {
         }
         let item = r.varint()?;
         let count = r.varint()?;
+        // HashedPatchMap.STREAM_CODEC reads a map (last value wins) and a set.
         let n = r.count(256)?;
-        let added = (0..n)
-            .map(|_| Ok((r.varint()?, r.i32()?)))
-            .collect::<Result<_>>()?;
+        let mut added = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = r.varint()?;
+            let hash = r.i32()?;
+            if let Some((_, previous)) = added.iter_mut().find(|(key, _)| *key == id) {
+                *previous = hash;
+            } else {
+                added.push((id, hash));
+            }
+        }
         let n = r.count(256)?;
-        let removed = (0..n).map(|_| r.varint()).collect::<Result<_>>()?;
+        let mut removed = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = r.varint()?;
+            if !removed.contains(&id) {
+                removed.push(id);
+            }
+        }
         Ok(Some(Hashed {
             item,
             count,
@@ -1267,6 +1291,50 @@ impl crate::retained::OwnedHeap for HashedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashed_slot_decodes_a_map_and_a_set() {
+        let packet = [
+            1, 20, 4, 3, // present, item id, count, three added entries
+            5, 0, 0, 0, 17, // 5 -> 17 (overwritten)
+            6, 0, 0, 0, 99, // 6 -> 99
+            5, 255, 255, 255, 255, // 5 -> -1
+            3, 9, 10, 9, // three removal entries, two unique
+        ];
+        let mut reader = Reader::new(&packet);
+        assert_eq!(
+            HashedSlot::read(&mut reader).unwrap(),
+            Some(Hashed {
+                item: 20,
+                count: 4,
+                added: vec![(5, -1), (6, 99)],
+                removed: vec![9, 10],
+            })
+        );
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn hashed_slot_rejects_over_limit_wire_counts_even_with_duplicate_keys() {
+        let mut added = Writer::new();
+        added.bytes(&[1, 20, 4]); // present, item, count
+        added.varint(257);
+        for _ in 0..257 {
+            added.varint(5);
+            added.i32(17);
+        }
+        added.varint(0);
+        assert!(HashedSlot::read(&mut Reader::new(&added.data)).is_err());
+
+        let mut removed = Writer::new();
+        removed.bytes(&[1, 20, 4]);
+        removed.varint(0);
+        removed.varint(257);
+        for _ in 0..257 {
+            removed.varint(9);
+        }
+        assert!(HashedSlot::read(&mut Reader::new(&removed.data)).is_err());
+    }
     use crate::text::literal;
 
     fn round<T: PartialEq + std::fmt::Debug, C: Codec<T>>(v: T) {
@@ -1448,7 +1516,12 @@ mod tests {
         round::<Option<Stack>, Slot>(Some(quill));
         assert_eq!(sword.damage(), 17);
         round::<Option<Stack>, Slot>(Some(sword.clone()));
-        round::<Option<Hashed>, HashedSlot>(Some(Hashed::of(&sword)));
+        let names = persistent::NameLookup::new(&|registry, id| match (registry, id) {
+            ("minecraft:enchantment", 5) => Some("minecraft:sharpness".into()),
+            ("minecraft:enchantment", 12) => Some("minecraft:looting".into()),
+            _ => None,
+        });
+        round::<Option<Hashed>, HashedSlot>(Some(Hashed::create(&sword, &names).unwrap()));
         round::<Option<Hashed>, HashedSlot>(None);
     }
 
@@ -1716,7 +1789,10 @@ mod tests {
             let mut can_break = vec![1, 1];
             can_break.extend_from_slice(&v.data);
             can_break.extend([0, 0, 0, 0]);
-            for (kind, bytes) in [(39, kinetic), (component::CAN_BREAK, can_break)] {
+            for (kind, bytes) in [
+                (component::KINETIC_WEAPON, kinetic),
+                (component::CAN_BREAK, can_break),
+            ] {
                 let read = slot(kind, &bytes);
                 if valid {
                     assert!(

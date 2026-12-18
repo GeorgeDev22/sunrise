@@ -42,11 +42,7 @@ mod tests {
         tags.insert("fixture:empty".to_owned(), vec![]);
         TestReader {
             registries: Default::default(),
-            tags: tags
-                .into_iter()
-                .map(|(k, v)| (k, Arc::from(v)))
-                .collect::<Vec<_>>()
-                .into(),
+            tags: Some(tags.into_iter().map(|(k, v)| (k, Arc::from(v))).collect()),
         }
     }
     fn parse(s: &str) -> Option<FluidIngredient> {
@@ -226,59 +222,230 @@ mod tests {
     /// share its code without touching its answers.
     #[test]
     fn item_ingredients_still_parse_the_same() {
-        let items = ();
-        // Supply the resolved ids fixture, not a second JSON/NBT converter.
-        let parse = |v: &serde_json::Value, _items: &()| {
+        // Supply the resolved ids independently of the JSON. This fixture
+        // checks that the shared walk passes the original occurrence through.
+        let parse = |v: &serde_json::Value, answered: Option<&serde_json::Value>| {
             crate::__private::ingredient_parser::WalkedIngredient::walk(
                 v,
                 &HashMap::new(),
                 &|_| None,
-                &crate::__private::ingredient_parser::resolved_items,
-                &|data| {
-                    let ids = data.get("sunrise:resolved_items")?.as_array()?;
-                    let ids = ids
-                        .iter()
-                        .map(|v| sunrise_core::nbt::Tag::String(v.as_str().unwrap().into()))
-                        .collect();
-                    Some(sunrise_core::nbt::Compound::from([(
-                        "sunrise:resolved_items".into(),
-                        sunrise_core::nbt::Tag::List(ids),
-                    )]))
+                &|occurrence, kind| {
+                    (kind == "mymod:aspect" && std::ptr::eq(occurrence, answered?)).then(|| {
+                        (
+                            vec!["minecraft:oak_planks".into(), "minecraft:stone".into()],
+                            (),
+                        )
+                    })
                 },
+                &|_| None,
             )
         };
         let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        let stone = parse(&json(r#""minecraft:stone""#), &items).unwrap();
+        let stone = parse(&json(r#""minecraft:stone""#), None).unwrap();
         assert_eq!(stone.order, ["minecraft:stone"]);
         let union = parse(
             &json(r#"{"type":"neoforge:compound","children":["minecraft:oak_planks","minecraft:stone"]}"#),
-            &items,
+            None,
         )
         .unwrap();
         assert_eq!(union.order, ["minecraft:oak_planks", "minecraft:stone"]);
-        assert!(parse(&json(r#"{"type":"mymod:aspect"}"#), &items).is_none());
-        // A mod's kind nested in a shape brings the list its hook left at
-        // load into the shape's ids, as on main before the shared walk.
-        let aspect = r#"{"type":"mymod:aspect","sunrise:resolved_items":["minecraft:oak_planks","minecraft:stone"]}"#;
-        let union = parse(
-            &json(&format!(
-                r#"{{"type":"neoforge:compound","children":[{aspect},"minecraft:dirt"]}}"#
-            )),
-            &items,
-        )
-        .unwrap();
+        let aspect = r#"{"type":"mymod:aspect"}"#;
+        assert!(parse(&json(aspect), None).is_none());
+        // A mod's kind nested in a shape brings its own answer into the shape's ids.
+        let compound = json(&format!(
+            r#"{{"type":"neoforge:compound","children":[{aspect},"minecraft:dirt"]}}"#
+        ));
+        let union = parse(&compound, Some(&compound["children"][0])).unwrap();
         assert_eq!(
             union.order,
             ["minecraft:oak_planks", "minecraft:stone", "minecraft:dirt"]
         );
-        let both = parse(
-            &json(&format!(
-                r#"{{"type":"neoforge:intersection","children":[{aspect},["minecraft:stone","minecraft:dirt"]]}}"#
-            )),
-            &items,
+        let intersection = json(&format!(
+            r#"{{"type":"neoforge:intersection","children":[{aspect},["minecraft:stone","minecraft:dirt"]]}}"#
+        ));
+        let both = parse(&intersection, Some(&intersection["children"][0])).unwrap();
+        assert_eq!(both.order, ["minecraft:stone"]);
+        assert!(parse(&json(r#"{"type":"minecraft:future_shape"}"#), None).is_none());
+    }
+
+    /// Runtime `SizedFluidIngredient` parsing shares the shape walk and keeps existing-empty tags as empty ingredients.
+    #[test]
+    fn runtime_sized_fluid_ingredient_parses_live_tags_and_empty_tags() {
+        let reader = load();
+        let tags = reader.tags.unwrap();
+        let parse = |json: &str| {
+            crate::__private::parse_runtime_fluid_ingredient(
+                json,
+                &|tag| {
+                    tags.iter()
+                        .find(|(name, _)| name == tag)
+                        .map(|(_, members)| members.to_vec())
+                },
+                &mod_vocab::__private::fluid_key,
+            )
+        };
+        let combined =
+            parse(r##"{"ingredient":["#minecraft:water","minecraft:lava"],"amount":1000}"##)
+                .unwrap()
+                .unwrap();
+        assert!(combined.test(&stack("minecraft:water", 1000)));
+        assert!(combined.test(&stack("minecraft:lava", 1000)));
+        assert!(!combined.test(&stack("minecraft:water", 999)));
+        assert!(!combined.test(&stack("minecraft:milk", 1000)));
+        // Unknown fluid id, unsupported `neoforge:components`, and non-positive/overflow amounts -> Ok(None); invalid JSON -> Err(InvalidJson).
+        assert!(
+            parse(r#"{"ingredient":"minecraft:no_such_fluid","amount":1000}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"ingredient":{"type":"neoforge:components","fluids":"minecraft:water","components":{}},"amount":1000}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"ingredient":"minecraft:water","amount":0}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"ingredient":"minecraft:water","amount":4294967296}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            parse("not json").unwrap_err(),
+            crate::RecipeJsonError::InvalidJson
+        );
+        // Existing-empty tag parses to an empty ingredient; missing tag and direct `[]` give `Ok(None)`.
+        let emptied = parse(r##"{"ingredient":"#fixture:empty","amount":1000}"##)
+            .unwrap()
+            .unwrap();
+        assert!(emptied.ingredient.fluids().is_empty());
+        assert!(!emptied.test(&stack("minecraft:water", 1000)));
+        assert!(
+            parse(r##"{"ingredient":"#fixture:missing","amount":1000}"##)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"ingredient":[],"amount":1000}"#)
+                .unwrap()
+                .is_none()
+        );
+        // `minecraft:empty` sentinel resolves as a registered fluid; default bucket amount and nested standard shapes work identically.
+        let sentinel = parse(r#"{"ingredient":"minecraft:empty","amount":1}"#)
+            .unwrap()
+            .unwrap();
+        assert!(sentinel.test(&stack("minecraft:empty", 1)));
+        let diff = parse(
+            r##"{"ingredient":{"type":"neoforge:difference","base":"#water","subtracted":"flowing_water"}}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(diff.amount, 1000);
+        assert!(diff.test(&stack("minecraft:water", 1000)));
+        assert!(!diff.test(&stack("minecraft:flowing_water", 1000)));
+    }
+
+    #[test]
+    fn neoforge_type_typed_fluid_intersection_parses_at_load_and_runtime() {
+        let reader = load();
+        let load_json = serde_json::json!({
+            "ingredient": {
+                "neoforge:type": "neoforge:intersection",
+                "children": ["#minecraft:water", ["minecraft:water", "minecraft:lava"]],
+            },
+            "amount": 1000,
+        });
+        let loaded = SizedFluidIngredient::from_json(
+            &load_json,
+            &OwningLoad::new(DataLoadOrigin::ServerDataLoad, &reader),
         )
         .unwrap();
-        assert_eq!(both.order, ["minecraft:stone"]);
-        assert!(parse(&json(r#"{"type":"minecraft:future_shape"}"#), &items).is_none());
+        assert!(loaded.test(&stack("minecraft:water", 1000)));
+        assert!(!loaded.test(&stack("minecraft:lava", 1000)));
+        assert!(!loaded.test(&stack("minecraft:water", 999)));
+
+        let tags = reader.tags.as_ref().unwrap();
+        let parse_runtime = |json: &str| {
+            crate::__private::parse_runtime_fluid_ingredient(
+                json,
+                &|tag| {
+                    tags.iter()
+                        .find(|(name, _)| name == tag)
+                        .map(|(_, members)| members.to_vec())
+                },
+                &mod_vocab::__private::fluid_key,
+            )
+        };
+        let runtime = parse_runtime(
+            r##"{"ingredient":{"neoforge:type":"neoforge:intersection","children":["#minecraft:water",["minecraft:water","minecraft:lava"]]},"amount":1000}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(runtime.test(&stack("minecraft:water", 1000)));
+        assert!(!runtime.test(&stack("minecraft:lava", 1000)));
+        assert!(!runtime.test(&stack("minecraft:water", 999)));
+
+        let guide_loaded = SizedFluidIngredient::from_json(
+            &serde_json::json!({
+                "ingredient": {
+                    "neoforge:fluid_ingredient_type": "neoforge:intersection",
+                    "children": ["#minecraft:water", ["minecraft:water", "minecraft:lava"]],
+                },
+                "amount": 1000,
+            }),
+            &OwningLoad::new(DataLoadOrigin::ServerDataLoad, &reader),
+        )
+        .unwrap();
+        assert!(guide_loaded.test(&stack("minecraft:water", 1000)));
+        assert!(!guide_loaded.test(&stack("minecraft:lava", 1000)));
+        let guide_runtime = parse_runtime(
+            r##"{"ingredient":{"neoforge:fluid_ingredient_type":"neoforge:intersection","children":["#minecraft:water",["minecraft:water","minecraft:lava"]]},"amount":1000}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(guide_runtime.test(&stack("minecraft:water", 1000)));
+        assert!(!guide_runtime.test(&stack("minecraft:lava", 1000)));
+
+        // Item ingredients keep reading only `neoforge:ingredient_type` then `type`.
+        for key in ["neoforge:type", "neoforge:fluid_ingredient_type"] {
+            let item = crate::__private::ingredient_parser::WalkedIngredient::<()>::walk(
+                &serde_json::json!({key: "neoforge:compound", "children": ["minecraft:water"]}),
+                &HashMap::new(),
+                &|_| None,
+                &|_, _| None,
+                &|_| None,
+            );
+            assert!(item.is_none());
+        }
+    }
+
+    #[test]
+    fn partial_and_fake_hosts_decline_recipe_fluid_ingredient_without_panicking() {
+        struct BareHost;
+        impl crate::Host for BareHost {}
+        crate::impl_host_areas!(BareHost);
+
+        let fake = crate::testing::FakeHost::new();
+        for host in [&BareHost as &dyn crate::Host, &fake as &dyn crate::Host] {
+            assert!(
+                host.recipe_fluid_ingredient(r#"{"ingredient":"minecraft:water","amount":1000}"#)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                host.recipe_fluid_ingredient(
+                    r##"{"ingredient":"#minecraft:water","amount":1000}"##
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(
+                host.recipe_fluid_ingredient("not json").unwrap_err(),
+                crate::RecipeJsonError::InvalidJson
+            );
+        }
     }
 }

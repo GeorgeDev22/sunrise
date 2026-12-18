@@ -2,7 +2,11 @@
 //! flattened to display strings, with `translate` keys resolved through a
 //! language table (en_us.json) and Java `String.format` style arguments.
 use std::collections::HashMap;
-use sunrise_core::nbt::{JavaString, Tag};
+use sunrise_core::{
+    java_number::{double_to_string, float_to_string},
+    java_string::{TemplatePart, decompose_template},
+    nbt::{JavaString, Tag},
+};
 
 /// A language table: translation key -> pattern.
 pub type Language = HashMap<String, String>;
@@ -42,11 +46,20 @@ pub fn push_capped(out: &mut String, s: &str) {
 
 /// Flatten a component to text, at most [`MAX_TEXT`] bytes of it.
 pub fn plain(tag: &Tag, lang: &Language) -> String {
+    plain_with(tag, |key| lang.get(key).map(String::as_str))
+}
+/// Flatten a component to text, resolving translation and keybind keys through `lookup`.
+pub fn plain_with<'a>(tag: &Tag, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
     let mut out = String::new();
-    append(tag, lang, &mut out, 0);
+    append(tag, &lookup, &mut out, 0);
     out
 }
-fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
+fn append<'a, F: Fn(&str) -> Option<&'a str>>(
+    tag: &Tag,
+    lookup: &F,
+    out: &mut String,
+    depth: usize,
+) {
     if depth > 32 || out.len() >= MAX_TEXT {
         return;
     }
@@ -56,12 +69,12 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
         Tag::Short(v) => push_capped(out, &v.to_string()),
         Tag::Int(v) => push_capped(out, &v.to_string()),
         Tag::Long(v) => push_capped(out, &v.to_string()),
-        Tag::Float(v) => push_capped(out, &f32::from_bits(*v).to_string()),
-        Tag::Double(v) => push_capped(out, &f64::from_bits(*v).to_string()),
+        Tag::Float(v) => push_capped(out, &float_to_string(f32::from_bits(*v))),
+        Tag::Double(v) => push_capped(out, &double_to_string(f64::from_bits(*v))),
         // A list is its first element with the rest appended as siblings.
         Tag::List(items) => {
             for item in items {
-                append(item, lang, out, depth + 1);
+                append(item, lookup, out, depth + 1);
             }
         }
         Tag::Compound(_) => {
@@ -70,27 +83,26 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
             } else if let Some(value) = get(tag, "") {
                 // NbtOps' wrapper for a bare value in a mixed list (a
                 // translation's number and string arguments).
-                append(value, lang, out, depth + 1);
+                append(value, lookup, out, depth + 1);
             } else if let Some(key) = get(tag, "translate").and_then(string) {
                 let args: Vec<String> = match get(tag, "with") {
                     Some(Tag::List(args)) => args
                         .iter()
                         .map(|a| {
                             let mut s = String::new();
-                            append(a, lang, &mut s, depth + 1);
+                            append(a, lookup, &mut s, depth + 1);
                             s
                         })
                         .collect(),
                     _ => Vec::new(),
                 };
-                let pattern = lang
-                    .get(&key)
-                    .cloned()
+                let pattern = lookup(&key)
+                    .map(str::to_owned)
                     .or_else(|| get(tag, "fallback").and_then(string))
                     .unwrap_or_else(|| key.clone());
                 push_capped(out, &format_java(&pattern, &args));
             } else if let Some(key) = get(tag, "keybind").and_then(string) {
-                push_capped(out, lang.get(&key).map_or(key.as_str(), String::as_str));
+                push_capped(out, lookup(&key).unwrap_or(key.as_str()));
             } else if let Some(selector) = get(tag, "selector").and_then(string) {
                 push_capped(out, &selector);
             } else if let Some(score) = get(tag, "score")
@@ -100,7 +112,7 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
             }
             if let Some(Tag::List(extra)) = get(tag, "extra") {
                 for e in extra {
-                    append(e, lang, out, depth + 1);
+                    append(e, lookup, out, depth + 1);
                 }
             }
         }
@@ -108,46 +120,21 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
     }
 }
 
-/// TranslatableContents.decomposeTemplate: `%s`, `%n$s` and `%%`, at most [`MAX_TEXT`] bytes.
+/// TranslatableContents.decompose: `%s`, `%n$s` and `%%` over `args`, a malformed template verbatim, at most [`MAX_TEXT`] bytes.
 pub fn format_java(pattern: &str, args: &[String]) -> String {
     let mut out = String::new();
-    let mut next = 0usize;
-    let mut chars = pattern.char_indices().peekable();
-    while let Some((_, c)) = chars.next() {
+    let Ok(parts) = decompose_template(pattern, args.len()) else {
+        push_capped(&mut out, pattern);
+        return out;
+    };
+    for part in parts {
         if out.len() >= MAX_TEXT {
             break;
         }
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let mut digits = String::new();
-        while let Some(&(_, d)) = chars.peek() {
-            if d.is_ascii_digit() {
-                digits.push(d);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        match chars.next() {
-            Some((_, '%')) if digits.is_empty() => out.push('%'),
-            Some((_, '$')) if !digits.is_empty() => {
-                if chars.next().map(|(_, c)| c) == Some('s') {
-                    let i = digits.parse::<usize>().unwrap_or(1).saturating_sub(1);
-                    push_capped(&mut out, args.get(i).map_or("", String::as_str));
-                }
-            }
-            Some((_, 's')) if digits.is_empty() => {
-                push_capped(&mut out, args.get(next).map_or("", String::as_str));
-                next += 1;
-            }
-            Some((_, other)) => {
-                out.push('%');
-                push_capped(&mut out, &digits);
-                out.push(other);
-            }
-            None => out.push('%'),
+        match part {
+            TemplatePart::Literal(text) => push_capped(&mut out, text),
+            TemplatePart::Percent => push_capped(&mut out, "%"),
+            TemplatePart::Argument(index) => push_capped(&mut out, &args[index]),
         }
     }
     out
@@ -210,6 +197,15 @@ mod tests {
         assert_eq!(format_java("<%s> %s", &args), "<Steve> hi");
         assert_eq!(format_java("%2$s by %1$s", &args), "hi by Steve");
         assert_eq!(format_java("100%% sure", &[]), "100% sure");
+        assert_eq!(format_java("50% off %s", &args), "50% off %s");
+        assert_eq!(format_java("%s %s %s", &args), "%s %s %s");
+    }
+
+    #[test]
+    fn numbers_print_like_java() {
+        let lang = Language::new();
+        assert_eq!(plain(&Tag::Float(1.0f32.to_bits()), &lang), "1.0");
+        assert_eq!(plain(&Tag::Double(1e7f64.to_bits()), &lang), "1.0E7");
     }
 
     #[test]

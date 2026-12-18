@@ -1,6 +1,7 @@
 //! Bounded configuration-only metadata negotiation. Application bodies never use this codec.
-use crate::buf::{Codec, Ident, Reader, Writer};
+use crate::buf::{Codec, Ident, Reader};
 use std::collections::BTreeMap;
+use sunrise_core::vanilla_bytes::Writer;
 
 /// Global raw transport revision, independent of application declaration versions.
 pub const RAW_PROTOCOL: u8 = 1;
@@ -336,6 +337,8 @@ pub struct Negotiation {
     /// Whether this end sent a Query.
     queried: bool,
     protocol_required: bool,
+    /// Whether the peer sent a matching Offer (as opposed to `finish_without_offer`).
+    peer_offered: bool,
     frozen: Option<Vec<Entry>>,
 }
 impl Negotiation {
@@ -345,6 +348,7 @@ impl Negotiation {
             offered: false,
             queried: false,
             protocol_required: false,
+            peer_offered: false,
             frozen: None,
         }
     }
@@ -367,6 +371,11 @@ impl Negotiation {
     pub fn accepted(&self) -> Option<&[Entry]> {
         self.frozen.as_deref()
     }
+    /// Whether negotiation froze from a matching peer `Offer` rather than
+    /// [`Self::finish_without_offer`].
+    pub fn peer_negotiated(&self) -> bool {
+        self.peer_offered
+    }
     pub fn receive(&mut self, control: Control) -> Result<Option<Control>, Error> {
         if self.frozen.is_some() {
             return Err(match control {
@@ -379,6 +388,7 @@ impl Negotiation {
             Control::Offer(peer) => {
                 let accepted = intersect(&self.local, &peer)?;
                 let reply = self.offer();
+                self.peer_offered = true;
                 self.frozen = Some(accepted);
                 Ok(reply)
             }

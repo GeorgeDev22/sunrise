@@ -12,13 +12,13 @@ use std::{
 use sunrise_core::{
     geometry::{Aabb, Direction},
     position::{BlockPos, ChunkPos},
-    random::{LegacyRandom, RandomSource},
+    random::{LegacyRandom, LevelRandom, RandomSource},
 };
 use {
     sunrise_core::dimension::Dimension,
     sunrise_world::{
         level::{
-            Behaviours, EntityQuery, GameRules, LevelAccess, LevelEvent, Ticks,
+            Behaviours, EntityQuery, GameRules, LevelAccess, LevelEvent, MovingPiston, Ticks,
             data::load_registry,
             removal::{PreRemove, drop_item_stack, pre_remove},
         },
@@ -30,7 +30,7 @@ struct Cells {
     border: Option<sunrise_world::level::portal_travel::BorderBounds>,
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     time: i64,
     sky: i32,
     block: i32,
@@ -38,6 +38,8 @@ struct Cells {
     thundering: bool,
     events: Vec<LevelEvent>,
     command_blocks: HashMap<BlockPos, bool>,
+    /// `ShulkerBoxBlockEntity.isClosed` of the boxes a case sets a lid for.
+    shulkers: HashMap<BlockPos, bool>,
     lecterns_with_books: std::rc::Rc<std::collections::HashSet<BlockStateId>>,
     /// `preRemoveSideEffects` of each state's block entity.
     removals: std::rc::Rc<Vec<PreRemove>>,
@@ -76,6 +78,11 @@ impl LevelAccess for Cells {
             0
         }
     }
+    /// The lid a case set; a box it gave none has a fresh, closed block entity,
+    /// which None already reads as.
+    fn shulker_is_closed(&self, pos: BlockPos) -> Option<bool> {
+        self.shulkers.get(&pos).copied()
+    }
     /// A chest's fresh block entity: nobody has it open.
     fn recheck_container_openers(&mut self, _pos: BlockPos) -> Option<(i32, i32)> {
         Some((0, 0))
@@ -87,7 +94,7 @@ impl LevelAccess for Cells {
             false,
         ))
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -271,7 +278,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             cells,
             air,
-            random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
+            random: LevelRandom::for_level(LegacyRandom::new(case["seed"].as_i64().unwrap())),
             time: case.get("time").and_then(|v| v.as_i64()).unwrap_or(0),
             sky: light.map_or(15, |l| l[0].as_i64().unwrap() as i32),
             block: light.map_or(0, |l| l[1].as_i64().unwrap() as i32),
@@ -285,6 +292,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(false),
             events: Vec::new(),
             command_blocks: HashMap::new(),
+            shulkers: HashMap::new(),
             lecterns_with_books: lecterns_with_books.clone(),
             removals: removals.clone(),
         };
@@ -292,6 +300,36 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         for x in -3..=3 {
             for z in -3..=3 {
                 ticks.add_empty_chunk(ChunkPos::new(x, z))?;
+            }
+        }
+        // The oracle's `block_entities`: a shulker box's lid and a moving piston's block entity.
+        for entity in case
+            .get("block_entities")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = pos_of(&entity["pos"]);
+            if let Some(lid) = entity.get("shulker") {
+                level.shulkers.insert(pos, lid.as_str() != Some("opened"));
+            } else {
+                let piston = entity.get("piston").unwrap_or_else(|| {
+                    panic!("block entity with neither shulker nor piston: {entity}")
+                });
+                ticks.moving_pistons.push((
+                    pos,
+                    MovingPiston {
+                        moved_state: BlockStateId(piston["state"].as_i64().unwrap() as u32),
+                        direction: Direction::ALL[piston["dir"].as_u64().unwrap() as usize],
+                        extending: piston["extending"].as_bool().unwrap(),
+                        source: piston["source"].as_bool().unwrap(),
+                        progress: piston["progress"].as_f64().unwrap() as f32,
+                        progress_o: 0.0,
+                        last_ticked: 0,
+                        death_ticks: 0,
+                        id: 0,
+                    },
+                ));
             }
         }
         let mut result = format!("case {index}\n");

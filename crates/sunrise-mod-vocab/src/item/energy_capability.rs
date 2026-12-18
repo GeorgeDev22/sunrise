@@ -3,21 +3,98 @@
 //! written only inside a transaction.
 use crate::content::resource::{Ends, move_once};
 use crate::{
-    BlockSide, Capability, CapabilityKey, ItemCapabilityKey, Overanswered, ServerHost, Transaction,
+    BlockSide, Capability, CapabilityKey, ItemCapabilityKey, Overanswered, ServerHost,
+    TransactionContext, TransactionError,
 };
 use std::marker::PhantomData;
 
 /// A block's energy (NeoForge's `EnergyHandler`): stateless, given the host, and written only in
-/// a transaction, as a [`ResourceHandler`](crate::ResourceHandler) is.
+/// a transaction, as a [`ResourceHandler`](crate::ResourceHandler) is. Pass the context for the
+/// innermost open transaction to a write. The capability refuses a mismatched context with
+/// `TransactionError::InvalidContext` without calling the provider.
 pub trait EnergyHandler: Send + Sync {
     /// How much it holds.
     fn amount(&self, host: &mut dyn ServerHost) -> u32;
     /// How much it holds when full.
     fn capacity(&self, host: &mut dyn ServerHost) -> u32;
     /// Puts up to `amount` in, in transaction `tx`: how much went. Never more than `amount`.
-    fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32;
+    /// A mismatched `tx` returns `Err(TransactionError::InvalidContext)`.
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>>;
     /// Takes up to `amount` out, in transaction `tx`: how much came. Never more than `amount`.
-    fn extract(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32;
+    /// A mismatched `tx` returns `Err(TransactionError::InvalidContext)`.
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>>;
+}
+
+impl Capability<dyn EnergyHandler> {
+    fn check_energy_transfer(
+        &self,
+        answer: Result<u32, TransactionError<Overanswered>>,
+        amount: u32,
+        operation: &str,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        answer
+            .and_then(|answer| {
+                crate::content::resource::checked_transfer(answer, amount)
+                    .map_err(TransactionError::Aborted)
+            })
+            .map_err(|mut error| {
+                match &mut error {
+                    TransactionError::InvalidContext
+                    | TransactionError::Unavailable
+                    | TransactionError::CommitRefused => {
+                        let owner = self.owner.unwrap_or("the game");
+                        log::warn!("Energy handler from {owner}: {operation}: {error:?}");
+                    }
+                    TransactionError::Aborted(over) if over.owner.is_none() => {
+                        crate::block::item_place::warn_broken(self.owner, &operation);
+                        over.owner = Some(self.owner());
+                    }
+                    TransactionError::Aborted(_) => {}
+                }
+                error
+            })
+    }
+}
+
+impl EnergyHandler for Capability<dyn EnergyHandler> {
+    fn amount(&self, host: &mut dyn ServerHost) -> u32 {
+        self.handler.amount(host)
+    }
+    fn capacity(&self, host: &mut dyn ServerHost) -> u32 {
+        self.handler.capacity(host)
+    }
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        self.check_energy_transfer(self.handler.insert(host, tx, amount), amount, "insert")
+    }
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        self.check_energy_transfer(self.handler.extract(host, tx, amount), amount, "extract")
+    }
 }
 
 /// Energy, as NeoForge 26.3's `Capabilities.Energy.BLOCK`: a block entity's energy as one side
@@ -26,13 +103,34 @@ pub trait EnergyHandler: Send + Sync {
 /// a fill comes through and a drain leaves by.
 pub const ENERGY: CapabilityKey<dyn EnergyHandler> = CapabilityKey {
     name: "sunrise:energy",
-    default: Some(|host, at| {
+    default: Some(crate::BlockCapabilityDefault::Server(|host, at| {
         crate::backend_of(host)
             .and_then(|backend| backend.energy_amount(at))
             .map(|_| Box::new(GameEnergy(at)) as Box<dyn EnergyHandler>)
-    }),
+    })),
     handler: PhantomData,
 };
+
+/// Project the first [`ENERGY`] answer into a presence result without constructing any handler.
+/// `game` is whether the game's own buffer answers at `site`, `None` where the view cannot tell
+/// (the declared-buffer table is built only by the server's block entity pass, so a client
+/// view cannot resolve the game's buffer). Then the providers ahead of the game's slot are still
+/// asked, and the answer is `None` only when the game's slot is reached: no provider after it is
+/// asked, as acquisition would not ask one when the game answers.
+pub fn energy_capability_present(
+    view: &dyn crate::LevelHost,
+    site: crate::BlockCapabilitySite,
+    game: Option<bool>,
+) -> Option<bool> {
+    let Some(providers) = crate::BlockProviders::at(&ENERGY, site) else {
+        return game;
+    };
+    match providers.presence(view, game.unwrap_or(true)) {
+        crate::Answer::Mod(..) => Some(true),
+        crate::Answer::Game => game,
+        crate::Answer::Nobody => Some(false),
+    }
+}
 
 /// Energy held by an item, as NeoForge 26.3's `Capabilities.Energy.ITEM`: a handler for the item at
 /// one place, found with [`ItemPlace::capability`](crate::ItemPlace::capability), whose changes
@@ -53,44 +151,86 @@ impl EnergyHandler for GameEnergy {
     fn capacity(&self, host: &mut dyn ServerHost) -> u32 {
         crate::backend_of(host).map_or(0, |backend| backend.energy_capacity(self.0))
     }
-    fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
-        crate::backend_mut_of(host)
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(crate::backend_mut_of(host)
             .map_or(0, |backend| backend.energy_insert(self.0, amount, tx))
-            .min(amount)
+            .min(amount))
     }
-    fn extract(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
-        crate::backend_mut_of(host)
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(crate::backend_mut_of(host)
             .map_or(0, |backend| backend.energy_extract(self.0, amount, tx))
-            .min(amount)
+            .min(amount))
     }
 }
 
-/// Moves up to `max` energy out of `from` into `to` (NeoForge's `EnergyHandlerUtil.move`), in
-/// transaction `tx`: how much moved. As one step of `move_resources`: all or nothing in a
-/// transaction of its own, a move `to` takes only part of tried again with that part, and a
-/// handler answering more than it was asked ending it with [`Overanswered`].
-pub fn move_energy(
+/// Borrowed energy move endpoint: a [`Capability`] (attributed in [`Overanswered`]) or bare `&dyn EnergyHandler` (must journal writes under `tx`).
+// no wire: borrows a process-local trait object.
+#[non_exhaustive]
+pub struct EnergyEndpoint<'a> {
+    handler: &'a (dyn EnergyHandler + 'a),
+    owner: Option<&'static str>,
+}
+
+impl<'a> From<&'a Capability<dyn EnergyHandler>> for EnergyEndpoint<'a> {
+    fn from(capability: &'a Capability<dyn EnergyHandler>) -> Self {
+        Self {
+            handler: capability,
+            owner: Some(capability.owner_str()),
+        }
+    }
+}
+
+impl<'a> From<&'a (dyn EnergyHandler + 'a)> for EnergyEndpoint<'a> {
+    fn from(handler: &'a (dyn EnergyHandler + 'a)) -> Self {
+        Self {
+            handler,
+            owner: None,
+        }
+    }
+}
+
+/// Moves up to `max` energy from `from` to `to` in `tx` (`EnergyHandlerUtil.move`), retrying partial accepts on rollback and requiring custom endpoints to journal writes under `tx`.
+pub fn move_energy<'a>(
     host: &mut dyn ServerHost,
-    from: &Capability<dyn EnergyHandler>,
-    to: &Capability<dyn EnergyHandler>,
+    from: impl Into<EnergyEndpoint<'a>>,
+    to: impl Into<EnergyEndpoint<'a>>,
     max: u32,
-    tx: &Transaction,
-) -> Result<u32, Overanswered> {
-    let _ = tx;
-    let want = max.min(from.amount(host));
+    tx: &TransactionContext,
+) -> Result<u32, TransactionError<Overanswered>> {
+    if !host.transaction_matches(Some(tx)) {
+        return Err(TransactionError::InvalidContext);
+    }
+    let (from, to) = (from.into(), to.into());
+    let want = max.min(from.handler.amount(host));
     if want == 0 {
         return Ok(0);
     }
     move_once(
         host,
         Ends {
-            from,
-            to,
+            from: from.owner,
+            to: to.owner,
             at: &"energy",
         },
         want,
-        |host, tx, want| from.extract(host, tx, want),
-        |host, tx, out| to.insert(host, tx, out),
+        |host, tx, want| from.handler.extract(host, tx, want),
+        |host, tx, out| to.handler.insert(host, tx, out),
     )
 }
 
@@ -126,11 +266,27 @@ impl EnergyHandler for EmptyEnergyHandler {
     fn capacity(&self, _: &mut dyn ServerHost) -> u32 {
         0
     }
-    fn insert(&self, _: &mut dyn ServerHost, _: &Transaction, _: u32) -> u32 {
-        0
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(0)
     }
-    fn extract(&self, _: &mut dyn ServerHost, _: &Transaction, _: u32) -> u32 {
-        0
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(0)
     }
 }
 
@@ -147,11 +303,27 @@ impl EnergyHandler for InfiniteEnergyHandler {
     fn capacity(&self, _: &mut dyn ServerHost) -> u32 {
         u32::MAX
     }
-    fn insert(&self, _: &mut dyn ServerHost, _: &Transaction, _: u32) -> u32 {
-        0
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(0)
     }
-    fn extract(&self, _: &mut dyn ServerHost, _: &Transaction, amount: u32) -> u32 {
-        amount
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(amount)
     }
 }
 
@@ -167,11 +339,27 @@ impl EnergyHandler for VoidingEnergyHandler {
     fn capacity(&self, _: &mut dyn ServerHost) -> u32 {
         u32::MAX
     }
-    fn insert(&self, _: &mut dyn ServerHost, _: &Transaction, amount: u32) -> u32 {
-        amount
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(amount)
     }
-    fn extract(&self, _: &mut dyn ServerHost, _: &Transaction, _: u32) -> u32 {
-        0
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        Ok(0)
     }
 }
 
@@ -202,10 +390,26 @@ impl EnergyHandler for LimitingEnergyHandler {
     fn capacity(&self, host: &mut dyn ServerHost) -> u32 {
         self.inner.capacity(host)
     }
-    fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         self.inner.insert(host, tx, amount.min(self.max_insert))
     }
-    fn extract(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
         self.inner.extract(host, tx, amount.min(self.max_extract))
     }
 }

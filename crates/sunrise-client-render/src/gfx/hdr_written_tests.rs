@@ -44,6 +44,14 @@ override TEST_OVERLAY: u32 = 0u;
     o.fog_distance = vec2(globals.misc.x);
     return o;
 }
+@vertex fn test_cloud_plain(@builtin(vertex_index) i: u32) -> CloudOut {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: CloudOut;
+    o.clip = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    o.color = textureSampleLevel(atlas, atlas_sampler, vec2(0.5), 0.0) * vec4(0.8, 0.9, 0.7, 1.0);
+    o.fog_distance = globals.misc.x;
+    return o;
+}
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
@@ -79,15 +87,11 @@ struct Draw<'a> {
     group: wgpu::BindGroup,
     raw: bool,
     hdr_lighting: bool,
-    material_frame: Option<super::super::native_post::NativeFrame>,
-    /// More pipeline constants, for the material wrappers' own.
-    constants: Vec<(&'static str, f64)>,
     uniform: wgpu::Buffer,
     pipelines: RefCell<HashMap<PipelineKey, wgpu::RenderPipeline>>,
 }
 /// Everything that changes a pipeline built by `Draw::render`: the entry point
-/// and its mark pass, the override constants, and the draw's own flags. The
-/// shader and layout only change in `material`, which empties the cache.
+/// and its mark pass, the override constants, and the draw's own flags.
 #[derive(PartialEq, Eq, Hash)]
 struct PipelineKey {
     entry: String,
@@ -98,9 +102,6 @@ struct PipelineKey {
     terrain: bool,
     raw: bool,
     hdr_lighting: bool,
-    material: bool,
-    /// `Draw::constants`, each value by its bits.
-    constants: Vec<(&'static str, u64)>,
 }
 impl<'a> Draw<'a> {
     fn render_oit(
@@ -481,8 +482,6 @@ impl<'a> Draw<'a> {
             group,
             raw: false,
             hdr_lighting: true,
-            material_frame: None,
-            constants: Vec::new(),
             uniform,
             pipelines: RefCell::default(),
         }
@@ -494,38 +493,6 @@ impl<'a> Draw<'a> {
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(globals));
     }
 
-    fn material(&mut self, api: sunrise_shader_api::Api) {
-        let source = super::super::native_material::coverage_test_shader((api, false));
-        self.shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("actual assembled material wrappers"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-        let frame = super::super::native_post::NativeFrame::new(
-            self.device,
-            None,
-            Vec::new(),
-            Default::default(),
-            None,
-            (api, false),
-        );
-        self.queue.write_buffer(
-            &frame.buffer,
-            0,
-            bytemuck::bytes_of(&sunrise_shader_api::Frame::default()),
-        );
-        self.layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&self.bindings), None, None, Some(&frame.layout)],
-                ..Default::default()
-            });
-        self.material_frame = Some(frame);
-        self.raw = true;
-        self.pipelines.borrow_mut().clear();
-    }
     fn render(
         &self,
         hdr: &mut Hdr,
@@ -536,43 +503,19 @@ impl<'a> Draw<'a> {
         background: [f64; 4],
     ) -> [f32; 4] {
         let mut constants = vec![
-            (
-                if self.material_frame.is_some() {
-                    "sunrise_terrain_HDR_WRITE_LIGHT"
-                } else {
-                    "HDR_WRITE_LIGHT"
-                },
-                f64::from(u8::from(written)),
-            ),
+            ("HDR_WRITE_LIGHT", f64::from(u8::from(written))),
             ("TEST_TIER", f64::from(tier)),
             ("TEST_OVERLAY", f64::from(overlay)),
         ];
-        constants.extend(self.constants.iter().copied());
         if self.terrain {
-            constants.push((
-                if self.material_frame.is_some() {
-                    "sunrise_terrain_HDR_LIGHTING"
-                } else {
-                    "HDR_LIGHTING"
-                },
-                f64::from(u8::from(self.hdr_lighting)),
-            ));
-        }
-        if self.material_frame.is_some() {
-            constants.push((
-                "sunrise_displace_distance",
-                if entry == "sunrise_material_fs_displaced" {
-                    10.0
-                } else {
-                    0.0
-                },
-            ));
+            constants.push(("HDR_LIGHTING", f64::from(u8::from(self.hdr_lighting))));
         }
         let vertex = match entry {
             "fs_sky" | "fs_sky_base" => "vs_sky",
             "fs_sunrise" => "test_sunrise",
             "fs_native_model" => "test_model",
             "fs_native_fluid" => "test_fluid",
+            "fs_cloud_plain" | "fs_hdr_cloud_mark_plain" => "test_cloud_plain",
             _ => "test_vertex",
         };
         let format = if !written && !self.raw {
@@ -634,12 +577,6 @@ impl<'a> Draw<'a> {
                 terrain: self.terrain,
                 raw: self.raw,
                 hdr_lighting: self.hdr_lighting,
-                material: self.material_frame.is_some(),
-                constants: self
-                    .constants
-                    .iter()
-                    .map(|&(name, value)| (name, value.to_bits()))
-                    .collect(),
             };
             if let Some(cached) = self.pipelines.borrow().get(&key) {
                 return cached.clone();
@@ -649,16 +586,22 @@ impl<'a> Draw<'a> {
             built
         };
         let color = pipeline(entry, false);
-        let mark = (!self.raw && !self.terrain && !written && entry == "fs_entity").then(|| {
-            pipeline(
-                if overlay == 4 {
-                    "fs_hdr_cloud_mark"
-                } else {
-                    "fs_hdr_mark"
-                },
-                true,
-            )
-        });
+        let mark = (!self.raw
+            && !self.terrain
+            && !written
+            && (entry == "fs_entity" || entry == "fs_cloud_plain"))
+            .then(|| {
+                pipeline(
+                    if entry == "fs_cloud_plain" {
+                        "fs_hdr_cloud_mark_plain"
+                    } else if overlay == 4 {
+                        "fs_hdr_cloud_mark"
+                    } else {
+                        "fs_hdr_mark"
+                    },
+                    true,
+                )
+            });
         let frame = self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -692,9 +635,6 @@ impl<'a> Draw<'a> {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.group, &[]);
-            if let Some(frame) = &self.material_frame {
-                pass.set_bind_group(3, &frame.group, &[]);
-            }
             pass.set_pipeline(&color);
             pass.draw(0..3, 0..1);
             if let Some(mark) = &mark {
@@ -712,6 +652,7 @@ impl<'a> Draw<'a> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn float_plain_fragments_keep_rgb_and_write_only_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -807,6 +748,7 @@ fn float_plain_fragments_keep_rgb_and_write_only_coverage() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn float_stars_keep_the_original_rgb_with_brightness_as_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -910,122 +852,8 @@ fn float_stars_keep_the_original_rgb_with_brightness_as_coverage() {
     }
 }
 
-/// A device for the real material layout, which binds the terrain arrays and the pack's frame
-/// together.
-fn material_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = super::super::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    if adapter.limits().max_sampled_textures_per_shader_stage < 19 {
-        return None;
-    }
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 19,
-            ..Default::default()
-        },
-        ..Default::default()
-    }))
-    .ok()
-}
-
 #[test]
-fn float_material_wrappers_keep_rgb_and_coverage_including_displacement() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let Some((device, queue)) = material_gpu() else {
-        return;
-    };
-    let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
-    let globals = super::super::Globals {
-        filtering: [0.0, 1.0, 0.0, 0.0],
-        hdr_windows: hdr.windows(),
-        ..bytemuck::Zeroable::zeroed()
-    };
-    for api in [sunrise_shader_api::Api::V0_1, sunrise_shader_api::Api::V0_2] {
-        let mut draw = Draw::new(&device, &queue, true, &globals, 255);
-        draw.material(api);
-        for entry in [
-            "sunrise_material_fs_solid",
-            "sunrise_material_fs_displaced",
-            "sunrise_material_fs_translucent",
-        ] {
-            let old = draw.render(&mut hdr, false, entry, 3, 0, [0.0; 4]);
-            let float = draw.render(&mut hdr, true, entry, 3, 0, [0.0; 4]);
-            assert_eq!(&float[..3], &old[..3], "{api} {entry}");
-            let alpha = if entry.ends_with("translucent") {
-                0.7
-            } else {
-                1.0
-            };
-            assert!((float[3] - alpha).abs() < 0.001, "{api} {entry}: {float:?}");
-            assert!(
-                float[0] > 1.0,
-                "{api} {entry}: clipping or an empty fixture: {float:?}"
-            );
-            if alpha == 1.0 {
-                assert_ne!(
-                    old[3], float[3],
-                    "the legacy source mark must distinguish the paths"
-                );
-            }
-        }
-    }
-    eprintln!("material GPU ran both API lines through solid, displaced and translucent wrappers");
-}
-
-#[test]
-fn material_coverage_is_the_texture_s_unless_the_pack_declares_its_own() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let Some((device, queue)) = material_gpu() else {
-        eprintln!("material coverage GPU unavailable");
-        return;
-    };
-    let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
-    let globals = super::super::Globals {
-        filtering: [0.0, 1.0, 0.0, 0.0],
-        hdr_windows: hdr.windows(),
-        ..bytemuck::Zeroable::zeroed()
-    };
-    let background = [0.0, 0.0, 0.25, 0.5];
-    // (coverage = "pack", the texel's alpha, the alpha `material` returns, solid drawn,
-    // translucent drawn): under "engine" the texture decides and the returned alpha is the
-    // translucent pass's opacity only; under "pack" the returned alpha decides.
-    for (pack, texel, returned, solid, translucent) in [
-        (false, 255, 0.0, true, true),
-        (false, 0, 1.0, false, false),
-        (false, 255, 0.7, true, true),
-        (true, 255, 0.0, false, false),
-        (true, 0, 1.0, true, true),
-        (true, 255, 0.7, true, true),
-    ] {
-        let mut draw = Draw::new(&device, &queue, true, &globals, texel);
-        draw.material(sunrise_shader_api::Api::V0_2);
-        draw.constants = vec![
-            ("sunrise_material_coverage_pack", f64::from(u8::from(pack))),
-            ("test_alpha", returned),
-        ];
-        let case = format!("pack {pack}, texel alpha {texel}, returned {returned}");
-        for (entry, drawn) in [
-            ("sunrise_material_fs_solid", solid),
-            ("sunrise_material_fs_translucent", translucent),
-        ] {
-            let got = draw.render(&mut hdr, true, entry, 0, 0, background);
-            if !drawn {
-                assert_eq!(got, background.map(|c| c as f32), "{case} {entry}");
-                continue;
-            }
-            assert!(got[0] > 1.0, "{case} {entry}: not drawn: {got:?}");
-            // The test pipeline replaces: the alpha written is what the blend would weigh by.
-            let alpha = if entry.ends_with("translucent") {
-                returned as f32
-            } else {
-                1.0
-            };
-            assert!((got[3] - alpha).abs() < 0.001, "{case} {entry}: {got:?}");
-        }
-    }
-}
-
-#[test]
+#[ignore = "daily"]
 fn actual_opaque_writers_match_the_legacy_non_float_oracle() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -1036,7 +864,7 @@ fn actual_opaque_writers_match_the_legacy_non_float_oracle() {
         wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
     ) {
-        eprintln!("opaque oracle GPU skipped: 16-bit UNORM unavailable");
+        crate::gfx::test_gpu::skip_or_fail("opaque oracle needs 16-bit UNORM render targets");
         return;
     }
     let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
@@ -1105,6 +933,7 @@ fn actual_opaque_writers_match_the_legacy_non_float_oracle() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn actual_translucent_writers_blend_their_own_light() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -1132,6 +961,7 @@ fn actual_translucent_writers_blend_their_own_light() {
         (true, "fs_translucent", 0, 0, 1.0, 100),
         (false, "fs_entity", 0, 3, 1.0, 180),
         (false, "fs_entity", 4, 0, 1.0, 180),
+        (false, "fs_cloud_plain", 4, 0, 1.0, 180),
     ] {
         let mut globals = globals;
         globals.misc[2] = if tint_alpha < 1.0 { 1.0 } else { 0.0 };
@@ -1165,11 +995,53 @@ fn actual_translucent_writers_blend_their_own_light() {
     eprintln!("HDR actual blend GPU ran terrain, particle and cloud equations");
 }
 
+#[test]
+#[ignore = "daily"]
+fn actual_cloud_plain_matches_entity_cloud_pixels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        eprintln!("HDR cloud plain GPU unavailable");
+        return;
+    };
+    for debug in [None, Some("1")] {
+        let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, debug);
+        let (settings, gains) = hdr.draw_params(true);
+        for &fog_distance in &[0.0f32, 50.0, 95.0] {
+            let globals = super::super::Globals {
+                fog: [0.0, 100.0, 0.0, 100.0],
+                fog_ends: [100.0, 100.0, 0.0, 0.0],
+                misc: [fog_distance, 1.0, 0.0, 0.0],
+                filtering: [0.0, 1.0, 0.0, 0.0],
+                hdr_windows: hdr.windows(),
+                hdr_light: [0.0, 0.0, 1.0, 1.0],
+                hdr_settings: settings,
+                hdr_gains: gains,
+                ..bytemuck::Zeroable::zeroed()
+            };
+            // Real cloud quads sample an opaque white texel (alpha 255); `fog_distance = 95.0`
+            // brings the faded alpha to 0.05 (< 0.1) to exercise the mark discard path too.
+            let draw = Draw::new(&device, &queue, false, &globals, 255);
+            for written in [true, false] {
+                let bg = [0.4, 0.5, 0.6, 0.2];
+                let old = draw.render(&mut hdr, written, "fs_entity", 0, 4, bg);
+                let new = draw.render(&mut hdr, written, "fs_cloud_plain", 0, 4, bg);
+                for i in 0..4 {
+                    assert!(
+                        (new[i] - old[i]).abs() < 1e-4,
+                        "debug={debug:?} fog={fog_distance} written={written} ch={i}: plain {new:?} != fs_entity {old:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// HDR Lighting lifts light sources and the sun, not what they light: under full block and sky
 /// light, the sun straight on the face, a surface writes the light of its colour as drawn, on the
 /// float frame and through the compatibility frame's marks alike; a light source's tier still
 /// gains.
 #[test]
+#[ignore = "daily"]
 fn lit_surfaces_stay_at_their_sdr_light() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -1180,7 +1052,7 @@ fn lit_surfaces_stay_at_their_sdr_light() {
         wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
     ) {
-        eprintln!("lit surface GPU skipped: 16-bit UNORM unavailable");
+        crate::gfx::test_gpu::skip_or_fail("lit surface oracle needs 16-bit UNORM render targets");
         return;
     }
     let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
@@ -1232,6 +1104,7 @@ fn lit_surfaces_stay_at_their_sdr_light() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn unmarked_entity_users_keep_their_source_gain() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -1241,7 +1114,7 @@ fn unmarked_entity_users_keep_their_source_gain() {
         wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
     ) {
-        eprintln!("legacy oracle GPU skipped: 16-bit UNORM unavailable");
+        crate::gfx::test_gpu::skip_or_fail("legacy oracle needs 16-bit UNORM render targets");
         return;
     }
     let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
@@ -1277,6 +1150,7 @@ fn unmarked_entity_users_keep_their_source_gain() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn additive_texels_below_the_mark_cutoff_keep_their_gain() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some((device, queue)) = gpu() else {
@@ -1286,7 +1160,7 @@ fn additive_texels_below_the_mark_cutoff_keep_their_gain() {
         wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
     ) {
-        eprintln!("legacy oracle GPU skipped: 16-bit UNORM unavailable");
+        crate::gfx::test_gpu::skip_or_fail("legacy oracle needs 16-bit UNORM render targets");
         return;
     }
     let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
@@ -1318,8 +1192,7 @@ fn additive_texels_below_the_mark_cutoff_keep_their_gain() {
 }
 
 fn check_oit_writer(terrain: bool, kind: &str, overlay: u32, tier: u32, alphas: &[u8]) {
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
         eprintln!("OIT GPU unavailable");
         return;
     };
@@ -1327,7 +1200,10 @@ fn check_oit_writer(terrain: bool, kind: &str, overlay: u32, tier: u32, alphas: 
         .features()
         .contains(wgpu::Features::FLOAT32_BLENDABLE)
     {
-        eprintln!("OIT unsupported on {:?}", adapter.get_info());
+        crate::gfx::test_gpu::skip_or_fail(format_args!(
+            "HDR OIT writer needs FLOAT32_BLENDABLE on {:?}",
+            adapter.get_info()
+        ));
         return;
     }
     eprintln!(
@@ -1398,21 +1274,25 @@ fn check_oit_writer(terrain: bool, kind: &str, overlay: u32, tier: u32, alphas: 
 }
 
 #[test]
+#[ignore = "daily"]
 fn actual_oit_terrain_writes_its_own_light_including_clear_glass() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(true, "terrain", 0, 0, &[180, 100]);
 }
 #[test]
+#[ignore = "daily"]
 fn actual_oit_particle_writes_its_own_light() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(false, "entity", 0, 3, &[180]);
 }
 #[test]
+#[ignore = "daily"]
 fn actual_oit_cloud_writes_its_own_light() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(false, "cloud", 4, 0, &[180]);
 }
 #[test]
+#[ignore = "daily"]
 fn actual_oit_additive_adds_converted_light_without_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(false, "lightning", 0, 4, &[180]);

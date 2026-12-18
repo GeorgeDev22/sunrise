@@ -93,7 +93,7 @@ impl Decimal {
             bytes: [0; 24],
             len: 0,
         };
-        write!(nearest, "{value:.1e}").expect("two-digit scientific text fits");
+        write!(nearest, "{value:.1e}").expect("two-digit scientific text fits"); // java-string: digits, not text
         Self::from_text(std::str::from_utf8(&nearest.bytes[..nearest.len]).expect("ASCII digits"))
     }
 
@@ -257,7 +257,10 @@ fn java_string<const SIZE: usize>(negative: bool, digits: &[u8], exponent: i32) 
         out[pos] = b'0' + (n % 10) as u8;
         pos + 1
     };
-    std::str::from_utf8(&out).expect("ASCII floating-point text")[..end].into()
+    // Binary32's full buffer fits one ASCII validation block on 64-bit
+    // targets. For binary64, skip validating the unused part of the buffer.
+    let validate = if SIZE == 16 { &out[..] } else { &out[..end] };
+    std::str::from_utf8(validate).expect("ASCII floating-point text")[..end].into()
 }
 
 // Keep the exceptional two-digit subnormal conversion out of the hot
@@ -420,12 +423,12 @@ pub fn format_decimal(value: f64, pattern: DecimalPattern) -> String {
 /// at a power of two. Unlike Double.toString, an endpoint that parses back to
 /// the input is not enough (e.g. 1e23). Compare exact decimal integer distances.
 fn decimal_format_large_integer(value: f64, binary_exponent: i32) -> String {
-    let exact = format!("{value:.0}");
+    let exact = format!("{value:.0}"); // java-string: digits, not text
     let bytes = exact.as_bytes();
     let power_of_two = value.to_bits() & ((1 << 52) - 1) == 0;
     let half =
         f64::from_bits(((binary_exponent - 53 - i32::from(power_of_two) + 1023) as u64) << 52);
-    let limit = format!("{half:.0}");
+    let limit = format!("{half:.0}"); // java-string: digits, not text
     let limit = limit.as_bytes();
     let mut distance = [0; 309];
     // In the legacy signed-integer digit loop, the numerator and margin are
@@ -559,6 +562,7 @@ mod moved_tests {
             (0x44a4_5900, "1314.7812"),
             (0x4811_6728, "148892.62"),
             (0x4a00_0001, "2097152.2"),
+            (0x10fd_8a53, "1.00004027E-28"),
             (0x7f7f_ffff, "3.4028235E38"),
         ] {
             assert_eq!(float_to_string(f32::from_bits(bits)), expected);

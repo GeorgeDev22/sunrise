@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, RwLock};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Requests {
     pub game_rules: Names,
     pub blocks: Names,
@@ -10,14 +10,41 @@ pub struct Requests {
     pub declared_fluids: HashMap<String, &'static str>,
     pub items: Names,
     pub effects: Names,
+    pub damage_types: Names,
     pub particles: Names,
     pub block_entity_types: Names,
     pub entity_types: Names,
     pub game_events: Names,
 }
 
+impl Default for Requests {
+    fn default() -> Self {
+        static VANILLA_ENTITY_TYPES: LazyLock<Names> =
+            LazyLock::new(|| Names::with_prefix(&crate::vanilla_entity_types::NAMES));
+        Self {
+            game_rules: Names::default(),
+            blocks: Names::default(),
+            fluids: Names::default(),
+            declared_fluids: HashMap::new(),
+            items: Names::default(),
+            effects: Names::default(),
+            damage_types: Names::default(),
+            particles: Names::default(),
+            block_entity_types: Names::default(),
+            entity_types: VANILLA_ENTITY_TYPES.clone(),
+            game_events: Names::default(),
+        }
+    }
+}
+
+/// The slots and identities of one registry's keys. Cloning shares the tables until one side
+/// changes them, so a test process can hold equal tables of its many installations once.
 #[derive(Clone, Default, PartialEq)]
-pub struct Names {
+pub struct Names(std::sync::Arc<Table>);
+
+/// The shared payload of [`Names`]: a registry's requested keys and their resolved slots.
+#[derive(Clone, Default, PartialEq)]
+pub struct Table {
     pub entries: Vec<Request>,
     pub slots: HashMap<String, u32>,
     /// Typed identifier lookup without formatting a string on metadata reads.
@@ -27,6 +54,19 @@ pub struct Names {
     /// Slots in the completed registry's registration order, when a completion
     /// recorded one. Empty while the table holds only mod requests.
     pub order: Vec<u32>,
+}
+
+impl std::ops::Deref for Names {
+    type Target = Table;
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Names {
+    fn deref_mut(&mut self) -> &mut Table {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -63,6 +103,19 @@ impl Names {
         id: String,
         identifier: sunrise_core::identifier::Identifier,
     ) -> Result<u32, String> {
+        let slot = self.intern(id, identifier)?;
+        let mods = &mut self.entries[slot as usize].mods;
+        if !mods.contains(&mod_id) {
+            mods.push(mod_id);
+        }
+        Ok(slot)
+    }
+
+    fn intern(
+        &mut self,
+        id: String,
+        identifier: sunrise_core::identifier::Identifier,
+    ) -> Result<u32, String> {
         let slot = if let Some(slot) = self.slots.get(&id) {
             *slot
         } else {
@@ -76,19 +129,37 @@ impl Names {
             slot
         };
         self.identifiers.insert(identifier, slot);
-        let mods = &mut self.entries[slot as usize].mods;
-        if !mods.contains(&mod_id) {
-            mods.push(mod_id);
-        }
         Ok(slot)
+    }
+
+    /// A table whose first slots are `ids` in order with no requester; other ids are numbered after them.
+    pub fn with_prefix(ids: &[&str]) -> Self {
+        let mut names = Self::default();
+        for (index, &id) in ids.iter().enumerate() {
+            let identifier = sunrise_core::identifier::Identifier::parse_namespaced(id)
+                .expect("prefix ids are namespaced registry ids");
+            let slot = names
+                .intern(id.to_owned(), identifier)
+                .expect("prefix fits the slot space");
+            assert_eq!(slot as usize, index, "prefix id {id} is listed twice");
+        }
+        names
     }
 
     /// Take back `mod_id`'s request for `id`, as when its only use was dropped. The slot keeps
     /// its number and an id another mod requested stays requested; with no requester left,
     /// resolution has nothing to refuse (and returns no value at that position).
     pub fn withdraw(&mut self, mod_id: &'static str, id: &str) {
-        if let Some(slot) = self.slots.get(id) {
-            self.entries[*slot as usize].mods.retain(|m| *m != mod_id);
+        if let Some(&slot) = self.slots.get(id) {
+            self.entries[slot as usize].mods.retain(|m| *m != mod_id);
+        }
+    }
+
+    /// Take back every request `drop` names, as [`Self::withdraw`] does for one.
+    pub fn withdraw_where(&mut self, mut drop: impl FnMut(&'static str, &str) -> bool) {
+        for entry in &mut self.entries {
+            let id = entry.id.as_str();
+            entry.mods.retain(|&mod_id| !drop(mod_id, id));
         }
     }
 
@@ -151,6 +222,34 @@ impl Names {
     }
 }
 
+/// A resolved entity registry with classification indexed by the same load-owned slots.
+pub struct EntityTypes {
+    names: Names,
+    living: Box<[Option<bool>]>,
+}
+
+impl EntityTypes {
+    /// Attach the living classification to the slots of the completed name table.
+    pub fn new(names: Names, mut is_living: impl FnMut(&str) -> Option<bool>) -> Self {
+        let living = names
+            .entries
+            .iter()
+            .map(|entry| is_living(&entry.id))
+            .collect();
+        Self { names, living }
+    }
+
+    /// The completed entity type names and registration order.
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// Living classification of an exact registered type id, or None if unknown.
+    pub fn is_living(&self, id: &str) -> Option<bool> {
+        self.living[*self.names.slots.get(id)? as usize]
+    }
+}
+
 /// A particle's resolved engine-independent provider identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // no wire: local resolved provider metadata, not a cross-target particle payload.
@@ -208,6 +307,14 @@ pub fn tag_slot(id: &sunrise_core::identifier::Identifier) -> Option<u32> {
         .ok()?
         .request_identifier("sunrise", id)
         .ok()
+}
+
+/// Intern a canonical tag identifier string (`"c:ingots"`), returning its retained slot.
+pub fn tag_slot_str(id: &str) -> Option<u32> {
+    if let Some(slot) = TAG_NAMES.read().ok()?.slots.get(id) {
+        return Some(*slot);
+    }
+    TAG_NAMES.write().ok()?.request("sunrise", id).ok()
 }
 
 /// Borrow a retained tag name while its table is read-locked. No string is allocated.
@@ -426,5 +533,57 @@ mod item_tag_tests {
         assert_eq!(tag_slot(&first), Some(slot));
         assert!(with_tag_name(slot, |name| name == Some("test:retained_tag_name")));
         assert!(with_tag_name(u32::MAX, |name| name.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod entity_slot_tests {
+    use super::*;
+    use crate::vanilla_entity_types::NAMES;
+
+    #[test]
+    fn vanilla_entity_slots_are_fixed_whatever_mods_request() {
+        let mut requests = Requests::default();
+        let probe = requests.entity_types.request("test", "test:probe").unwrap();
+        let player = requests
+            .entity_types
+            .request("test", "minecraft:player")
+            .unwrap();
+        let zombie = requests.entity_types.request("test", "zombie").unwrap();
+        let first = NAMES.len() as u32;
+        assert_eq!(probe, first);
+        assert_eq!(NAMES[player as usize], "minecraft:player");
+        assert_eq!(NAMES[zombie as usize], "minecraft:zombie");
+        let names = requests
+            .entity_types
+            .complete(
+                NAMES.iter().copied().chain(["test:zeta", "test:probe"]),
+                |_, id| id.to_owned(),
+            )
+            .unwrap();
+        for (slot, id) in NAMES.iter().enumerate() {
+            assert_eq!(names.slots.get(*id), Some(&(slot as u32)));
+        }
+        assert!(names.order[..NAMES.len()].iter().copied().eq(0..first));
+        assert_eq!(names.slots.get("test:probe"), Some(&first));
+        assert_eq!(names.slots.get("test:zeta"), Some(&(first + 1)));
+        assert_eq!(names.entries[zombie as usize].mods, ["test", "sunrise"]);
+        assert_eq!(names.entries[0].mods, ["sunrise"]);
+    }
+
+    #[test]
+    fn a_partial_list_refuses_only_requested_vanilla_ids() {
+        let mut requests = Requests::default();
+        requests
+            .entity_types
+            .request("test", "minecraft:zombie")
+            .unwrap();
+        let Err(errors) = requests
+            .entity_types
+            .complete(["minecraft:pig"], |owner, id| format!("{owner}: {id}"))
+        else {
+            panic!("expected refusal for missing requested vanilla entity");
+        };
+        assert_eq!(errors, ["test: minecraft:zombie"]);
     }
 }

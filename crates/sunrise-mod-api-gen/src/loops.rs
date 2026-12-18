@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use syn::visit::Visit;
 
-/// The file beside `points.json` in the prebuilt game.
-pub const FILE: &str = "loops.json";
+/// The published loop catalog in the prebuilt game.
+pub const FILE: &str = mod_surface::build_data::LOOPS;
 
 /// One published loop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,9 +34,15 @@ impl PublishedLoop {
 
 /// The game's published loops, from the source at `root`, by name.
 pub fn collect(root: &Path) -> Result<Vec<PublishedLoop>, String> {
-    let src = root.join("crates/sunrise-client/src");
+    collect_with_layout(root, crate::SourceLayout::read(root)?)
+}
+
+pub(crate) fn collect_with_layout(
+    root: &Path,
+    layout: crate::source::SourceLayout,
+) -> Result<Vec<PublishedLoop>, String> {
     let mut loops = Vec::new();
-    for file in crate::source::game_files(&src, false)? {
+    for file in layout.files(root, false)? {
         let text = std::fs::read_to_string(&file.path)
             .map_err(|e| format!("{}: {e}", file.path.display()))?;
         if !text.contains("sunrise_loop") {
@@ -99,9 +105,30 @@ fn published(
         [syn::Stmt::Expr(syn::Expr::MethodCall(call), None)] => call,
         _ => return Err("its body must be one call, `self.<loop>(&mut ())`".into()),
     };
-    let empty_slot = matches!(call.args.iter().collect::<Vec<_>>().as_slice(),
-        [syn::Expr::Reference(r)] if r.mutability.is_some()
-            && matches!(&*r.expr, syn::Expr::Tuple(t) if t.elems.is_empty()));
+    let args: Vec<_> = call.args.iter().collect();
+    let expected_forwarded: Vec<_> = entry
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::FnArg::Typed(pat) => match &*pat.pat {
+                syn::Pat::Ident(ident) => Some(ident.ident.clone()),
+                _ => None,
+            },
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    let empty_slot = args.len() == expected_forwarded.len() + 1
+        && args[..expected_forwarded.len()]
+            .iter()
+            .zip(&expected_forwarded)
+            .all(|(arg, ident)| matches!(arg, syn::Expr::Path(p) if p.path.is_ident(ident)))
+        && matches!(
+            args.last(),
+            Some(syn::Expr::Reference(r))
+                if r.mutability.is_some()
+                    && matches!(&*r.expr, syn::Expr::Tuple(t) if t.elems.is_empty())
+        );
     if !matches!(&*call.receiver, syn::Expr::Path(p) if p.path.is_ident("self")) || !empty_slot {
         return Err("its body must be one call, `self.<loop>(&mut ())`".into());
     }

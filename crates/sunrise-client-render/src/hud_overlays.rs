@@ -8,6 +8,7 @@
 //! sleep overlay and the subtitles (`SubtitleOverlay`).
 use crate::{
     font::Font,
+    hud::{HudAtlas, HudBatch},
     hud_layout::{Blend, GuiDraw, PoseOp, color_from_float, fill, multiply, white, width},
     text::{Style, Text},
 };
@@ -113,11 +114,11 @@ pub struct EffectIcon {
 
 impl From<&crate::effects::EffectInstance> for EffectIcon {
     fn from(effect: &crate::effects::EffectInstance) -> Self {
-        let def = sunrise_client_core::potions::effect(effect.id);
+        let def = sunrise_game_data::potions::effect(effect.id);
         Self {
             id: effect.id.to_owned(),
             beneficial: def
-                .is_some_and(|d| d.category == sunrise_client_core::potions::Category::Beneficial),
+                .is_some_and(|d| d.category == sunrise_game_data::potions::Category::Beneficial),
             sort_order: def.map_or(0, |d| d.sort_order),
             ambient: effect.ambient,
             duration: effect.duration,
@@ -186,7 +187,7 @@ pub fn effects(w: i32, demo: bool, effects: &[EffectIcon]) -> Vec<GuiDraw> {
             blend: crate::hud_layout::Blend::Textured,
         });
         out.push(GuiDraw::Sprite {
-            sprite: Cow::Owned(sunrise_client_core::potions::sprite(&e.id)),
+            sprite: Cow::Owned(sunrise_game_data::potions::sprite(&e.id)),
             x: x + 3,
             y: y + 3,
             w: 18,
@@ -793,10 +794,10 @@ pub fn sidebar(
 
 /// What `GuiGraphicsExtractor.itemDecorations` draws over a stack.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ItemDecorations {
+pub struct ItemDecorations<'a> {
     pub count: u32,
     /// The text shown instead of the count, if any.
-    pub count_text: Option<String>,
+    pub count_text: Option<&'a str>,
     /// `isBarVisible`: `getBarWidth` and `getBarColor` (RGB).
     pub bar: Option<(i32, u32)>,
     /// `ItemCooldowns.getCooldownPercent` of the stack.
@@ -808,32 +809,108 @@ pub fn damage_bar(damage: i32, max_damage: i32) -> Option<(i32, u32)> {
     sunrise_items::properties::damage_bar(damage, max_damage).map(|bar| (bar.width, bar.color))
 }
 
-/// `GuiGraphicsExtractor.itemDecorations` for a non-empty stack at (x, y):
-/// the durability bar, the cooldown shade and the count.
-pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations, font: &Font) -> Vec<GuiDraw> {
+/// Format a stack size, optionally with the yellow quick-craft prefix, in caller-owned storage.
+/// The buffer holds ten decimal digits and the UTF-8 `§e` prefix.
+pub fn item_count_text(mut count: u32, capped: bool, buf: &mut [u8; 13]) -> &str {
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (count % 10) as u8;
+        count /= 10;
+        if count == 0 {
+            break;
+        }
+    }
+    if capped {
+        at -= "§e".len();
+        buf[at..at + "§e".len()].copy_from_slice("§e".as_bytes());
+    }
+    std::str::from_utf8(&buf[at..]).unwrap()
+}
+
+enum ItemDecoration<'a> {
+    Rect([i32; 4], u32),
+    Count(&'a str, i32, i32),
+}
+
+impl ItemDecorations<'_> {
+    /// GuiGraphicsExtractor.itemDecorations, in extraction order. The count's backing
+    /// bytes are lent just for the callback, including the default decimal stack size.
+    fn visit(&self, x: i32, y: i32, font: &Font, mut draw: impl FnMut(ItemDecoration<'_>)) {
+        if let Some((width, color)) = self.bar {
+            // GuiGraphicsExtractor.itemBar forms its endpoints with Java int arithmetic.
+            let (left, top) = (x.wrapping_add(2), y.wrapping_add(13));
+            draw(ItemDecoration::Rect(
+                [left, top, left.wrapping_add(13), top.wrapping_add(2)],
+                0xFF00_0000,
+            ));
+            draw(ItemDecoration::Rect(
+                [left, top, left.wrapping_add(width), top.wrapping_add(1)],
+                color | 0xFF00_0000,
+            ));
+        }
+        if self.cooldown > 0.0 {
+            let top = y.wrapping_add(crate::hud_layout::floor(16.0 * (1.0 - self.cooldown)));
+            let bottom = top.wrapping_add(crate::hud_layout::ceil(16.0 * self.cooldown));
+            draw(ItemDecoration::Rect(
+                [x, top, x.wrapping_add(16), bottom],
+                0x7FFF_FFFF,
+            ));
+        }
+        if self.count != 1 || self.count_text.is_some() {
+            let mut buf = [0; 13];
+            let amount = match self.count_text {
+                Some(text) => text,
+                None => item_count_text(self.count, false, &mut buf),
+            };
+            let width = font.width(amount) as i32;
+            draw(ItemDecoration::Count(
+                amount,
+                x.wrapping_add(17).wrapping_sub(width),
+                y.wrapping_add(9),
+            ));
+        }
+    }
+}
+
+/// Paint the standard slot decorations at a GUI origin without collecting a replay list.
+pub fn paint_item_decorations(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y]: [f32; 2],
+    decorations: &ItemDecorations<'_>,
+) {
+    let start = batch.vertices.len();
+    decorations.visit(0, 0, &atlas.font, |draw| match draw {
+        ItemDecoration::Rect(rect, color) => {
+            crate::hud_layout::paint_fill_endpoints(batch, atlas, rect, color);
+        }
+        ItemDecoration::Count(amount, x, y) => {
+            batch.text(atlas, amount, x as f32, y as f32, u32::MAX, true);
+        }
+    });
+    if [x, y] != [0.0; 2] {
+        for vertex in &mut batch.vertices[start..] {
+            vertex.pos[0] += x;
+            vertex.pos[1] += y;
+        }
+    }
+}
+
+/// Record the same primitives for the HUD parity probe.
+pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations<'_>, font: &Font) -> Vec<GuiDraw> {
     let mut out = vec![GuiDraw::Push(Vec::new())];
-    if let Some((width, color)) = d.bar {
-        let (left, top) = (x + 2, y + 13);
-        out.push(fill(left, top, left + 13, top + 2, 0xFF00_0000));
-        out.push(fill(left, top, left + width, top + 1, color | 0xFF00_0000));
-    }
-    if d.cooldown > 0.0 {
-        let top = y + crate::hud_layout::floor(16.0 * (1.0 - d.cooldown));
-        let bottom = top + crate::hud_layout::ceil(16.0 * d.cooldown);
-        out.push(fill(x, top, x + 16, bottom, 0x7FFF_FFFF));
-    }
-    if d.count != 1 || d.count_text.is_some() {
-        let amount = d.count_text.clone().unwrap_or_else(|| d.count.to_string());
-        let w = font.width(&amount) as i32;
-        text(
+    d.visit(x, y, font, |draw| match draw {
+        ItemDecoration::Rect([x0, y0, x1, y1], color) => out.push(fill(x0, y0, x1, y1, color)),
+        ItemDecoration::Count(amount, x, y) => text(
             &mut out,
             Text::literal(amount),
-            x + 19 - 2 - w,
-            y + 6 + 3,
+            x,
+            y,
             crate::hud_layout::WHITE,
             true,
-        );
-    }
+        ),
+    });
     out.push(GuiDraw::Pop);
     out
 }
@@ -875,24 +952,7 @@ pub fn vignette(w: i32, h: i32, brightness: f32, border_warning: f32) -> GuiDraw
     screen_blit(w, h, "misc/vignette", Blend::Vignette, color)
 }
 
-/// The border warning strength of `extractVignette` for a camera
-/// `distance` from a border with `warning_blocks`, `warning_time`, its
-/// `lerp_speed` and how far its size still has to move.
-pub fn border_warning(
-    distance: f32,
-    warning_blocks: i32,
-    warning_time: i32,
-    lerp_speed: f64,
-    size_left: f64,
-) -> f32 {
-    let moving = (lerp_speed * f64::from(warning_time)).min(size_left.abs());
-    let warning_distance = f64::from(warning_blocks).max(moving);
-    if f64::from(distance) < warning_distance {
-        1.0 - (f64::from(distance) / warning_distance) as f32
-    } else {
-        0.0
-    }
-}
+pub use sunrise_border::worldborder::border_warning;
 
 /// `Hud.extractSpyglassOverlay`.
 pub fn spyglass(w: i32, h: i32, scale: f32) -> Vec<GuiDraw> {
@@ -1415,6 +1475,82 @@ mod boss_overlay_tests {
         });
         assert_eq!(backgrounds(&draws).len(), 3);
     }
+
+    fn crop_atlas() -> crate::hud::HudAtlas {
+        let unit = |w, h| Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w,
+            h,
+        };
+        let mut atlas = crate::hud::HudAtlas::build(
+            &sunrise_assets::resource_source::ResourceSource::directory(
+                "/nonexistent/sunrise-test-assets".into(),
+            ),
+        )
+        .unwrap();
+        for (name, rect) in [
+            ("hud/crosshair", unit(15, 15)),
+            ("hud/crosshair_attack_indicator_background", unit(16, 4)),
+            ("hud/crosshair_attack_indicator_progress", unit(16, 4)),
+            ("boss_bar/pink_background", unit(182, 5)),
+            ("boss_bar/pink_progress", unit(182, 5)),
+        ] {
+            let sprite = crate::hud::GuiSprite::Present {
+                rect,
+                scaling: None,
+            };
+            atlas.gui.insert(name.into(), sprite);
+        }
+        atlas
+    }
+
+    fn sprites_only(draws: Vec<GuiDraw>) -> Vec<GuiDraw> {
+        let is_sprite = |d: &GuiDraw| matches!(d, GuiDraw::Sprite { .. });
+        draws.into_iter().filter(is_sprite).collect()
+    }
+
+    #[test]
+    fn a_cropped_crosshair_keeps_its_invert_and_boss_bars_crop_with_alpha_through_one_path() {
+        use crate::hud::{AtlasBlend, Blend as Run};
+        let atlas = crop_atlas();
+
+        let mut batch = crate::hud::HudBatch::scratch([400, 300]);
+        let crosshair = crate::hud_layout::crosshair(400, 300, Some(0.5), false);
+        crate::hud_layout::paint(&mut batch, &atlas, &crosshair);
+        assert_eq!(batch.runs(), [(0..18, Run::Invert)]);
+        // The indicator's progress is 8 of 16 texels wide at (192, 159).
+        let v = &batch.vertices[12..18];
+        assert_eq!((v[0].pos, v[2].pos), ([192.0, 159.0], [200.0, 163.0]));
+        assert_eq!((v[2].uv[0], v[2].uv[1]), (0.5, 1.0));
+
+        let mut batch = crate::hud::HudBatch::scratch([400, 300]);
+        let bar = BossBar {
+            progress: 0.5,
+            ..bars(1).remove(0)
+        };
+        let draws = boss_overlay(400, 300, &[bar], &font(), |_, _| true);
+        crate::hud_layout::paint(&mut batch, &atlas, &sprites_only(draws));
+        assert_eq!(batch.runs(), [(0..12, Run::Alpha)]);
+        // Vanilla `Mth.lerpDiscrete(0.5, 0, 182)` is 91 texels of the 182 wide fill at (109, 12).
+        let v = &batch.vertices[6..12];
+        assert_eq!((v[0].pos, v[2].pos), ([109.0, 12.0], [200.0, 17.0]));
+        assert_eq!((v[2].uv[0], v[2].uv[1]), (0.5, 1.0));
+
+        use crate::ui::DrawRole::{Base, Overlay, Replacement};
+        for role in [Base, Replacement, Overlay] {
+            let invert = crate::hud_layout::gui_blend(crate::hud_layout::Blend::Crosshair);
+            let alpha = crate::hud_layout::gui_blend(crate::hud_layout::Blend::Textured);
+            assert_eq!(invert(role, Some(3)), Run::AtlasPage(3, AtlasBlend::Invert));
+            assert_eq!(alpha(role, Some(3)), Run::AtlasPage(3, AtlasBlend::Alpha));
+            assert_eq!(
+                (invert(role, None), alpha(role, None)),
+                (Run::Invert, Run::Alpha)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1724,5 +1860,37 @@ mod effect_order_tests {
             })
             .collect();
         assert_eq!(corners, [(175, 1), (150, 1), (125, 1)]);
+    }
+
+    /// Warden darkness (`new MobEffectInstance(DARKNESS, 260, 0, false,
+    /// false)`) shows neither particles nor its icon; a renewal that shows the
+    /// icon turns it back on (`MobEffectInstance.update`).
+    #[test]
+    fn an_effect_without_particles_hides_its_icon() {
+        use crate::effects::{EffectInstance, PlayerEffects, SavedEffect};
+        let mut fx = PlayerEffects::default();
+        fx.add(EffectInstance::new("darkness", 260, 0).with_flags(false, false));
+        let darkness = fx.get("darkness").unwrap();
+        // ClientboundUpdateMobEffectPacket: no ambient, particles or icon bit.
+        assert_eq!(PlayerEffects::flags(darkness), 0);
+        assert!(!EffectIcon::from(darkness).show_icon);
+        assert!(fx.add(EffectInstance::new("darkness", 100, 0)));
+        assert_eq!(PlayerEffects::flags(fx.get("darkness").unwrap()), 2 | 4);
+
+        // Details keeps show_icon apart from show_particles.
+        let mut speed = EffectInstance::new("speed", 100, 0);
+        speed.show_icon = false;
+        let mut fx = PlayerEffects::default();
+        fx.add(speed);
+        let saved = fx.saved();
+        assert_eq!(
+            saved,
+            [SavedEffect {
+                icon: false,
+                ..SavedEffect::new("minecraft:speed", 100, 0)
+            }]
+        );
+        let loaded = PlayerEffects::from_saved(&saved);
+        assert_eq!(PlayerEffects::flags(loaded.get("speed").unwrap()), 2);
     }
 }

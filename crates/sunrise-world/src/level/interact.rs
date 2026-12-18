@@ -760,8 +760,21 @@ impl Behaviours {
             sim.note_play(pos, state, true);
             return true;
         }
-        if chain.contains(&Class::RedStoneOre) && !self.table.bool(state, self.props.lit) {
-            sim.set_block_and_update(pos, self.table.set_bool(state, self.props.lit, true));
+        if chain.contains(&Class::RedStoneOre) {
+            // RedStoneOreBlock.interact: spawnParticles first, lit or not. A server level's
+            // addParticle sends nothing, but every face (Direction.values() order) whose
+            // neighbour is not isSolidRender still draws the dust's two in-face offsets from
+            // the level random. The client's own dust is the game's (`redstone_ore_particles`).
+            for d in Direction::ALL {
+                let [dx, dy, dz] = d.normal();
+                if !self.solid_render(sim.state(pos.offset(dx, dy, dz))) {
+                    sim.random().next_float();
+                    sim.random().next_float();
+                }
+            }
+            if !self.table.bool(state, self.props.lit) {
+                sim.set_block_and_update(pos, self.table.set_bool(state, self.props.lit, true));
+            }
         }
         false
     }
@@ -1082,7 +1095,7 @@ impl Behaviours {
     }
 
     /// `CopperGolemStatueBlock.useItemOn` (and its weathering subclass's): anything but an axe
-    /// (`#minecraft:axes`, every one named `*_axe`), even an empty hand, turns the statue to its
+    /// (`#minecraft:axes`), even an empty hand, turns the statue to its
     /// next pose; honeycomb waxes a statue that still weathers instead.
     fn turn_statue<L: LevelAccess + ?Sized>(
         &self,
@@ -1094,7 +1107,7 @@ impl Behaviours {
     ) -> InteractionResult {
         let item = item.unwrap_or("minecraft:air");
         let waxed = self.is_waxed(state);
-        if item.ends_with("_axe") || (item == "minecraft:honeycomb" && !waxed) {
+        if self.item_axes.contains(item) || (item == "minecraft:honeycomb" && !waxed) {
             return InteractionResult::Pass;
         }
         let mut sim = self.sim(level, ticks);

@@ -1,6 +1,7 @@
 //! DamageType.DIRECT_CODEC resources and TagLoader's world pack stack.
 use super::{Catalog, DamageTypeId, Definition, Scaling, invalid, string};
 use crate::{
+    conditions::{FABRIC_KEY, NEOFORGE_KEY},
     loot::PackOverlay,
     worldgen::tags::{TagDefinitions, identifier},
 };
@@ -27,8 +28,11 @@ pub fn resource_files(root: &Path, kind: &str) -> io::Result<BTreeMap<String, Ve
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
+        // ORDER-FREE: Vec entries, inserted into a keyed map
         for file in &folder.files {
-            files.insert(format!("{ns}:{}", file.name), file.bytes()?.to_vec());
+            if crate::json_folder::valid_resource_path(&ns, &file.name) {
+                files.insert(format!("{ns}:{}", file.name), file.bytes()?.to_vec());
+            }
         }
     }
     Ok(files)
@@ -42,11 +46,17 @@ pub fn resource_tags<T: Clone + Ord>(
     overlay: &PackOverlay<'_>,
     lookup: impl FnMut(&str, bool) -> Option<T>,
 ) -> io::Result<BTreeMap<String, Vec<T>>> {
-    let mut files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new(); // LOOKUP
+    for (id, json) in crate::tag_layers::convention::json_entries("damage_type") {
+        files
+            .entry(id.clone())
+            .or_default()
+            .push(json.as_bytes().to_vec());
+    }
     let exported = root.join("damage-tags.json");
     if exported.exists() {
         let value: Value = serde_json::from_slice(&fs::read(exported)?)?;
-        for (id, json) in value
+        for (id, json) in value // ORDER-FREE: keys unique, files sorted below
             .as_object()
             .ok_or_else(|| invalid("expected damage tags"))?
         {
@@ -67,12 +77,13 @@ pub fn resource_tags<T: Clone + Ord>(
     }
     // ResourceManager lists stacks in Identifier file order (path first,
     // namespace second). Insertion order matters when tag cycles are pruned.
-    let mut files: Vec<_> = files.into_iter().collect();
+    let mut files: Vec<_> = files.into_iter().collect(); // ORDER-FREE: collect then sort
     files.sort_by_cached_key(|(id, _)| {
         let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
         (format!("{path}.json"), ns.to_owned())
     });
     let mut tags = TagDefinitions::default();
+    // ORDER-FREE: sorted above
     for (id, versions) in files {
         for bytes in versions {
             let result = std::str::from_utf8(&bytes)
@@ -86,7 +97,7 @@ pub fn resource_tags<T: Clone + Ord>(
             }
         }
     }
-    let built = tags.build(lookup).map_err(|e| invalid(e.to_string()))?;
+    let built = tags.bind(lookup);
     for id in built.missing.keys() {
         log::warn!("Sunrise: damage tag {id} has unresolved required entries");
     }
@@ -125,7 +136,7 @@ impl Definition {
 
     /// DamageType.DIRECT_CODEC: three required fields, two optional enums.
     pub fn from_json(name: &str, bytes: &[u8]) -> io::Result<Self> {
-        let value: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_slice(bytes)?;
+        let value: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_slice(bytes)?; // LOOKUP
         let text = |key: &str, default: Option<&str>| -> io::Result<String> {
             match value.get(key).filter(|v| v.get() != "null") {
                 Some(v) => serde_json::from_str(v.get()).map_err(|e| invalid(e.to_string())),
@@ -191,6 +202,14 @@ impl Catalog {
             .map(|id| self.definitions[id.0].name.as_str())
     }
 
+    /// Names of every bound damage-type tag holding at least one entry, for `neoforge:tag_empty`.
+    pub fn non_empty_tags(&self) -> impl Iterator<Item = &str> {
+        self.tags
+            .iter()
+            .filter(|(_, members)| !members.is_empty())
+            .map(|(tag, _)| tag.as_str())
+    }
+
     /// RegistryDataLoader's world-load snapshot. Existing local definition
     /// indices stay stable; new names append in sorted order. Wire IDs remain
     /// the separately synchronized registry's, looked up by name.
@@ -201,7 +220,16 @@ impl Catalog {
         }
         let mut catalog = self.clone();
         for (id, bytes) in files {
-            let value: Value = serde_json::from_slice(&bytes)?;
+            // Preserve number literals for the typed decoder, as Gson does.
+            let fields: BTreeMap<String, &serde_json::value::RawValue> = // LOOKUP
+                serde_json::from_slice(&bytes)?;
+            let mut conditions = serde_json::Map::new();
+            for key in [NEOFORGE_KEY, FABRIC_KEY] {
+                if let Some(raw) = fields.get(key) {
+                    conditions.insert(key.to_owned(), serde_json::from_str(raw.get())?);
+                }
+            }
+            let value = Value::Object(conditions);
             if !overlay.conditions.allows_id(&value, "damage_type", &id) {
                 // The export is the lowest resource layer too: omitting a
                 // winning file must not uncover its exported definition.
@@ -220,6 +248,8 @@ impl Catalog {
                 }
             }
         }
+        // A fresh registry load must not inherit another snapshot's bindings.
+        catalog.tags.clear();
         catalog.reload_tags(root, overlay)
     }
 
@@ -227,10 +257,11 @@ impl Catalog {
     /// only tags change, including when a pack containing a type is disabled.
     pub fn reload_tags(&self, root: &Path, overlay: &PackOverlay<'_>) -> io::Result<Self> {
         let mut catalog = self.clone();
-        catalog.tags = resource_tags(root, overlay, |id, _| catalog.ids.get(id).copied())?
-            .into_iter()
-            .map(|(id, values)| (id, values.into_iter().collect()))
-            .collect();
+        let tags = resource_tags(root, overlay, |id, _| catalog.ids.get(id).copied())?;
+        // TagLoader.loadPendingTags leaves the registry alone if no tag bound.
+        if !tags.is_empty() {
+            catalog.tags = tags;
+        }
         Ok(catalog)
     }
 }

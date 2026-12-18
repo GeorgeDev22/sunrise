@@ -1,489 +1,695 @@
 //! Mods' render pipelines on the GPU (`Hooks::register_render_pipelines`): the pipelines built
-//! from a resource load's checked shaders (`crate::mod_pipelines`), and the quads a frame draws
-//! with them. They draw with the world primitives, at their stages and into the same targets,
-//! so they take the world's reversed depth, its draw resolution and TAA's jitter. Pipelines are
-//! built with the renderer a load is applied with ([`super::Renderer::build_mod_pipelines`]),
-//! never while quads are being submitted, so a required pipeline the GPU refuses fails that
-//! load's renderer and the reload with it.
+//! from a resource load's translated GLSL core shaders (`crate::mod_pipelines`), and the quads
+//! a frame draws with them. They draw with the world primitives, at their stages and into the
+//! same targets, so they take the world's reversed depth, its draw resolution and TAA's jitter.
+//! Pipelines are built with the renderer a load is applied with
+//! ([`super::Renderer::build_mod_pipelines`]), never while quads are being submitted, so a
+//! required pipeline the GPU refuses fails that load's renderer and the reload with it.
+//!
+//! Each pipeline binds vanilla's four std140 uniform blocks (`Globals` 0, `Projection` 1,
+//! `DynamicTransforms` 2, `Fog` 3), plus `Sampler0` (4/5) and `SpriteRect` (10) when
+//! `.textured(PipelineTexture::Sprite(_))` is declared, only for the bindings its translated
+//! stages actually read.
 
-use super::world_primitives::Upload;
-use crate::mod_pipelines::{Built, BuiltTexture, Pipelines};
+#[cfg(test)]
+use super::mod_render_targets::TargetMips;
+use super::mod_render_targets::TargetUse;
+use super::world_primitives::{PreparedPass, Upload, VertexPages};
+use crate::mod_pipelines::{
+    Built, BuiltTexture, ModifierStacks, Pipelines, wgpu_compare, wgpu_depth_bias,
+};
 use glam::Mat4;
-use mod_api::{PipelineBlend, WorldDepth};
-use sunrise_shader_api::mod_pipeline::{FRAGMENT_ENTRY, VERTEX_ENTRY};
+#[cfg(test)]
+use mod_api::{
+    BindingKind, PipelineBlend, PolygonMode, VertexAttributeFormat, VertexFormat, VertexStepMode,
+};
+use mod_api::{DrawRange, MeshDraw, PipelineDrawError, PrimitiveTopology};
+#[cfg(test)]
+use mod_api::{IndexFormat, Sampler, SamplerAddress, SamplerFilter};
+#[cfg(test)]
+use pack::{PackFragment, pack_clip_matrix};
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::Arc;
 
-/// One corner of a pipeline quad, camera-relative.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct PipelineVertex {
-    pub pos: [f32; 3],
-    pub uv: [f32; 2],
-    /// Red in the low byte, then green, blue and alpha, as vanilla encodes them.
-    pub color: u32,
-}
+mod bindings;
+mod build;
+mod oit;
+mod pack;
+mod prepare;
+pub use prepare::Batch;
+use prepare::{PreparedDraw, Run, TextureSources};
+mod targets;
+mod types;
 
-/// Quads that follow each other in a frame's vertices and draw with one pipeline at one stage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PipelineRun {
+pub(crate) use types::FanIndices;
+pub use types::{IndirectSource, PipelineDrawSource, PipelineRun, PipelineVertex};
+
+pub use bindings::{ResolvedDrawBindings, ResolvedSet1Entry, SamplerLayout};
+use bindings::{Set1CacheKey, Set1ResourceKey};
+#[cfg(test)]
+use bindings::{blends_mip_levels, sampler_filtering};
+pub(super) use bindings::{create_mod_sampler, sampled_layout_entries};
+use build::{
+    Compiled, OwnedVertexBufferLayout, PipelineSource, VariantKey, VariantTarget, compiled_in,
+    compiled_mut_in, wgpu_buffer_layouts, wgpu_topology,
+};
+pub(crate) use pack::BuiltPackState;
+pub use targets::OffscreenPassData;
+use targets::{TargetLevel, TargetState, mips_conflict};
+
+/// One unified mod-pipeline draw command (`draw_mesh`, `draw_vertices`, or `pipeline_quads`).
+#[derive(Clone, Debug)]
+pub struct PipelineDraw {
     /// The pipeline's slot in the frame's [`Pipelines`].
     pub slot: u32,
-    /// The stage it draws at (`RenderLevelStage::ALL`'s index).
+    /// The stage it draws at (`STAGE_AFTER_OPAQUE_BLOCKS..=STAGE_CUSTOM_GEOMETRY`, or OIT
+    /// stage `0..=2` for `Batch::oit_draws`).
     pub stage: u32,
-    pub quads: u32,
+    /// Interned modifier stack id (`0` = no active modifier).
+    pub modifier_stack: u32,
+    /// Vertex/index range and instance range.
+    pub draw: MeshDraw,
+    /// Transient byte ranges or zero-copy retained GPU buffers.
+    pub source: PipelineDrawSource,
+    /// Resolved set-1 resource bindings (`None` when the pipeline has no set-1 layout or push
+    /// constants).
+    pub bindings: Option<ResolvedDrawBindings>,
 }
 
-/// A frame's pipeline quads, as the game queued them: 4 vertices a quad, in the runs' order.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Batch<'a> {
-    /// The pipelines of the resources the frame draws with; `None` draws nothing.
-    pub set: Option<&'a Pipelines>,
-    pub vertices: &'a [PipelineVertex],
-    pub runs: &'a [PipelineRun],
-    /// `PipelineFrame.time`.
-    pub time: f32,
+impl PipelineDraw {
+    fn sampler_layout(&self) -> &SamplerLayout {
+        static EMPTY: SamplerLayout = SamplerLayout::EMPTY;
+        self.bindings
+            .as_ref()
+            .map_or(&EMPTY, |bindings| &bindings.sampler_layout)
+    }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FrameUniform {
-    viewport: [f32; 2],
+/// Construct a default 1024-byte vanilla uniform buffer (`Globals`, `Projection = view_proj`,
+/// `DynamicTransforms` with identity `ModelViewMat`/`TextureMat` and white `ColorModulator`,
+/// zero `Fog`) for callers that have only `(view_proj, viewport, time)` such as standalone tests.
+pub(crate) fn fallback_vanilla_blocks(
+    view_proj: Mat4,
+    viewport: [u32; 2],
     time: f32,
-    _pad: f32,
+) -> [u8; 1024] {
+    let mut data = [0f32; 256];
+    // Globals (offset 0, 48 bytes): CameraBlockPos(0..3), GlintAlpha(3), CameraOffset(4..7),
+    // GameTime(7), ScreenSize(8..10), MenuBlurRadius(10), UseRgss(11).
+    data[7] = time;
+    data[8] = viewport[0] as f32;
+    data[9] = viewport[1] as f32;
+    // Projection (offset 256 -> float 64): ProjMat.
+    data[64..80].copy_from_slice(&view_proj.to_cols_array());
+    // DynamicTransforms (offset 512 -> float 128): ModelViewMat, TextureMat, ColorModulator, ModelOffset.
+    data[128..144].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+    data[144..160].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+    data[160..164].fill(1.0);
+    let mut bytes = [0u8; 1024];
+    bytes.copy_from_slice(bytemuck::cast_slice(&data));
+    bytes
 }
 
-/// A run as uploaded: where its quads start in the vertex buffer.
-struct Run {
-    slot: usize,
-    stage: usize,
-    quads: std::ops::Range<u32>,
+/// Generate triangle-list indices (`[0, i, i + 1]` for `i` in `1..vertex_count - 1`) to emulate
+/// [`PrimitiveTopology::TriangleFan`] on WebGPU/wgpu.
+pub(crate) fn fan_indices_for(vertex_count: u32) -> Vec<u32> {
+    if vertex_count < 3 {
+        return Vec::new();
+    }
+    let triangles = (vertex_count - 2) as usize;
+    let mut indices = Vec::with_capacity(triangles * 3);
+    for i in 1..(vertex_count - 1) {
+        indices.extend_from_slice(&[0, i, i + 1]);
+    }
+    indices
 }
 
-/// Where textured pipelines' textures come from when the renderer builds them
-/// ([`mod_api::RenderPipeline::textured`]).
-#[derive(Clone, Copy)]
-pub struct TextureSources<'a> {
-    /// The 2D atlas the blocks and items atlases' sprites are drawn from.
-    pub atlas: &'a wgpu::TextureView,
-    /// A sprite's `[u0, v0, u1, v1]` in `atlas`, by its name there; `None` for no such sprite.
-    pub sprite: &'a dyn Fn(&str) -> Option<[f32; 4]>,
+/// Ensure a resizable transient GPU byte buffer holds at least `bytes.len()` bytes (capped at
+/// `legal_buffer_limit(device)`) and upload `bytes` to it.
+fn upload_transient_bytes(
+    slot: &mut Option<wgpu::Buffer>,
+    device: &wgpu::Device,
+    upload: Upload<'_>,
+    label: &'static str,
+    usage: wgpu::BufferUsages,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let limit = super::upload::legal_buffer_limit(device);
+    let needed = (bytes.len() as u64).min(limit);
+    let needs_alloc = slot
+        .as_ref()
+        .is_none_or(|b| b.size() < needed || b.size() > limit);
+    if needs_alloc {
+        let size = needed.next_power_of_two().clamp(4096, limit.max(4096));
+        *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    if let Some(buf) = slot.as_ref() {
+        let len = (bytes.len() as u64).min(buf.size()) as usize;
+        let aligned = len & !3;
+        if aligned > 0 {
+            upload(buf, &bytes[..aligned]);
+        }
+    }
 }
 
-/// A built pipeline, with its texture's bind group (group 1) when it is textured.
-type Compiled = (wgpu::RenderPipeline, Option<wgpu::BindGroup>);
+/// Cached lazy variant for one `(pipeline, modifier slot sequence)` pair.
+enum CachedVariant {
+    /// Modifier changed no effective state for this target; reuse the base pipeline.
+    Base,
+    /// Compiled variant pipeline.
+    Compiled(wgpu::RenderPipeline),
+    /// GPU refused this variant (already logged once with both ids); skip its runs.
+    Refused,
+}
+
+fn align_up_usize(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+type DrawVariants = HashMap<VariantKey, Result<Compiled, PipelineDrawError>>;
 
 /// The pipelines and the buffer that draw a [`Batch`].
 pub struct ModPipelines {
     color_format: wgpu::TextureFormat,
-    layout: wgpu::PipelineLayout,
-    /// Group 0, then a texture, its sampler and where it lies in what is bound.
-    textured_layout: wgpu::PipelineLayout,
-    texture_layout: wgpu::BindGroupLayout,
-    /// The atlas's one sampler binding; `pipeline_texture` loads integer texels itself.
+    linear_light: bool,
+    /// Shared nearest/default sampler for `Sampler0`.
     sampler: wgpu::Sampler,
-    group: wgpu::BindGroup,
-    view: wgpu::Buffer,
-    frame: wgpu::Buffer,
-    vertices: wgpu::Buffer,
+    /// Non-filtering nearest sampler for OIT float textures (`DepthBoundsSampler`, `Coeff0`, `Coeff1`).
+    non_filtering_sampler: wgpu::Sampler,
+    /// Shared 1024-byte vanilla uniform buffer (`Globals`, `Projection`, `DynamicTransforms`, `Fog`).
+    vanilla: wgpu::Buffer,
+    /// CPU copy of the most recently uploaded `vanilla` blocks so offscreen passes can override
+    /// `Projection`/`ModelViewMat`/`ScreenSize` and restore afterwards in command-buffer order.
+    last_vanilla_blocks: [u8; 1024],
+    /// The pipelines' shader-pack state, `None` while no shader pack is selected.
+    pack: Option<pack::PackState>,
+    vertices: VertexPages,
+    oit_vertices: VertexPages,
+    transient_vbuf: Option<wgpu::Buffer>,
+    transient_ibuf: Option<wgpu::Buffer>,
+    /// Persistent grow-only buffers the frame's offscreen passes share, one per kind (vertex,
+    /// index, inline uniform, texel): each pass writes its own range after the previous one's,
+    /// from the cursor in `offscreen_cursors`, which [`Self::begin_frame`] resets.
+    offscreen_buffers: [Option<wgpu::Buffer>; 4],
+    offscreen_cursors: [u64; 4],
+    oit_transient_vbuf: Option<wgpu::Buffer>,
+    oit_transient_ibuf: Option<wgpu::Buffer>,
+    /// Per-frame growing GPU uniform ring buffer for `UniformValue::Inline` and push constants.
+    inline_uniform_buf: Option<wgpu::Buffer>,
+    inline_uniform_staging: Vec<u8>,
+    /// Per-frame growing GPU read-only storage buffer for `TexelBuffer` bindings.
+    texel_storage_buf: Option<wgpu::Buffer>,
+    texel_staging: Vec<u8>,
+    /// Set-1 `wgpu::BindGroup`s the last prepared frame used (kept one frame at a time, cleared on
+    /// reload or ring reallocation).
+    set1_bind_group_cache: HashMap<Set1CacheKey, wgpu::BindGroup>,
+    /// Scratch for the frame's storage-buffer access check: how each `(pass scope, buffer id)`
+    /// is bound, `(read-only, read-write)`. Cleared per frame; keeps its capacity.
+    storage_uses: HashMap<(u32, u64), (bool, bool)>,
+    /// Scratch: the `(pass scope, buffer id)` pairs bound both ways, whose draws are skipped.
+    storage_conflicts: HashSet<(u32, u64)>,
+    /// Buffer ids already warned about, so a persisting conflict logs once. Cleared on reload
+    /// and trimmed when a buffer is released.
+    warned_storage_conflicts: HashSet<u64>,
+    /// Scratch for the frame's render-target usage check: how each `(pass scope, texture id,
+    /// mip level)` is used, as [`TargetUse::bit`] sets. Cleared per frame; keeps its capacity.
+    target_uses: HashMap<TargetLevel, u8>,
+    /// Scratch: the levels used in a way one pass cannot combine, whose draws are skipped.
+    target_conflicts: HashSet<TargetLevel>,
+    /// Texture ids already warned about, so a persisting conflict logs once. Cleared on reload
+    /// and trimmed when a render target is released.
+    warned_target_conflicts: HashSet<u64>,
+    fan_indices: FanIndices,
     /// The load `pipelines` was built from; 0 before any.
     generation: u64,
-    /// By slot; `None` for a pipeline the load refused.
+    /// Load-time world pipelines by slot, `None` for an optional/refused registration.
     pipelines: Vec<Option<Compiled>>,
+    /// The lazy table for all target and sampler variants of this load.
+    variants: DrawVariants,
+    warned_variants: HashSet<usize>,
+    /// The current direct shader-pack target, if one has been prepared.
+    pack_target: Option<(wgpu::TextureFormat, bool)>,
     runs: Vec<Run>,
+    oit_runs: Vec<Run>,
+    /// Modifier slot sequences seen since `pipelines` was built, each with its stable variant
+    /// id (`1..`): the frame's interned stack ids restart every frame, so `Compiled::variants`
+    /// and `CompiledOitStage::variants` index these instead.
+    variant_ids: HashMap<Vec<u32>, u32>,
+    draws: Vec<PreparedDraw>,
+    oit_draws: Vec<PreparedDraw>,
+    /// The compute pipelines of the same load (`mod_compute`).
+    pub(super) compute: super::mod_compute::ModCompute,
 }
 
 impl ModPipelines {
-    /// Storage for pipelines drawing into `color_format` over a reversed Depth32Float depth.
-    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
-        let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Mod pipelines"),
-            entries: &[
-                uniform(0, wgpu::ShaderStages::VERTEX),
-                uniform(1, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Mod pipelines"),
-            bind_group_layouts: &[Some(&group_layout)],
-            ..Default::default()
-        });
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Mod pipeline texture"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                uniform(2, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Mod textured pipelines"),
-            bind_group_layouts: &[Some(&group_layout), Some(&texture_layout)],
-            ..Default::default()
-        });
+    /// Storage for pipelines drawing into `(color_format, linear_light)` over a reversed
+    /// Depth32Float depth.
+    pub fn new(
+        device: &wgpu::Device,
+        (color_format, linear_light): (wgpu::TextureFormat, bool),
+    ) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Mod pipeline texture"),
             ..Default::default()
         });
-        let buffer = |label, size, usage| {
+        let non_filtering_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Mod pipeline OIT sampler"),
+            ..Default::default()
+        });
+        let buffer = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
+                size: 1024,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-        let view = buffer("Mod pipeline view", 64, wgpu::BufferUsages::UNIFORM);
-        let frame = buffer(
-            "Mod pipeline frame",
-            std::mem::size_of::<FrameUniform>() as u64,
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Mod pipelines"),
-            layout: &group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: view.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: frame.as_entire_binding(),
-                },
-            ],
-        });
+        let vanilla = buffer("Mod pipeline vanilla uniforms");
         Self {
             color_format,
-            layout,
-            textured_layout,
-            texture_layout,
+            linear_light,
             sampler,
-            group,
-            view,
-            frame,
-            vertices: buffer("Mod pipeline quads", 0, wgpu::BufferUsages::VERTEX),
+            non_filtering_sampler,
+            vanilla,
+            last_vanilla_blocks: fallback_vanilla_blocks(Mat4::IDENTITY, [1, 1], 0.0),
+            pack: None,
+            vertices: VertexPages::default(),
+            oit_vertices: VertexPages::default(),
+            transient_vbuf: None,
+            transient_ibuf: None,
+            offscreen_buffers: [None, None, None, None],
+            offscreen_cursors: [0; 4],
+            oit_transient_vbuf: None,
+            oit_transient_ibuf: None,
+            inline_uniform_buf: None,
+            inline_uniform_staging: Vec::new(),
+            texel_storage_buf: None,
+            texel_staging: Vec::new(),
+            set1_bind_group_cache: HashMap::new(),
+            storage_uses: HashMap::new(),
+            storage_conflicts: HashSet::new(),
+            warned_storage_conflicts: HashSet::new(),
+            target_uses: HashMap::new(),
+            target_conflicts: HashSet::new(),
+            warned_target_conflicts: HashSet::new(),
+            compute: Default::default(),
+            fan_indices: FanIndices::default(),
             generation: 0,
             pipelines: Vec::new(),
+            variants: HashMap::new(),
+            warned_variants: HashSet::new(),
+            pack_target: None,
             runs: Vec::new(),
+            oit_runs: Vec::new(),
+            variant_ids: HashMap::new(),
+            draws: Vec::new(),
+            oit_draws: Vec::new(),
         }
     }
 
-    /// One load's pipeline: its checked shader with the fixed state it registered, and its
-    /// texture's bind group when it has one, or the GPU's error.
-    fn pipeline(
-        &self,
-        device: &wgpu::Device,
-        built: &Built,
-        textures: Option<TextureSources<'_>>,
-    ) -> Result<Compiled, String> {
-        let texture = match &built.texture {
-            None => None,
-            Some(texture) => {
-                let textures = textures.ok_or("no texture can be bound here")?;
-                Some(self.texture_group(device, texture, textures)?)
-            }
-        };
-        // The shader text is a mod's or a pack's: a backend failing to compile it is an
-        // internal error, and neither kind may reach the device's uncaptured handler.
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Mod pipeline"),
-            source: wgpu::ShaderSource::Wgsl(built.shader.as_str().into()),
-        });
-        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Unorm8x4];
-        // Blending happens in the frame's storage, as every vanilla draw's does. Neither mode
-        // writes the frame's alpha past what covering it means.
-        let blend = match built.blend {
-            PipelineBlend::Additive => wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::SrcAlpha,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            },
-            _ => wgpu::BlendState::ALPHA_BLENDING,
-        };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Mod pipeline"),
-            layout: Some(if texture.is_some() {
-                &self.textured_layout
-            } else {
-                &self.layout
-            }),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(VERTEX_ENTRY),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<PipelineVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                // Two-sided, as world quads are.
-                cull_mode: None,
-                ..Default::default()
-            },
-            // No depth is written. Reversed depth: nearer is greater.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(match built.depth {
-                    WorldDepth::ThroughWalls => wgpu::CompareFunction::Always,
-                    _ => wgpu::CompareFunction::GreaterEqual,
-                }),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(FRAGMENT_ENTRY),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.color_format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let internal = pollster::block_on(internal.pop());
-        let validation = pollster::block_on(validation.pop());
-        match internal.or(validation) {
-            None => Ok((pipeline, texture)),
-            Some(error) => Err(error.to_string()),
-        }
-    }
-
-    /// The bind group of a pipeline's texture: the atlas and its sprite's rect. Made when the
-    /// pipeline is built, never in a frame; a sprite the atlas lacks is refused by name.
-    fn texture_group(
-        &self,
-        device: &wgpu::Device,
-        texture: &BuiltTexture,
-        sources: TextureSources<'_>,
-    ) -> Result<wgpu::BindGroup, String> {
-        use wgpu::util::DeviceExt;
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let BuiltTexture::Sprite(name) = texture;
-        let Some(rect) = (sources.sprite)(name) else {
-            drop(pollster::block_on(validation.pop()));
-            return Err(format!(
-                "its texture sprite {name}: {}",
-                crate::mod_pipelines::texture_refusal(mod_api::PipelineTextureError::NoSuchSprite)
-            ));
-        };
-        let view = sources.atlas.clone();
-        let rect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Mod pipeline texture rect"),
-            contents: bytemuck::cast_slice(&rect),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Mod pipeline texture"),
-            layout: &self.texture_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: rect.as_entire_binding(),
-                },
-            ],
-        });
-        match pollster::block_on(validation.pop()) {
-            None => Ok(group),
-            Some(error) => Err(format!("its texture: {error}")),
-        }
-    }
-
-    /// Builds the pipelines of `set` unless they are built already. A required pipeline the GPU
-    /// refuses is the error, by id, and leaves this renderer and `set` as they were; an optional
-    /// one is logged once, draws nothing and resolves invalid.
-    /// A textured pipeline whose texture can't be bound (`textures`) is refused the same way.
-    fn build(
-        &mut self,
-        device: &wgpu::Device,
-        set: &Pipelines,
-        textures: Option<TextureSources<'_>>,
-    ) -> Result<(), String> {
-        self.build_with(set, |this, built| this.pipeline(device, built, textures))
-    }
-
-    fn build_with(
-        &mut self,
-        set: &Pipelines,
-        compile: impl Fn(&Self, &Built) -> Result<Compiled, String>,
-    ) -> Result<(), String> {
-        if set.generation() == self.generation {
-            return Ok(());
-        }
-        let mut refused = Vec::new();
-        let pipelines: Vec<_> = set
-            .built()
+    /// Borrow each pipeline slot's optional set-1 `wgpu::BindGroupLayout` (for `PackPost`).
+    pub fn set1_bind_group_layouts(&self) -> Vec<Option<&wgpu::BindGroupLayout>> {
+        self.pipelines
             .iter()
-            .enumerate()
-            .map(|(slot, built)| {
-                let built = built.as_ref()?;
-                compile(self, built)
-                    .map_err(|error| refused.push((slot, built, error)))
-                    .ok()
-            })
-            .collect();
-        let required: Vec<_> = refused
-            .iter()
-            .filter(|(_, built, _)| !built.optional)
-            .map(|(_, built, error)| format!("required {}", gpu_refusal(built, error)))
-            .collect();
-        if !required.is_empty() {
-            return Err(required.join("; "));
-        }
-        for (slot, built, error) in refused {
-            if set.invalidate(slot) {
-                log::warn!("Sunrise: {}", gpu_refusal(built, &error));
-            }
-        }
-        for (slot, pipeline) in pipelines.iter().enumerate() {
-            if pipeline.is_some() {
-                set.revalidate(slot);
-            }
-        }
-        self.generation = set.generation();
-        self.pipelines = pipelines;
-        Ok(())
+            .map(|slot| slot.as_ref().and_then(|c| c.set1_layout.as_ref()))
+            .collect()
     }
 
-    /// Uploads the frame's quads, drawn with `view_proj` into a frame `viewport` pixels big. The
-    /// number of quads to draw: the caller's quad indices must reach that far. A set this
-    /// renderer was not built with draws nothing.
-    pub fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        upload: Upload<'_>,
-        batch: &Batch<'_>,
-        view_proj: Mat4,
-        viewport: [u32; 2],
-    ) -> u32 {
-        self.runs.clear();
-        if batch
-            .set
-            .is_none_or(|set| set.generation() != self.generation)
-        {
-            return 0;
+    /// The stable variant id of a modifier slot sequence (`1..`), assigned on first sight.
+    fn variant_id(ids: &mut HashMap<Vec<u32>, u32>, slots: &[u32]) -> u32 {
+        if let Some(&id) = ids.get(slots) {
+            return id;
         }
-        let mut next = 0;
-        for run in batch.runs {
-            let quads = next..next + run.quads;
-            next = quads.end;
-            // A run past the vertices given, or of a pipeline this load has none for, has
-            // nothing to draw with.
-            if quads.end as usize * 4 > batch.vertices.len()
-                || !matches!(self.pipelines.get(run.slot as usize), Some(Some(_)))
-            {
+        let id = ids.len() as u32 + 1;
+        ids.insert(slots.to_vec(), id);
+        id
+    }
+
+    /// Lazily compile a modified variant for `(slot, variant id)` if not cached yet.
+    fn ensure_modifier_variant(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        compiled: &mut Compiled,
+        variant: u32,
+        slots: &[u32],
+        defs: &[mod_api::PipelineModifier],
+    ) {
+        let idx = variant as usize;
+        if idx == 0 {
+            return;
+        }
+        if compiled.variants.len() <= idx {
+            compiled.variants.resize_with(idx + 1, || None);
+        }
+        if compiled.variants[idx].is_some() {
+            return;
+        }
+        let modified = ModifierStacks::apply_slots(slots, compiled.source.recipe.state, defs);
+        let label =
+            ModifierStacks::label_slots(slots, &compiled.source.recipe.id.to_string(), defs);
+        if compiled.variant_states.len() <= idx {
+            compiled.variant_states.resize_with(idx + 1, || None);
+        }
+        compiled.variant_states[idx] = Some((modified, label.clone()));
+        if modified == compiled.source.recipe.state {
+            compiled.variants[idx] = Some(CachedVariant::Base);
+            return;
+        }
+        let color_formats = [color_format];
+        match Self::build_render_pipeline(
+            device,
+            &label,
+            &compiled.pipeline_layout,
+            &compiled.source.vertex_shader,
+            &compiled.source.fragment_shader,
+            &compiled.source.vertex_layouts,
+            modified,
+            &compiled.source.recipe.color_targets,
+            TargetState {
+                color_formats: &color_formats,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+                force_depth_attachment: false,
+                standard_z: false,
+                write_mask: wgpu::ColorWrites::ALL,
+            },
+        ) {
+            Ok(pipeline) => compiled.variants[idx] = Some(CachedVariant::Compiled(pipeline)),
+            Err(error) => {
+                log::warn!("Sunrise: pipeline modifier variant {label} refused: {error}");
+                compiled.variants[idx] = Some(CachedVariant::Refused);
+            }
+        }
+    }
+
+    /// Start a frame's offscreen passes: their persistent buffers are written from the start
+    /// again, since the previous frame's passes have been submitted.
+    pub fn begin_frame(&mut self) {
+        self.offscreen_cursors = [0; 4];
+    }
+
+    /// Maximum quad index count needed by `draws` for an offscreen pass.
+    pub fn offscreen_needed_quads(&self, draws: &[PipelineDraw]) -> u32 {
+        let mut max_quads = 0u32;
+        for cmd in draws {
+            let Some(Some(compiled)) = self.pipelines.get(cmd.slot as usize) else {
                 continue;
+            };
+            if let DrawRange::Vertices(ref range) = cmd.draw.range
+                && matches!(
+                    compiled.source.recipe.state.topology,
+                    PrimitiveTopology::Quads | PrimitiveTopology::Lines
+                )
+            {
+                max_quads = max_quads.max(range.end.saturating_sub(range.start) / 4);
             }
-            self.runs.push(Run {
-                slot: run.slot as usize,
-                stage: run.stage as usize,
-                quads,
-            });
         }
-        let Some(last) = self.runs.last() else {
-            return 0;
-        };
-        let quads = last.quads.end;
-        let bytes: &[u8] = bytemuck::cast_slice(&batch.vertices[..quads as usize * 4]);
-        if self.vertices.size() < bytes.len() as u64 {
-            self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Mod pipeline quads"),
-                size: (bytes.len() as u64).next_power_of_two(),
-                usage: self.vertices.usage(),
-                mapped_at_creation: false,
-            });
-        }
-        upload(&self.vertices, bytes);
-        upload(&self.view, bytemuck::cast_slice(&view_proj.to_cols_array()));
-        upload(
-            &self.frame,
-            bytemuck::bytes_of(&FrameUniform {
-                viewport: [viewport[0] as f32, viewport[1] as f32],
-                time: batch.time,
-                _pad: 0.0,
-            }),
-        );
-        quads
+        max_quads
     }
 
-    /// Draws the prepared runs of stages `first..=last` in the order queued, with `indices`
-    /// (6 a quad, `u32`). Leaves the pass with its own pipeline, bind group 0 and buffers, and
-    /// bind group 1 after a textured pipeline.
-    pub fn draw(
+    /// Whether any prepared runs or unified draws fall in stages `first..=last`.
+    pub fn has_runs(&self, first: usize, last: usize) -> bool {
+        self.runs
+            .iter()
+            .any(|run| first <= run.stage && run.stage <= last)
+            || self
+                .draws
+                .iter()
+                .any(|draw| first <= draw.stage && draw.stage <= last)
+    }
+
+    /// Whether any prepared runs or unified draws fall in stages `first..=last` for slots not
+    /// in `bound_slots`.
+    pub fn has_unbound_runs(&self, first: usize, last: usize, bound_slots: &[usize]) -> bool {
+        self.runs
+            .iter()
+            .any(|run| first <= run.stage && run.stage <= last && !bound_slots.contains(&run.slot))
+            || self.draws.iter().any(|draw| {
+                first <= draw.stage && draw.stage <= last && !bound_slots.contains(&draw.slot)
+            })
+    }
+
+    /// Drop cached set-1 bind groups holding storage buffers `released` since the last frame, so
+    /// a released buffer is freed once the frame that still draws it is done.
+    pub fn forget_storage(&mut self, released: &[u64]) {
+        if released.is_empty() {
+            return;
+        }
+        self.warned_storage_conflicts
+            .retain(|id| !released.contains(id));
+        self.set1_bind_group_cache.retain(|key, _| {
+            !key.resources
+                .iter()
+                .any(|r| matches!(r, Set1ResourceKey::Storage(id, ..) if released.contains(id)))
+        });
+    }
+
+    /// Forget the conflict warnings of render target textures `released` since the last frame.
+    pub fn forget_render_targets(&mut self, released: &[u64]) {
+        self.warned_target_conflicts
+            .retain(|texture| !released.contains(texture));
+    }
+
+    /// Draws the prepared runs and unified draws of stages `first..=last` in the order queued,
+    /// with `indices` (6 a quad, `u32`), skipping slots in `skip_slots` (e.g. slots bound to a
+    /// shader pack's translated mod pass). Leaves the pass with its own pipeline, bind group 0
+    /// and buffers.
+    pub fn draw_excluding(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         indices: &wgpu::Buffer,
         first: usize,
         last: usize,
+        skip_slots: &[usize],
     ) {
-        let mut bound = false;
-        for run in &self.runs {
-            if run.stage < first || run.stage > last {
+        self.draw_runs(
+            pass,
+            indices,
+            false,
+            self.runs
+                .iter()
+                .filter(|run| {
+                    first <= run.stage && run.stage <= last && !skip_slots.contains(&run.slot)
+                })
+                .map(|run| (run, run.quads.clone())),
+        );
+        self.draw_prepared_cmds(
+            pass,
+            indices,
+            false,
+            self.draws.iter().filter(|cmd| {
+                first <= cmd.stage && cmd.stage <= last && !skip_slots.contains(&cmd.slot)
+            }),
+        );
+    }
+
+    fn prepared_runs(&self, range: std::ops::Range<u32>) -> &[Run] {
+        let start = self
+            .runs
+            .partition_point(|run| run.submitted_index < range.start as usize);
+        let end = self
+            .runs
+            .partition_point(|run| run.submitted_index < range.end as usize);
+        &self.runs[start..end]
+    }
+
+    fn prepared_draws(&self, range: std::ops::Range<u32>) -> &[PreparedDraw] {
+        let start = self
+            .draws
+            .partition_point(|cmd| cmd.submitted_index < range.start as usize);
+        let end = self
+            .draws
+            .partition_point(|cmd| cmd.submitted_index < range.end as usize);
+        &self.draws[start..end]
+    }
+
+    /// Whether the given prepared ranges have work not owned by a translated pack pass.
+    pub(super) fn has_unbound_prepared(
+        &self,
+        runs: std::ops::Range<u32>,
+        draws: std::ops::Range<u32>,
+        bound_slots: &[usize],
+    ) -> bool {
+        (!runs.is_empty()
+            && self
+                .prepared_runs(runs)
+                .iter()
+                .any(|run| !bound_slots.contains(&run.slot)))
+            || (!draws.is_empty()
+                && self
+                    .prepared_draws(draws)
+                    .iter()
+                    .any(|cmd| !bound_slots.contains(&cmd.slot)))
+    }
+
+    /// Draw prepared pipeline runs for the selected pass, omitting pack-bound slots in a pack pass.
+    pub(super) fn draw_prepared_runs(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indices: &wgpu::Buffer,
+        ranges: impl IntoIterator<Item = std::ops::Range<u32>>,
+        target: PreparedPass<'_>,
+    ) {
+        if let PreparedPass::Oit(stage) = target {
+            self.draw_prepared_oit(pass, stage, indices, ranges);
+            return;
+        }
+        let skip_slots = target.skip_slots();
+        self.draw_runs(
+            pass,
+            indices,
+            matches!(target, PreparedPass::Pack { .. }),
+            ranges
+                .into_iter()
+                .flat_map(|range| self.prepared_runs(range))
+                .filter(|run| !skip_slots.contains(&run.slot))
+                .map(|run| (run, run.quads.clone())),
+        );
+    }
+
+    /// Draw prepared unified pipeline draws (`draw_mesh`, `draw_vertices`, `pipeline_quads`)
+    /// for the selected pass, omitting pack-bound slots in a pack pass.
+    pub(super) fn draw_prepared_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indices: &wgpu::Buffer,
+        ranges: impl IntoIterator<Item = std::ops::Range<u32>>,
+        target: PreparedPass<'_>,
+    ) {
+        if let PreparedPass::Oit(stage) = target {
+            self.draw_prepared_oit_draws(pass, stage, indices, ranges);
+            return;
+        }
+        let skip_slots = target.skip_slots();
+        self.draw_prepared_cmds(
+            pass,
+            indices,
+            matches!(target, PreparedPass::Pack { .. }),
+            ranges
+                .into_iter()
+                .flat_map(|range| self.prepared_draws(range))
+                .filter(|cmd| !skip_slots.contains(&cmd.slot)),
+        );
+    }
+
+    fn issue_non_indexed_draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        quad_indices: &wgpu::Buffer,
+        topology: PrimitiveTopology,
+        range: std::ops::Range<u32>,
+        instances: std::ops::Range<u32>,
+    ) {
+        let count = range.end.saturating_sub(range.start);
+        if count == 0 || instances.is_empty() {
+            return;
+        }
+        match topology {
+            PrimitiveTopology::Quads | PrimitiveTopology::Lines => {
+                let quads = count / 4;
+                if quads == 0 {
+                    return;
+                }
+                pass.set_index_buffer(quad_indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..quads * 6, range.start as i32, instances);
+            }
+            PrimitiveTopology::TriangleFan => {
+                let Some(fan_buf) = self.fan_indices.buffer() else {
+                    return;
+                };
+                let idx_count = topology.index_count(count);
+                if idx_count == 0 {
+                    return;
+                }
+                pass.set_index_buffer(fan_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..idx_count, range.start as i32, instances);
+            }
+            _ => {
+                pass.draw(range, instances);
+            }
+        }
+    }
+
+    fn draw_runs<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indices: &wgpu::Buffer,
+        pack: bool,
+        runs: impl Iterator<Item = (&'a Run, std::ops::Range<u32>)>,
+    ) {
+        let pack_target = if pack {
+            let Some((format, rgb)) = self.pack_target else {
+                return;
+            };
+            Some(VariantTarget::Pack(format, rgb))
+        } else {
+            None
+        };
+        let mut index_bound = false;
+        for (run, range) in runs {
+            let compiled = match &pack_target {
+                Some(target) => self
+                    .variants
+                    .get(&(run.slot, SamplerLayout::EMPTY, target.clone()))
+                    .and_then(|entry| entry.as_ref().ok()),
+                None => self.pipelines.get(run.slot).and_then(Option::as_ref),
+            };
+            let Some(compiled) = compiled else { continue };
+            if compiled.source.recipe.state.depth_stencil.is_none() {
                 continue;
             }
-            let Some(Some((pipeline, texture))) = self.pipelines.get(run.slot) else {
-                continue;
+            let pipeline = if run.modifier_stack == ModifierStacks::EMPTY {
+                &compiled.pipeline
+            } else {
+                match compiled.variants.get(run.modifier_stack as usize) {
+                    Some(Some(CachedVariant::Base)) => &compiled.pipeline,
+                    Some(Some(CachedVariant::Compiled(p))) => p,
+                    _ => continue,
+                }
             };
-            if !bound {
-                bound = true;
-                pass.set_bind_group(0, &self.group, &[]);
-                pass.set_vertex_buffer(0, self.vertices.slice(..));
+            if !index_bound {
+                index_bound = true;
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             }
+            let Some(group) = self.globals_of(pack, run.slot, compiled) else {
+                continue;
+            };
             pass.set_pipeline(pipeline);
-            // Only a textured pipeline has group 1; the others draw as they did before it.
-            if let Some(texture) = texture {
-                pass.set_bind_group(1, texture, &[]);
+            pass.set_bind_group(0, group, &[]);
+            for (buffer, range) in self.vertices.ranges(0, range) {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw_indexed(range.start * 6..range.end * 6, 0, 0..1);
             }
-            pass.draw_indexed(run.quads.start * 6..run.quads.end * 6, 0, 0..1);
         }
+    }
+}
+
+/// `create`'s result, or the validation or internal error the GPU raised while it ran.
+fn gpu_scoped<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let made = create();
+    let internal = pollster::block_on(internal.pop());
+    let validation = pollster::block_on(validation.pop());
+    match internal.or(validation) {
+        Some(error) => Err(error.to_string()),
+        None => Ok(made),
     }
 }
 
@@ -509,609 +715,12 @@ impl super::Renderer {
             sprite,
         };
         self.world_primitives
+            .as_mut()
+            .expect("world primitives")
             .pipelines
             .build(&self.device, set, Some(textures))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gfx::world_primitives::{self, STAGES, WorldPrimitives};
-    use glam::Vec3;
-    use mod_api::{Identifier, RenderPipeline};
-
-    const SIZE: u32 = 64;
-    /// The frame before any quad: a quarter grey, stored as 64 in 8 bits.
-    const CLEAR: f64 = 64.0 / 255.0;
-
-    const PASS: &str =
-        "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return input.color; }";
-    const HALF: &str = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return vec4<f32>(vec3<f32>(0.5), 1.0); }";
-    const INPUTS: &str = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
-    return vec4<f32>(step(0.5, input.uv.x), frame.time, step(0.5, input.uv.y), 1.0);
-}";
-
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
-    }
-
-    /// The load of `generation` with one optional pipeline for each shader, in slot order.
-    fn load(generation: u64, shaders: &[(&str, PipelineBlend, WorldDepth)]) -> Pipelines {
-        let registered: Vec<_> = (0..shaders.len())
-            .map(|slot| {
-                let id = Identifier::parse(&format!("test:p{slot}")).unwrap();
-                RenderPipeline::new(id.clone(), id, shaders[slot].1, shaders[slot].2).optional()
-            })
-            .collect();
-        Pipelines::build(&registered, generation, |file| {
-            let slot: usize = file
-                .strip_prefix("assets/test/shaders/pipeline/p")
-                .and_then(|rest| rest.strip_suffix(".wgsl"))
-                .unwrap()
-                .parse()
-                .unwrap();
-            Ok(shaders[slot].0.to_owned())
-        })
-        .unwrap()
-    }
-
-    fn view_proj() -> Mat4 {
-        crate::gfx::world_projection(70.0, 1.0, 512.0)
-    }
-
-    /// A quad facing the camera `z` blocks ahead of it, over the pixels `x0..x1`, `y0..y1` of
-    /// the frame (y down), its texture coordinates spanning 0 to 1 and `color` as stored bytes.
-    fn quad([x0, y0, x1, y1]: [f32; 4], z: f32, color: [u8; 4]) -> [PipelineVertex; 4] {
-        let depth = view_proj().project_point3(Vec3::new(0.0, 0.0, -z)).z;
-        let inverse = view_proj().inverse();
-        let at = |x: f32, y: f32, uv: [f32; 2]| PipelineVertex {
-            pos: inverse
-                .project_point3(Vec3::new(
-                    x / SIZE as f32 * 2.0 - 1.0,
-                    1.0 - y / SIZE as f32 * 2.0,
-                    depth,
-                ))
-                .to_array(),
-            uv,
-            color: u32::from_le_bytes(color),
-        };
-        [
-            at(x0, y0, [0.0, 0.0]),
-            at(x0, y1, [0.0, 1.0]),
-            at(x1, y1, [1.0, 1.0]),
-            at(x1, y0, [1.0, 0.0]),
-        ]
-    }
-
-    /// Draws `batch`'s stages up to `last` over the cleared frame of `format`, behind a wall
-    /// 5 blocks ahead, and reads the frame back as RGBA floats.
-    fn render(
-        (device, queue): &(wgpu::Device, wgpu::Queue),
-        primitives: &mut WorldPrimitives,
-        format: wgpu::TextureFormat,
-        batch: Batch<'_>,
-        last: usize,
-    ) -> impl Fn(u32, u32) -> [f32; 4] + use<> {
-        let texture = |size: u32, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let color = texture(
-            SIZE,
-            format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let depth = texture(
-            SIZE,
-            wgpu::TextureFormat::Depth32Float,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        let atlas = texture(
-            1,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let wall = view_proj().project_point3(Vec3::new(0.0, 0.0, -5.0)).z;
-        if let Some(set) = batch.set {
-            primitives.pipelines.build(device, set, None).unwrap();
-        }
-        let drawn = primitives.prepare(
-            device,
-            &mut |buffer, bytes| queue.write_buffer(buffer, 0, bytes),
-            &world_primitives::Batch {
-                pipelines: batch,
-                ..Default::default()
-            },
-            view_proj(),
-            [SIZE, SIZE],
-            &atlas.create_view(&Default::default()),
-        );
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let color_view = color.create_view(&Default::default());
-            let depth_view = depth.create_view(&Default::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: CLEAR,
-                            g: CLEAR,
-                            b: CLEAR,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wall),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if drawn {
-                primitives.draw_through(&mut pass, &mut 0, last);
-            }
-        }
-        let float = format == wgpu::TextureFormat::Rgba16Float;
-        let texel = if float { 8 } else { 4 };
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(SIZE * SIZE * texel),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            color.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(SIZE * texel),
-                    rows_per_image: None,
-                },
-            },
-            color.size(),
-        );
-        queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let bytes = readback.slice(..).get_mapped_range().unwrap().to_vec();
-        move |x: u32, y: u32| {
-            let i = ((y * SIZE + x) * texel) as usize;
-            std::array::from_fn(|channel| {
-                if float {
-                    let at = i + channel * 2;
-                    half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32()
-                } else {
-                    f32::from(bytes[i + channel])
-                }
-            })
-        }
-    }
-
-    fn assert_near(got: [f32; 4], expected: [f32; 4], tolerance: f32, what: &str) {
-        assert!(
-            got.iter()
-                .zip(expected)
-                .all(|(got, expected)| (got - expected).abs() <= tolerance),
-            "{what}: got {got:?}, expected {expected:?}"
-        );
-    }
-
-    /// One frame with every part of a pipeline's contract in its own corner. Expected bytes
-    /// are vanilla's 2.2 encoding worked out by hand: linear 0.5 is 0.5^(1/2.2) = 0.7297,
-    /// stored as 186.
-    #[test]
-    fn gpu_validation_failure_is_contained_and_invalidates_handle() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, _)) = device() else {
-            return;
-        };
-        let set = load(
-            41,
-            &[(PASS, PipelineBlend::Translucent, WorldDepth::Tested)],
-        );
-        let id = Identifier::parse("test:p0").unwrap();
-        let handle = set.resolve(&id).unwrap();
-        let renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let mut broken = set.built()[0].clone().unwrap();
-        broken.owner = "owning_mod".into();
-        assert_eq!(
-            gpu_refusal(&broken, "compiler refusal"),
-            "render pipeline test:p0 from mod owning_mod refused by the GPU: compiler refusal"
-        );
-        broken.shader = "not wgsl".into();
-        assert!(renderer.pipeline(&device, &broken, None).is_err());
-        assert!(set.invalidate(0));
-        assert_eq!(set.resolve(&id), Err(mod_api::RenderPipelineError::Invalid));
-        assert_eq!(set.slot(handle), Err(mod_api::RenderPipelineError::Invalid));
-    }
-
-    #[test]
-    fn optional_gpu_refusal_is_published_only_once() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, _)) = device() else {
-            return;
-        };
-        let set = load(
-            41,
-            &[(PASS, PipelineBlend::Translucent, WorldDepth::Tested)],
-        );
-        let id = Identifier::parse("test:p0").unwrap();
-        let handle = set.resolve(&id).unwrap();
-        let mut renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        renderer
-            .build_with(&set, |_, _| Err("injected refusal".into()))
-            .unwrap();
-        assert_eq!(renderer.generation, 41);
-        assert!(renderer.pipelines[0].is_none());
-        assert_eq!(set.slot(handle), Err(mod_api::RenderPipelineError::Invalid));
-        assert!(!set.invalidate(0));
-        renderer
-            .build_with(&set, |_, _| panic!("already compiled"))
-            .unwrap();
-    }
-
-    #[test]
-    fn a_later_successful_build_makes_a_refused_slot_usable_again() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, _)) = device() else {
-            return;
-        };
-        let set = load(
-            41,
-            &[(PASS, PipelineBlend::Translucent, WorldDepth::Tested)],
-        );
-        let id = Identifier::parse("test:p0").unwrap();
-        let handle = set.resolve(&id).unwrap();
-        let mut refusing = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        refusing
-            .build_with(&set, |_, _| Err("injected refusal".into()))
-            .unwrap();
-        assert_eq!(set.slot(handle), Err(mod_api::RenderPipelineError::Invalid));
-        let mut recovered = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        recovered.build(&device, &set, None).unwrap();
-        assert!(recovered.pipelines[0].is_some());
-        assert_eq!(set.slot(handle), Ok(0));
-        assert!(set.resolve(&id).is_ok());
-    }
-
-    #[test]
-    fn required_gpu_failure_does_not_publish_and_mixed_success_does() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, _)) = device() else {
-            return;
-        };
-        let set = load(
-            41,
-            &[(PASS, PipelineBlend::Translucent, WorldDepth::Tested)],
-        );
-        let mut renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        renderer.build(&device, &set, None).unwrap();
-        let shaders = [
-            (PASS, PipelineBlend::Translucent, WorldDepth::Tested),
-            (PASS, PipelineBlend::Translucent, WorldDepth::Tested),
-        ];
-        let mut registered: Vec<_> = (0..shaders.len())
-            .map(|slot| {
-                let id = Identifier::parse(&format!("test:p{slot}")).unwrap();
-                RenderPipeline::new(id.clone(), id, shaders[slot].1, shaders[slot].2).optional()
-            })
-            .collect();
-        registered[0].optional = false;
-        let next = Pipelines::build(&registered, 42, |_| Ok(PASS.to_owned())).unwrap();
-        let id = Identifier::parse("test:p0").unwrap();
-        let handle = next.resolve(&id).unwrap();
-        let error = renderer
-            .build_with(&next, |_, _| Err("injected refusal".into()))
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "required render pipeline test:p0 from mod  refused by the GPU: injected refusal"
-        );
-        assert_eq!(renderer.generation, 41);
-        assert_eq!(renderer.pipelines.len(), 1);
-        assert_eq!(next.slot(handle), Ok(0));
-        assert!(next.resolve(&Identifier::parse("test:p1").unwrap()).is_ok());
-        renderer.build(&device, &next, None).unwrap();
-        assert_eq!(renderer.generation, 42);
-        assert_eq!(renderer.pipelines.len(), 2);
-        assert!(renderer.pipelines.iter().all(Option::is_some));
-    }
-
-    #[test]
-    fn pipelines_convert_colour_both_ways_and_keep_their_blend_depth_and_stage() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some(gpu) = device() else {
-            eprintln!("no GPU adapter: skipped");
-            return;
-        };
-        use PipelineBlend::{Additive, Translucent};
-        use WorldDepth::{Tested, ThroughWalls};
-        let set = load(
-            3,
-            &[
-                (PASS, Translucent, Tested),
-                (HALF, Translucent, ThroughWalls),
-                // Refused by the load: the pipelines after it still draw.
-                ("fn nothing() {}", Translucent, Tested),
-                (HALF, Additive, Tested),
-                (INPUTS, Translucent, Tested),
-            ],
-        );
-        assert!(set.built()[2].is_none());
-        let grey = [128, 128, 128, 255];
-        let white = [255; 4];
-        let vertices = [
-            // Top left: a grey quad returned as it came, in front of the wall and behind it.
-            quad([0.0, 0.0, 16.0, 32.0], 2.0, grey),
-            quad([16.0, 0.0, 32.0, 32.0], 10.0, grey),
-            // Top right: linear 0.5 through walls, at a later stage.
-            quad([32.0, 0.0, 64.0, 32.0], 10.0, white),
-            // Bottom left: linear 0.5 added to the frame.
-            quad([0.0, 32.0, 32.0, 64.0], 2.0, white),
-            // Bottom right: the texture coordinate and the frame's time.
-            quad([32.0, 32.0, 64.0, 64.0], 2.0, white),
-        ]
-        .concat();
-        let run = |slot, stage, quads| PipelineRun { slot, stage, quads };
-        let runs = [run(0, 0, 2), run(1, 2, 1), run(3, 0, 1), run(4, 0, 1)];
-        let batch = Batch {
-            set: Some(&set),
-            vertices: &vertices,
-            runs: &runs,
-            time: 1.0,
-        };
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
-
-        let at = render(&gpu, &mut primitives, format, batch, STAGES - 1);
-        let clear = [64.0, 64.0, 64.0, 255.0];
-        assert_near(
-            at(8, 16),
-            [128.0, 128.0, 128.0, 255.0],
-            1.0,
-            "decoded on the way in and encoded on the way out, a colour comes back as it was",
-        );
-        assert_near(
-            at(24, 16),
-            clear,
-            0.0,
-            "depth tested: hidden behind the wall",
-        );
-        assert_near(
-            at(48, 16),
-            [186.0, 186.0, 186.0, 255.0],
-            1.0,
-            "linear 0.5 through walls",
-        );
-        assert_near(
-            at(16, 48),
-            [250.0, 250.0, 250.0, 255.0],
-            1.0,
-            "additive: 186 over the frame's 64",
-        );
-        assert_near(
-            at(40, 40),
-            [0.0, 255.0, 0.0, 255.0],
-            0.0,
-            "the quad's first quarter: uv under 0.5, time 1",
-        );
-        assert_near(
-            at(56, 56),
-            [255.0, 255.0, 255.0, 255.0],
-            0.0,
-            "the quad's last quarter: uv over 0.5",
-        );
-
-        // Only the first stage: the later stage's quad is not drawn yet.
-        let at = render(&gpu, &mut primitives, format, batch, 0);
-        assert_near(
-            at(48, 16),
-            clear,
-            0.0,
-            "a later stage's quad waits for its stage",
-        );
-        assert_near(
-            at(8, 16),
-            [128.0, 128.0, 128.0, 255.0],
-            1.0,
-            "the first stage draws",
-        );
-    }
-
-    /// In a float frame light above white survives, stored as vanilla encodes it (linear 2.0
-    /// is 2^(1/2.2) = 1.37035), and a new load's shader replaces the old one's pipeline.
-    #[test]
-    fn a_float_frame_keeps_light_above_white_and_a_reload_builds_the_new_shader() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some(gpu) = device() else {
-            eprintln!("no GPU adapter: skipped");
-            return;
-        };
-        let bright = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return vec4<f32>(2.0, 1.0, 0.0, 1.0); }";
-        let green = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
-        let state = (PipelineBlend::Translucent, WorldDepth::Tested);
-        let vertices = quad([0.0, 0.0, 64.0, 64.0], 2.0, [255; 4]);
-        let runs = [PipelineRun {
-            slot: 0,
-            stage: 4,
-            quads: 1,
-        }];
-        let format = wgpu::TextureFormat::Rgba16Float;
-        let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
-        let mut draw = |set: &Pipelines| {
-            let batch = Batch {
-                set: Some(set),
-                vertices: &vertices,
-                runs: &runs,
-                time: 0.0,
-            };
-            render(&gpu, &mut primitives, format, batch, STAGES - 1)(32, 32)
-        };
-
-        let before = load(1, &[(bright, state.0, state.1)]);
-        assert_near(
-            draw(&before),
-            [1.37035, 1.0, 0.0, 1.0],
-            0.002,
-            "linear 2.0 in a float frame",
-        );
-        let after = load(2, &[(green, state.0, state.1)]);
-        assert_near(
-            draw(&after),
-            [0.0, 1.0, 0.0, 1.0],
-            0.002,
-            "the reloaded shader",
-        );
-    }
-
-    /// A textured pipeline samples a 2x1 sprite's two texels across its quad, and one naming
-    /// half the atlas samples only that sprite's part, repeating it past 1. A sprite the
-    /// atlas lacks refuses the optional pipeline, and an untextured one in the same load still
-    /// draws as before. Expected bytes: stored red and green stay 255 through decode and encode.
-    #[test]
-    fn textured_pipelines_sample_their_file_or_their_sprite() {
-        use mod_api::PipelineTexture;
-        use wgpu::util::DeviceExt;
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some(gpu) = device() else {
-            eprintln!("no GPU adapter: skipped");
-            return;
-        };
-        let (device, queue) = (&gpu.0, &gpu.1);
-        let sample = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_texture(input.uv); }";
-        let id = |slot: usize| Identifier::parse(&format!("test:p{slot}")).unwrap();
-        let state = (PipelineBlend::Translucent, WorldDepth::Tested);
-        let pipeline = |slot| RenderPipeline::new(id(slot), id(slot), state.0, state.1).optional();
-        let registered = [
-            // A 2x1 sprite, the whole atlas: red on the left, green on the right.
-            pipeline(0).textured(PipelineTexture::Sprite(id(0))),
-            // The atlas's right half, green.
-            pipeline(1).textured(PipelineTexture::Sprite(id(1))),
-            pipeline(2).textured(PipelineTexture::Sprite(
-                Identifier::parse("test:none").unwrap(),
-            )),
-            pipeline(3),
-        ];
-        let red_green = vec![255, 0, 0, 255, 0, 255, 0, 255];
-        let set = Pipelines::build(&registered, 7, |file| {
-            Ok(if file.ends_with("p3.wgsl") {
-                PASS
-            } else {
-                sample
-            }
-            .to_owned())
-        })
-        .unwrap();
-        let atlas = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 2,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &red_green,
-        );
-        let atlas = atlas.create_view(&Default::default());
-        let sprite = |name: &str| match name {
-            "test:p0" => Some([0.0, 0.0, 1.0, 1.0]),
-            "test:p1" => Some([0.5, 0.0, 1.0, 1.0]),
-            _ => None,
-        };
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut primitives = WorldPrimitives::new(device, (format, false));
-        let sources = TextureSources {
-            atlas: &atlas,
-            sprite: &sprite,
-        };
-        primitives
-            .pipelines
-            .build(device, &set, Some(sources))
-            .unwrap();
-        assert_eq!(
-            set.resolve(&id(2)),
-            Err(mod_api::RenderPipelineError::Invalid),
-            "a sprite the atlas lacks"
-        );
-        assert!(
-            primitives.pipelines.pipelines[0]
-                .as_ref()
-                .unwrap()
-                .1
-                .is_some()
-        );
-        assert!(
-            primitives.pipelines.pipelines[3]
-                .as_ref()
-                .unwrap()
-                .1
-                .is_none()
-        );
-        let mut vertices = Vec::new();
-        for (row, slot) in [(0.0, 0), (16.0, 1), (32.0, 3)] {
-            let mut quad = quad([0.0, row, 64.0, row + 16.0], 2.0, [255, 255, 255, 255]);
-            if slot == 1 {
-                // Twice across: the sprite repeats.
-                quad.iter_mut().for_each(|v| v.uv[0] *= 2.0);
-            }
-            vertices.extend(quad);
-        }
-        let runs = [0, 1, 3].map(|slot| PipelineRun {
-            slot,
-            stage: 4,
-            quads: 1,
-        });
-        let pixel = render(
-            &gpu,
-            &mut primitives,
-            format,
-            Batch {
-                set: Some(&set),
-                vertices: &vertices,
-                runs: &runs,
-                time: 0.0,
-            },
-            STAGES - 1,
-        );
-        let (red, green) = ([255.0, 0.0, 0.0, 255.0], [0.0, 255.0, 0.0, 255.0]);
-        assert_near(pixel(8, 8), red, 1.0, "the 2x1 sprite's left texel");
-        assert_near(pixel(56, 8), green, 1.0, "the 2x1 sprite's right texel");
-        assert_near(pixel(8, 24), green, 1.0, "the sprite, not the atlas's red");
-        assert_near(pixel(40, 24), green, 1.0, "the sprite repeated");
-        assert_near(pixel(8, 40), [255.0; 4], 1.0, "the untextured pipeline");
-    }
-}
+mod tests;

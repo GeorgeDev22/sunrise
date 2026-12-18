@@ -1,7 +1,6 @@
 //! EditWorldScreen, and its Sunrise opt-in (#2554): when the installed mods' biome regions
 //! differ from the ones the world saved, the world's owner may adopt them for new chunks. The
 //! choice is written into the world before it opens again; chunks that exist keep their biomes.
-//! Design: `docs/design/mod-api/mod-biome-regions.md`.
 use super::*;
 
 #[cfg(test)]
@@ -41,7 +40,7 @@ impl Title {
         focused: bool,
         phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
-        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        crate::ui::menu_background_full(batch, atlas, w, h, false);
         phases(crate::screen_draw::RenderPhase::Background, batch);
         centered(
             atlas,
@@ -80,7 +79,7 @@ impl Title {
         else {
             return;
         };
-        if name.trim().is_empty() {
+        if sunrise_core::java_character::is_blank(name) {
             return;
         }
         let folder = world.folder.clone();
@@ -97,7 +96,7 @@ impl Title {
         (w, h): (f32, f32),
         phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
-        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        crate::ui::menu_background_full(batch, atlas, w, h, false);
         phases(crate::screen_draw::RenderPhase::Background, batch);
         let description = lang::get("sunrise.biome_regions.adopt.description");
         let lines = wrapped(atlas, &description, w - 50.0);
