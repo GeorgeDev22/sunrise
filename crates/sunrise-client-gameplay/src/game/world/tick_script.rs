@@ -10,6 +10,7 @@
 use super::event_loop::EventLoopCtl;
 use crate::game::ClientGame;
 pub(in crate::game) use sunrise_client_gameplay::tick_script::{TickScript, parse};
+use sunrise_core::java_string::java_trim;
 
 impl ClientGame<'_> {
     /// Before a client tick: start the scenario the harness handed over, or play this tick's lines.
@@ -107,7 +108,7 @@ impl ClientGame<'_> {
         // `menu-button N`: clickMenuButton, then handleInventoryButtonClick when the menu took it.
         if let Some(button) = line
             .strip_prefix("menu-button ")
-            .and_then(|n| n.trim().parse::<i32>().ok())
+            .and_then(|n| java_trim(n).parse::<i32>().ok())
         {
             let mut taken = false;
             let flag = &mut taken;
@@ -123,7 +124,7 @@ impl ClientGame<'_> {
         // `select-trade N`: a MerchantScreen offer button, only with a merchant open.
         if let Some(n) = line
             .strip_prefix("select-trade ")
-            .and_then(|n| n.trim().parse::<usize>().ok())
+            .and_then(|n| java_trim(n).parse::<usize>().ok())
         {
             if lp
                 .common
@@ -138,7 +139,7 @@ impl ClientGame<'_> {
         }
         // `beacon EFFECT`: the beacon screen's confirm with that primary power.
         if let Some(effect) = line.strip_prefix("beacon ") {
-            let effect = effect.trim();
+            let effect = java_trim(effect);
             let open = lp
                 .common
                 .pl
@@ -154,7 +155,7 @@ impl ClientGame<'_> {
             }
             return true;
         }
-        match line.trim() {
+        match java_trim(line) {
             // The pause menu's Statistics button.
             "open-stats" => {
                 self.open_stats(lp);
