@@ -175,30 +175,30 @@ def self_id(entries):
 
 
 def is_mark(command):
-    """Whether a chat command is a scenario marker: /wire-mark, or /wire-mark NN naming the scenario's number."""
-    if command is None:
-        return False
-    word, space, number = command.partition(' ')
-    return word == 'wire-mark' and (not space or number.isdigit())
+    """Whether a chat command is a bare or named wire scenario marker."""
+    return command == 'wire-mark' or mark_id(command) is not None
 
 
 def mark_id(command):
-    """The numeric id of a /wire-mark NN command, or None for a bare marker or no mark."""
+    """The scenario name in a wire marker, when present."""
     if command is None:
         return None
-    word, space, number = command.partition(' ')
-    return int(number) if word == 'wire-mark' and space and number.isdigit() else None
+    word, space, ident = command.partition(' ')
+    if word == 'wire-mark' and space and ident and ident.isascii() and all(
+            c.isalnum() or c in '_-' for c in ident):
+        return ident
+    return None
 
 
 def mark_ids(entries):
-    """The numeric ids of the capture's /wire-mark NN commands, in order (None for a bare /wire-mark)."""
+    """The capture's scenario names in mark order (None for a bare marker)."""
     out = []
     for e in entries:
         if e.get('dir') != 'c2s' or e.get('state') != 'play' or e.get('name') != 'chat_command':
             continue
         try:
             command = Reader(bytes.fromhex(e.get('data', ''))).string()
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, IndexError):
             continue
         if is_mark(command):
             out.append(mark_id(command))
@@ -211,7 +211,7 @@ def mark_packet(name, data):
         return False
     try:
         return is_mark(Reader(data).string())
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, IndexError):
         return False
 
 

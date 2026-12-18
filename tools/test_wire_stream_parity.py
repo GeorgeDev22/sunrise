@@ -1353,11 +1353,11 @@ DEFAULT = [
 ]
 
 
-def script(name, spec, ident):
+def script(name, spec):
     steps = {0: ['key 1 tap', 'key w down'], 2: ['key w up']}
     for tick, lines in spec['steps'].items():
         steps.setdefault(tick + PRELUDE, []).extend(lines)
-    return {'name': name, 'id': ident, 'ticks': spec['ticks'] + PRELUDE,
+    return {'name': name, 'id': name, 'ticks': spec['ticks'] + PRELUDE,
             'steps': {str(k): v for k, v in sorted(steps.items())}}
 
 
@@ -1713,7 +1713,7 @@ def forget_player(directory, level):
 
 def play_all(client, server, scenarios, scripts, sunrise, capture):
     counts = ClientCounts(capture)
-    for index, name in enumerate(scenarios):
+    for name in scenarios:
         spec = SCENARIOS[name]
         # The place settles: blocks and items reach the client, the player stands still on the ground. From the console `~` is the world spawn: the player teleports onto itself. WIRE_STREAM_SERVER_TPS: the server answers within one of its (shorter) ticks, so an answer reaches both clients on the same client tick instead of whichever one two independent 50 ms clocks happen to give. The clients stay at 20 ticks a second: a server's client only ever slows down (getTickTargetMillis). The server's floating kick counts its own ticks (80): at a faster tick rate a smash's or Wind Burst's airtime would end in it, so these runs set allow-flight (server-side only; the clients send the same).
         tps = os.environ.get('WIRE_STREAM_SERVER_TPS')
@@ -1726,7 +1726,7 @@ def play_all(client, server, scenarios, scripts, sunrise, capture):
             mount(server, counts, spec['mount'])
         respawns = len(counts.update().respawns)
         path = scripts / f'{name}-{"sunrise" if sunrise else "vanilla"}.json'
-        path.write_text(json.dumps(script(name, spec, index)))
+        path.write_text(json.dumps(script(name, spec)))
         client.play(path, name, timeout=max(60, spec['ticks'] / 20 + 30))
         if spec.get('enters') and spec['enters'] not in counts.update().respawns[respawns:]:
             raise Failed(f'{counts.capture.stem}: {name} never took the player into {spec["enters"]}')
@@ -1941,21 +1941,23 @@ def check_resource_pack(exchanges, names):
         raise Failed(str(e))
 
 
-def marked_windows(rows):
-    """The capture rows between each /wire-mark row and the next, both directions, in mark order."""
-    marks = []
-    for i, row in enumerate(rows):
-        if row.get('conn') != 1 or row.get('dir') != 'c2s' or row.get('state') != 'play' \
-                or row.get('name') != 'chat_command':
+def marked_windows(rows, durations):
+    """The measured rows for each scenario, through its last measured ClientTickEnd."""
+    windows = []
+    remaining = 0
+    durations = iter(durations)
+    for row in rows:
+        if row.get('conn') != 1 or row.get('state') != 'play':
             continue
-        try:
-            command = wire_stream.Reader(bytes.fromhex(row.get('data', ''))).string()
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if wire_stream.is_mark(command):
-            marks.append(i)
-    return [rows[start + 1:marks[j + 1] if j + 1 < len(marks) else len(rows)]
-            for j, start in enumerate(marks)]
+        if (row.get('dir') == 'c2s' and row.get('name') == 'chat_command'
+                and wire_stream.mark_packet('chat_command', bytes.fromhex(row.get('data', '')))):
+            windows.append([])
+            remaining = next(durations) + 1
+        elif remaining:
+            windows[-1].append(row)
+            if row.get('dir') == 'c2s' and row.get('name') == 'client_tick_end':
+                remaining -= 1
+    return windows
 
 
 def check_expectations(name, who, window, problems):
@@ -2014,7 +2016,8 @@ def compare(captures, scenarios, replayed=False, uncertain=None, manifest=None):
         packets = wire_manifest.validate(manifest, captures)
     except wire_manifest.ManifestError as e:
         raise Failed(str(e))
-    windows = {who: marked_windows(rows) for who, rows in packets.items()}
+    durations = [manifest['ticks'][name] for name in scenarios]
+    windows = {who: marked_windows(rows, durations) for who, rows in packets.items()}
     runs, inputs = {}, {}
     for who in captures:
         entries = [e for e in packets[who] if e.get('conn') == 1 and 'name' in e]

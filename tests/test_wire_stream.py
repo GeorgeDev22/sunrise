@@ -157,7 +157,7 @@ class WireStreamTest(unittest.TestCase):
         command = lambda text: varint(len(text)) + text  # noqa: E731
         self.assertTrue(wire_stream.mark_packet('chat_command', command(b'wire-mark')))
         self.assertTrue(wire_stream.mark_packet('chat_command', command(b'wire-mark 07')))
-        self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-mark x')))
+        self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-mark extra argument')))
         self.assertFalse(wire_stream.mark_packet('chat_command', command(b'wire-markers')))
         self.assertFalse(wire_stream.mark_packet('chat', command(b'wire-mark') + bytes(17)))
 
@@ -198,12 +198,12 @@ class WireStreamTest(unittest.TestCase):
     def test_marks_name_their_scenario_ids_and_bare_marks_have_none(self):
         def command(text):
             return c2s('chat_command', varint(len(text)) + text)
-        entries = [LOGIN, command(b'wire-mark 0'), TICK_END, command(b'wire-mark 1'), TICK_END,
-                   command(b'wire-mark'), TICK_END, command(b'wire-mark x'), TICK_END]
-        self.assertEqual(wire_stream.mark_ids(entries), [0, 1, None])
-        self.assertEqual(wire_stream.mark_id('wire-mark 12'), 12)
-        self.assertIsNone(wire_stream.mark_id('wire-mark'))
-        self.assertIsNone(wire_stream.mark_id('wire-mark x'))
+        entries = [LOGIN, command(b'wire-mark water_clutch'), TICK_END, command(b'wire-mark idle'), TICK_END,
+                   command(b'wire-mark'), TICK_END, command(b'wire-mark two words'), TICK_END]
+        self.assertEqual(wire_stream.mark_ids(entries), ['water_clutch', 'idle', None])
+        self.assertEqual(wire_stream.mark_id('wire-mark walk'), 'walk')
+        self.assertIsNone(wire_stream.mark_id('wire-mark '))
+        self.assertIsNone(wire_stream.mark_id('wire-mark two words'))
 
     def test_first_frame_stays_inside_the_measured_window(self):
         tick = lambda name: {'packets': [], 'frame': [(name, {})] if name else [], 'misplaced': []}  # noqa: E731

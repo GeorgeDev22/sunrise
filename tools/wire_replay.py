@@ -379,7 +379,7 @@ def replay(vanilla, scenarios, bin_dir, out, phase=None, options=None):
             if replay_thread.error:
                 raise replay_thread.error
             path = scripts / f'{name}-sunrise.json'
-            path.write_text(json.dumps(ws.script(name, ws.SCENARIOS[name], index)))
+            path.write_text(json.dumps(ws.script(name, ws.SCENARIOS[name])))
             client.play(path, name, timeout=max(60, ws.SCENARIOS[name]['ticks'] / 20 + 30))
         if not replay_thread.done.wait(60):
             raise ws.Failed("the replay never finished sending vanilla's server stream")
