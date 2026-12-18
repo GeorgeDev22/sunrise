@@ -10,9 +10,8 @@ values it computes from the client's moves, change from run to run.
   python3 tools/wire_replay.py --vanilla OUT/vanilla.jsonl --scenarios mace_fall_20,... --out DIR
 
 The scenarios are the ones of that vanilla run, in its order. Sunrise runs --headless unless
-WIRE_STREAM_WINDOWED=1. DIR gets
-sunrise.jsonl (its capture) and a copy of vanilla.jsonl, compared as test_wire_stream_parity.py --compare-only
-does. A server packet that reached vanilla just before its next tick-end was taken a tick later (REPLAY_LATE), and
+WIRE_STREAM_WINDOWED=1. DIR gets sunrise.jsonl (its capture), a copy of vanilla.jsonl, manifest.json and
+timing.json, compared as test_wire_stream_parity.py --compare-only does. A server packet that reached vanilla just before its next tick-end was taken a tick later (REPLAY_LATE), and
 the replay does the same; one a little earlier may have been taken on either tick (REPLAY_EDGE). Those ticks are
 inferred from the proxy's timestamps: neither client reports the tick it handled a packet on, so a replay without
 differences is a `match`, a diagnostic, never an exact pass. A scenario with such an edge packet, a packet sent
