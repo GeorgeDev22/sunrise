@@ -13,7 +13,11 @@ pub(in crate::game) use sunrise_client_gameplay::tick_script::{TickScript, parse
 
 impl ClientGame<'_> {
     /// Before a client tick: start the scenario the harness handed over, or play this tick's lines.
-    pub(in crate::game::client_side) fn tick_script_step(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game::client_side) fn tick_script_step(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         let Some(path) = self
             .client
             .tick_script
@@ -34,7 +38,7 @@ impl ClientGame<'_> {
             };
             self.client.tick_script.start(script);
             if self.chat_abilities().allows("/wire-mark") {
-                let _ = self.send_server_command("wire-mark");
+                let _ = self.send_server_command(lp, "wire-mark");
             }
         }
         let Some((lines, finished)) = self.client.tick_script.advance() else {
@@ -48,12 +52,12 @@ impl ClientGame<'_> {
                 continue;
             }
             // A beacon's payment click goes before its confirm.
-            self.tick_script_clicks(&mut clicks);
-            if !self.tick_script_line(&line) {
-                self.replay_line(&line, event_loop);
+            self.tick_script_clicks(lp, &mut clicks);
+            if !self.tick_script_line(lp, &line) {
+                self.replay_line(lp, &line, event_loop);
             }
         }
-        self.tick_script_clicks(&mut clicks);
+        self.tick_script_clicks(lp, &mut clicks);
         if let Some(name) = finished {
             self.client.tick_script.finish();
             let _ = std::fs::write(path.with_extension("done"), name);
@@ -65,7 +69,11 @@ impl ClientGame<'_> {
     /// `click-slot` lines without a renderer, where sunrise-ctl's version needs the slot drawn.
     /// The script's slots are the menu's own (-999 outside it), which `remote_menu_ops` takes as
     /// game slots, so they are mapped first; one batch per tick.
-    fn tick_script_clicks(&mut self, clicks: &mut Vec<(i16, i32, sunrise_sim::menu::Input)>) {
+    fn tick_script_clicks(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        clicks: &mut Vec<(i16, i32, sunrise_sim::menu::Input)>,
+    ) {
         if clicks.is_empty() {
             return;
         }
@@ -84,12 +92,12 @@ impl ClientGame<'_> {
             };
             ops.push((Some(internal), button, input));
         }
-        self.remote_menu_ops(&ops);
+        self.remote_menu_ops(lp, &ops);
     }
 
     /// The script's own lines, which a player does on a screen sunrise-ctl can't reach
     /// headless. False for a line sunrise-ctl plays.
-    fn tick_script_line(&mut self, line: &str) -> bool {
+    fn tick_script_line(&mut self, lp: &mut crate::game::ClientTurn, line: &str) -> bool {
         // `mouse-move DX DY`: the raw motion MouseHandler.onMove adds, not sunrise-ctl's glide.
         if let Some((dx, dy)) = sunrise_client_gameplay::tick_script::mouse_move(line) {
             self.client.mouse.add_motion(dx, dy);
@@ -103,12 +111,12 @@ impl ClientGame<'_> {
         {
             let mut taken = false;
             let flag = &mut taken;
-            self.menu_session(|menu, env, _| {
+            self.menu_session(lp, |menu, env, _| {
                 *flag = menu.button(env, button);
                 Some(*flag)
             });
             if taken {
-                self.remote_station_button(button);
+                self.remote_station_button(lp, button);
             }
             return true;
         }
@@ -123,7 +131,7 @@ impl ClientGame<'_> {
                 .as_ref()
                 .is_some_and(|s| s.merchant.is_some())
             {
-                self.try_move_items(n);
+                self.try_move_items(lp, n);
             }
             return true;
         }
@@ -139,20 +147,20 @@ impl ClientGame<'_> {
                 .iter()
                 .position(|e| open && e.0 == effect)
             {
-                self.confirm_beacon([Some(i), None]);
-                self.close_beacon_screen();
+                self.confirm_beacon(lp, [Some(i), None]);
+                self.close_beacon_screen(lp);
             }
             return true;
         }
         match line.trim() {
             // The pause menu's Statistics button.
             "open-stats" => {
-                self.open_stats();
+                self.open_stats(lp);
                 true
             }
             // The open screen's `onClose()`; sunrise-ctl's `close` sends a container close whatever is open.
             "close" => {
-                self.close_screen();
+                self.close_screen(lp);
                 true
             }
             _ => false,

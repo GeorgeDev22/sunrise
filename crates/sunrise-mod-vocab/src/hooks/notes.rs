@@ -237,7 +237,7 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
 - **`brewing_start(pos, ingredient)`**: a brewing stand at `pos` starts its timer for `ingredient`, after it consumes fuel. Server-side.
 - **`campfire_start(pos, item)`**: `item` was placed on the campfire at `pos` and began cooking. Server-side.
 - **`block_cook(pos, item, result)`**: a campfire finishes cooking `item` into `result` at `pos`, before the result is dropped. Server-side.
-- **`compost_item(pos, item)`**: a player adds a compostable item to the composter at `pos`, after its layer is applied. Server-side.
+- **`compost_item(pos, item, cancel)`**: a player or a hopper is about to add a compostable item to the composter at `pos`, before its layer, sound or the item's removal. Set `cancel` and the composter takes nothing. Server-side.
 - **`crafter_craft(pos, recipe)`**: a crafter completed `recipe` at `pos`, after consuming its ingredients and handling its output. Server-side.
 - **`player_attack_cooldown_reset(player, name)`**: a server player's punch was handled: the main-hand swing and attack-strength reset have both happened. The player's state is not swapped in.
 - **`player_bucket_entity(player, name, entity_id, entity)`**: a server player caught a bucketable mob after the mob was removed and the filled bucket was put in the player's hand or inventory. `entity` is the mob species id.
@@ -249,7 +249,7 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
 - **`player_insert_lectern_book(player, name, pos, book)`**: a server player put `book` on the lectern at `pos`, after the block entity and inventory changed.
 - **`player_take_lectern_book(player, name, pos, book)`**: a server player removed `book` from the lectern at `pos`, after its block entity changed.
 - **`player_lectern_page_change(player, name, pos, page)`**: a server player changed the lectern at `pos` to zero-based `page`, after its page and redstone pulse changed.
-- **`player_item_frame_change(player, name, entity_id, action, item, rotation)`**: a server player changed a frame (`put`, `rotate`, `remove_item` or `break`), after its contents and comparator output changed. `item` is empty when none remains.
+- **`player_item_frame_change(player, name, entity_id, action, item, rotation, cancel)`**: a server player is about to change a frame (`put`, `rotate`, `remove_item` or `break`), before its contents, sound, comparator output or the player's hand change. `item` is empty when none remains. Set `cancel` and nothing changes.
 - **`player_item_mend(player, name, item, repair, experience)`**: an orb actually repaired `repair` durability on `item` for a server player, after the item changed. `experience` is the orb value.
 - **`player_shield_disable(player, name, ticks)`**: a blocked melee hit disabled the server player’s shield for `ticks` ticks. It fires just before the cooldown is set.
 - **`player_loom_pattern_select(player, name, pattern)`**: a server player selected loom pattern button `pattern`, after the menu accepted it.
@@ -341,7 +341,7 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
 - **`player_bundle_item_select(player, name, slot, index)`**: a server player selected an item in a bundle;
   `slot` is the packet's menu slot and `index` is the chosen item index.
 - **`prepare_hopper_transfer(pos)`**: a hopper at `pos` begins a transfer attempt, after its cooldown and enabled checks and before pushing or pulling items.
-- **`inventory_move_item(source, destination, item, cancel)`**: a hopper is about to move one item between containers (a composter's bone meal too). Set `cancel` to leave it in the source slot. A chest boat or minecart is reported at the block it is in.
+- **`inventory_move_item(source, destination, item, cancel)`**: a hopper or a dropper is about to move one item between containers (a composter's bone meal too). Set `cancel` to leave it in the source slot. A chest boat or minecart is reported at the block it is in.
 - **`hopper_inventory_search(hopper, container, entity)`**: a hopper selects a block container or container entity while searching for items.
 - **`vault_loot(pos, item)`**: a vault is about to eject a loot item, before the item entity spawns.
 - **`world_border_bounds_change_finish(host, event)`** (version 2): when an actual moving extent
@@ -1612,7 +1612,7 @@ one, where vanilla gives the `by` one.
   name, as vanilla sends a sound that isn't in its registry, and they hear it when their resources define it (a content mod's `assets/mymod/sounds.json`
   and its `.ogg` files). `minecraft:` events must still be registered.
 
-- Nicknames for server mods: `player.set_nickname(host, Option<&str>)` shows a name in place of a player's in chat (their messages, `/me`, `/msg`) and the Tab list, the real name on hover and everywhere else. Obtain a `PlayerRef` from `host.players().server_players()` or `.acting_player()` and retain that value, not the borrowed service. The handle is tied to its world epoch and entity identity: nickname writes refuse stale or offline players, but can reach a connected player displaced by another player's turn. A nickname already set persists across reconnects until changed or the server stops.
+- Nicknames for server mods: `player.set_nickname(host, Option<&str>)` shows a name in place of a player's in chat (their messages, `/me`, `/msg`) and the Tab list, the real name on hover and everywhere else. Obtain a `PlayerRef` from `host.players().server_players()` or `.acting_player()` and retain that value, not the borrowed service. The handle is tied to its world epoch and player record: nickname writes refuse stale or offline players, but can reach a connected player displaced by another player's turn. A nickname already set persists across reconnects until changed or the server stops.
 
 - Tag membership uses `host.tags()` or `level.tags()` in a restricted callback. Resolve a `TagKey` once through `Registrar::tag_key` (or `tags.key(&id)`), then use `oak_log.is_in_tag(tags, logs)` (`BlockState.is(TagKey)`), `fluid.is_in_tag(tags, water)` (`FluidState.is(TagKey)`), `item.is_in_tag(tags, tag)` or `host.item_stack_in_tag(&stack, tag)` (`ItemStack.is(TagKey)`). The world's merged tags include data packs and content mods; an unknown tag is `Some(false)` and an empty stack tests `minecraft:air`. Clients read the tags their server sent. Until the authoritative tags are loaded, membership reads return `None`. `Tags::items`, `blocks` and `fluids` list members in vanilla's order; see the [registry-key contract](../concepts/registry-keys.md#item-values-and-tag-names) for missing, empty and unavailable tags.
 - State and fluid facts use `let states = host.block_states();` (with `HostBlockStates` in scope) or `level.block_states()` in a restricted callback. `state.outline(&states)` borrows the local outline boxes (`BlockState.getShape` with an empty getter at the origin), empty for air. `state.fluid_state(&states)` reads the state's fluid (`BlockState.getFluidState`), including water for a waterlogged state. Both return `None` for an unknown state or unavailable tables. `level.fluid_state(host, pos)` on `LevelRef`, or `level.fluid_state(pos)` on `LevelHost`, keeps the position read (`BlockGetter.getFluidState`): `None` in an unloaded chunk or outside the build height.
@@ -2474,7 +2474,7 @@ registration path.
 
 - A server player inserted a book into a lectern: `player_insert_lectern_book(player, name, pos, book)` is heard after the block entity and inventory changed.
 
-- A server player changed an item frame: `player_item_frame_change(player, name, entity_id, action, item, rotation)` is heard after its contents and comparator output changed.
+- A server player is about to change an item frame: `player_item_frame_change(player, name, entity_id, action, item, rotation, cancel)` runs before its contents, sound or comparator output change. Set `cancel` and nothing changes.
 
 - An orb repaired an item through Mending: `player_item_mend(player, name, item, repair, experience)` is heard after its damage changed.
 
@@ -2654,7 +2654,7 @@ registration path.
 
 - A hopper selects a container while searching for items: `hopper_inventory_search(hopper, container, entity)` identifies the hopper and the selected block container or container entity.
 
-- A hopper is about to move one item between containers: `inventory_move_item(source, destination, item, cancel)` runs before the source slot is changed, a composter's bone meal included; a chest boat or minecart is reported at the block it is in. Set `cancel` to keep the item in its source slot.
+- A hopper or a dropper is about to move one item between containers: `inventory_move_item(source, destination, item, cancel)` runs before the source slot is changed, a composter's bone meal included; a chest boat or minecart is reported at the block it is in. Set `cancel` to keep the item in its source slot.
 
 - A boat or minecart joined the level at `pos`, after a player or dispenser placed it: `vehicle_create(kind, pos)` is listen-only.
 
