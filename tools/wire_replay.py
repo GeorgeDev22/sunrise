@@ -31,12 +31,10 @@ import time
 import zlib
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-import net_capture  # noqa: E402
-import test_wire_stream_parity as ws  # noqa: E402
-import wire_manifest  # noqa: E402
-import wire_stream  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import lab, net_capture, test_wire_stream_parity as ws, wire_manifest, wire_stream  # noqa: E402
 
 # A server packet that reached vanilla less than REPLAY_LATE before its next tick-end came after that tick's frame had started (measured: 0.2, 1.9, 2.1, 5.3 and 8.6 ms before it, taken a tick later; 10.5 ms before it, taken on that tick), so the replay gives it to Sunrise after that tick too. Up to REPLAY_EDGE the tick is uncertain: the scenario is inconclusive.
 REPLAY_LATE = 0.0095
