@@ -780,110 +780,114 @@ fn a_placed_minecart_spawns_snapped_and_fails_terminally_on_overlap() {
     use sunrise_gameplay_common::game::minecarts::cart_key;
     use sunrise_sim::first_person_sim::Hand;
 
-    crate::game::remote::interaction_event_tests::with_interaction_server_game(|game, lp| {
-        game.set_mode_id(lp, 0);
-        let mut features = game.level.enabled_features.to_vec();
-        features.push("minecraft:minecart_improvements".into());
-        game.level.enabled_features = features.into();
-        game.ui.rules =
-            sunrise_game_data::gamerules::GameRules::with_features(&game.level.enabled_features);
-        let rail = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:rail")
-            .unwrap();
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        lp.common.lv.world.set(0, 64, 0, rail).unwrap();
-        lp.common.lv.world.set(0, 63, 0, stone).unwrap();
-        let hit = Hit {
-            pos: [0, 64, 0],
-            face: [0, 1, 0],
-            point: [0.5, 65.0, 0.5],
-            inside: false,
-        };
-        let mut cart = ItemStack::new("minecraft:minecart", 1);
-        cart.data_mut().set_other(
-            "minecraft:use_remainder",
-            Some(Tag::compound([(
-                "id",
-                Tag::String("minecraft:bowl".into()),
-            )])),
-        );
-        cart.data_mut().set_other(
-            "minecraft:use_cooldown",
-            Some(Tag::Compound(
-                [
-                    ("seconds".into(), Tag::Float(1.0_f32.to_bits())),
-                    ("cooldown_group".into(), Tag::String("test:cart".into())),
-                ]
-                .into(),
-            )),
-        );
-        cart.data_mut().set_other(
-            "minecraft:interact_animation",
-            Some(Tag::compound([
-                ("type", Tag::String("stab".into())),
-                ("duration", Tag::Int(9)),
-            ])),
-        );
-        lp.common.pl.selected = 0;
-        lp.common.pl.inventory[0] = Some(cart);
-        game.server.guest_use = Some(GuestUse::on_block(Hand::Main));
-        let swings = lp.common.pl.swings_started;
-        lp.common.pl.swing = Default::default();
-        assert!(
-            game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
-                .unwrap()
-        );
-        assert_eq!(lp.common.pl.swings_started, swings + 1);
-        assert_eq!(
-            lp.common
-                .pl
-                .swing
-                .current
-                .map(|c| { (c.hand, c.animation.kind, c.animation.duration) }),
-            Some((Hand::Main, 2, 9))
-        );
-        assert_eq!(
-            lp.common.pl.inventory[0]
-                .as_ref()
-                .map(|s| (s.item.clone(), s.count)),
-            Some(("minecraft:bowl".into(), 1))
-        );
-        assert!(lp.common.pl.cooldowns.is_on_cooldown("test:cart"));
-        assert!(!game.server.use_failed);
-        let key = lp.common.lv.bodies.carts.iter().next().unwrap().0;
-        let base = lp.common.lv.store.base(key).unwrap();
-        assert_eq!(base.position(), Vec3::new(0.5, 64.0 + 0.1, 0.5));
-        assert_eq!(base.yaw, 270.0);
-        let id = base.id.get();
-        assert_eq!(
-            lp.common.lv.bodies.carts.get(key).unwrap().kind,
-            CartKind::Rideable
-        );
-        assert_eq!(cart_key(CartKind::Rideable), base.kind);
+    crate::game::remote::interaction_event_tests::with_interaction_server_game_at(
+        crate::prepared_test_root::prepared_root(&[]),
+        |game, lp| {
+            game.set_mode_id(lp, 0);
+            let mut features = game.level.enabled_features.to_vec();
+            features.push("minecraft:minecart_improvements".into());
+            game.level.enabled_features = features.into();
+            game.ui.rules = sunrise_game_data::gamerules::GameRules::with_features(
+                &game.level.enabled_features,
+            );
+            let rail = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:rail")
+                .unwrap();
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            lp.common.lv.world.set(0, 64, 0, rail).unwrap();
+            lp.common.lv.world.set(0, 63, 0, stone).unwrap();
+            let hit = Hit {
+                pos: [0, 64, 0],
+                face: [0, 1, 0],
+                point: [0.5, 65.0, 0.5],
+                inside: false,
+            };
+            let mut cart = ItemStack::new("minecraft:minecart", 1);
+            cart.data_mut().set_other(
+                "minecraft:use_remainder",
+                Some(Tag::compound([(
+                    "id",
+                    Tag::String("minecraft:bowl".into()),
+                )])),
+            );
+            cart.data_mut().set_other(
+                "minecraft:use_cooldown",
+                Some(Tag::Compound(
+                    [
+                        ("seconds".into(), Tag::Float(1.0_f32.to_bits())),
+                        ("cooldown_group".into(), Tag::String("test:cart".into())),
+                    ]
+                    .into(),
+                )),
+            );
+            cart.data_mut().set_other(
+                "minecraft:interact_animation",
+                Some(Tag::compound([
+                    ("type", Tag::String("stab".into())),
+                    ("duration", Tag::Int(9)),
+                ])),
+            );
+            lp.common.pl.selected = 0;
+            lp.common.pl.inventory[0] = Some(cart);
+            game.server.guest_use = Some(GuestUse::on_block(Hand::Main));
+            let swings = lp.common.pl.swings_started;
+            lp.common.pl.swing = Default::default();
+            assert!(
+                game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
+                    .unwrap()
+            );
+            assert_eq!(lp.common.pl.swings_started, swings + 1);
+            assert_eq!(
+                lp.common
+                    .pl
+                    .swing
+                    .current
+                    .map(|c| { (c.hand, c.animation.kind, c.animation.duration) }),
+                Some((Hand::Main, 2, 9))
+            );
+            assert_eq!(
+                lp.common.pl.inventory[0]
+                    .as_ref()
+                    .map(|s| (s.item.clone(), s.count)),
+                Some(("minecraft:bowl".into(), 1))
+            );
+            assert!(lp.common.pl.cooldowns.is_on_cooldown("test:cart"));
+            assert!(!game.server.use_failed);
+            let key = lp.common.lv.bodies.carts.iter().next().unwrap().0;
+            let base = lp.common.lv.store.base(key).unwrap();
+            assert_eq!(base.position(), Vec3::new(0.5, 64.0 + 0.1, 0.5));
+            assert_eq!(base.yaw, 270.0);
+            let id = base.id.get();
+            assert_eq!(
+                lp.common.lv.bodies.carts.get(key).unwrap().kind,
+                CartKind::Rideable
+            );
+            assert_eq!(cart_key(CartKind::Rideable), base.kind);
 
-        // A second cart in the snapped box is terminal FAIL: no swing, no predict echo, no shrink.
-        lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:minecart", 5));
-        game.server.guest_use = Some(GuestUse::on_block(Hand::Main));
-        game.server.use_failed = false;
-        let swings = lp.common.pl.swings_started;
-        assert!(
-            game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
-                .unwrap()
-        );
-        assert!(game.server.use_failed);
-        assert_eq!(lp.common.pl.swings_started, swings);
-        assert_eq!(lp.common.pl.inventory[0].as_ref().map(|s| s.count), Some(5));
-        assert_eq!(lp.common.lv.bodies.carts.iter().len(), 1);
-        assert_eq!(lp.common.lv.store.base(key).unwrap().id.get(), id);
-    });
+            // A second cart in the snapped box is terminal FAIL: no swing, no predict echo, no shrink.
+            lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:minecart", 5));
+            game.server.guest_use = Some(GuestUse::on_block(Hand::Main));
+            game.server.use_failed = false;
+            let swings = lp.common.pl.swings_started;
+            assert!(
+                game.with_hand(lp, Hand::Main, |game, lp| { game.use_hand(lp, Some(&hit)) })
+                    .unwrap()
+            );
+            assert!(game.server.use_failed);
+            assert_eq!(lp.common.pl.swings_started, swings);
+            assert_eq!(lp.common.pl.inventory[0].as_ref().map(|s| s.count), Some(5));
+            assert_eq!(lp.common.lv.bodies.carts.iter().len(), 1);
+            assert_eq!(lp.common.lv.store.base(key).unwrap().id.get(), id);
+        },
+    );
 }
 /// #14773: Flint and steel and fire charge useOn on a client level ends the
 /// click (returning true), so when held with an unusable off-hand item, the
