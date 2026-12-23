@@ -15,11 +15,13 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: cloud-game-build-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   game:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -100,6 +102,7 @@ jobs:
           retention-days: 7
 
   server:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     # The dedicated server alone, to measure its memory and tick time, with the load bots.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -130,6 +133,7 @@ jobs:
           retention-days: 7
 
   lint:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
@@ -166,6 +170,7 @@ jobs:
         run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going ${{ matrix.args }}
 
   tests:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     # Unit tests of the crates a server memory or tick-time fix touches.
     # Line tables only: backtraces keep file and line (the crash tests read them), linking stays fast.
     env:
@@ -202,3 +207,119 @@ jobs:
           shared-key: cloud-tests-${{ matrix.name }}
           cache-on-failure: true
       - run: cargo test --locked --no-fail-fast ${{ matrix.args }} --lib
+
+  bench-before:
+    # "[bench]" in the pushed commit's message: only the 25-player comparison runs. The "after" server is
+    # a finished run's artifact; this builds the commit under it, with the bots and the tools around it.
+    if: contains(github.event.head_commit.message, '[bench]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 3c502641be86
+          persist-credentials: false
+      - name: The pinned Rust (tools/ci/rust-version)
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: wasm32-unknown-unknown
+      - name: Room for target/ (the hosted image ships tools this build never uses)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: ALSA and udev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cloud-dedicated-server
+          cache-on-failure: true
+      - run: cargo build --locked --profile fast --no-default-features -p sunrise-game --bin sunrise-client
+      - run: cp target/fast/sunrise-client dedicated-client
+      - run: cargo build --locked --profile fast -p sunrise-bots -p sunrise-prepare -p sunrise-server
+      - run: cp dedicated-client target/fast/sunrise-client
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-before
+          path: |
+            target/fast/sunrise-client
+            target/fast/sunrise-bots
+            target/fast/sunrise-prepare
+            target/fast/sunrise-server
+          if-no-files-found: error
+          retention-days: 7
+
+  bench:
+    needs: bench-before
+    name: bench ${{ matrix.round }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - round: 1
+            order: before after vanilla after before
+          - round: 2
+            order: after before vanilla before after
+          - round: 3
+            order: before after vanilla after before
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-before
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
+          run-id: '51318772047'
+          github-token: ${{ github.token }}
+          path: after
+      - name: The game's files from Mojang (they stay in this job)
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/ci')
+          import wire_grim_fetch
+          temp = Path(os.environ['RUNNER_TEMP'])
+          (temp / 'servers').mkdir()
+          wire_grim_fetch.minecraft(temp / 'mc', temp / 'servers')
+          PY
+      - name: Import vanilla and prepare Sunrise's resources
+        run: |
+          cp before/sunrise-bots before/sunrise-prepare before/sunrise-server after/
+          chmod +x before/* after/*
+          python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+          before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" \
+            --root "$PWD"
+      - name: 25 mixed players against each server in turn
+        run: |
+          mkdir -p out; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m
+          n=0
+          for build in ${{ matrix.order }}; do
+            n=$((n+1)); kind=sunrise; [ "$build" = vanilla ] && kind=vanilla
+            bin="$PWD/$build"; [ "$build" = vanilla ] && bin="$PWD/before"
+            echo "== $n $build"
+            SUNRISE_BENCH_BIN="$bin" timeout 400 python3 tools/server_bench.py --servers "$kind" --behaviour mixed \
+              --bots 25 --warmup 45 --seconds 60 --no-profile --out "out/$n-$build.json" | grep -E "^$kind +mixed" || true
+          done
+          test -n "$(ls out)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.round }}
+          path: out/*.json
+          retention-days: 30
