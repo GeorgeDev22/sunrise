@@ -3396,7 +3396,7 @@ fn checked_play(packet: play::Serverbound) -> sunrise_protocol::Result<play::Ser
 /// Packet bodies at least this large are compressed once for every
 /// connection: chunk columns, mostly, which every player near them receives.
 const SHARED_FRAME_MIN: usize = 8 << 10;
-/// The compressed frames kept, in bytes; the oldest go first.
+/// The most compressed frames kept, in bytes; the oldest go first.
 const SHARED_FRAME_BYTES: usize = 32 << 20;
 
 /// Compressed frame contents by the body they were made from: its length,
@@ -3413,12 +3413,39 @@ type FrameKey = (usize, u128, usize);
 /// A frame's contents, made once: whoever asks while another thread
 /// compresses the same body waits for it rather than compressing it again.
 type Frame = Arc<std::sync::OnceLock<Result<Arc<[u8]>, String>>>;
+struct KeptFrame {
+    frame: Frame,
+    /// Asked for since the last [`FrameCache::drop_unused`].
+    used: bool,
+}
 #[derive(Default)]
 struct FrameCache {
-    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>, // LOOKUP
+    frames: crate::fast_hash::FxHashMap<FrameKey, KeptFrame>, // LOOKUP
     order: std::collections::VecDeque<FrameKey>,
     /// The bytes of the frames made and still here.
     bytes: usize,
+}
+impl FrameCache {
+    fn remove(&mut self, key: &FrameKey) {
+        let made = self.frames.remove(key);
+        self.bytes -= made
+            .and_then(|kept| kept.frame.get()?.as_ref().ok().map(|c| c.len()))
+            .unwrap_or(0);
+    }
+    /// Drop the frames nobody asked for since the last call.
+    fn drop_unused(&mut self) {
+        for key in std::mem::take(&mut self.order) {
+            let used = self
+                .frames
+                .get_mut(&key)
+                .is_some_and(|kept| std::mem::take(&mut kept.used));
+            if used {
+                self.order.push_back(key);
+            } else {
+                self.remove(&key);
+            }
+        }
+    }
 }
 impl SharedFrames {
     fn get() -> &'static Self {
@@ -3460,11 +3487,16 @@ impl SharedFrames {
         let hash = xxhash_rust::xxh3::xxh3_128_with_secret(body, &self.secret);
         let key = (body.len(), hash, threshold);
         let mut cache = self.cache();
-        if let Some(frame) = cache.frames.get(&key) {
-            return (key, frame.clone());
+        if let Some(kept) = cache.frames.get_mut(&key) {
+            kept.used = true;
+            return (key, kept.frame.clone());
         }
         let frame = Frame::default();
-        cache.frames.insert(key, frame.clone());
+        let kept = KeptFrame {
+            frame: frame.clone(),
+            used: true,
+        };
+        cache.frames.insert(key, kept);
         cache.order.push_back(key);
         (key, frame)
     }
@@ -3489,7 +3521,7 @@ impl SharedFrames {
             && cache
                 .frames
                 .get(&key)
-                .is_some_and(|f| Arc::ptr_eq(f, frame))
+                .is_some_and(|kept| Arc::ptr_eq(&kept.frame, frame))
         {
             match contents {
                 Ok(contents) => cache.bytes += contents.len(),
@@ -3501,10 +3533,7 @@ impl SharedFrames {
             while cache.bytes > self.limit
                 && let Some(old) = cache.order.pop_front()
             {
-                let made = cache.frames.remove(&old);
-                cache.bytes -= made
-                    .and_then(|f| f.get()?.as_ref().ok().map(|c| c.len()))
-                    .unwrap_or(0);
+                cache.remove(&old);
             }
         }
         contents.clone().map_err(sunrise_protocol::Error::new)
@@ -3514,6 +3543,11 @@ impl SharedFrames {
 /// The compressed frames shared by every connection: how many and their bytes.
 pub fn shared_frame_census() -> (usize, usize) {
     SharedFrames::get().census()
+}
+
+/// Drop the compressed frames no connection asked for since the last call.
+pub(super) fn drop_unused_shared_frames() {
+    SharedFrames::get().cache().drop_unused();
 }
 
 /// Frame one packet body into `out`: a large one compressed through
@@ -4685,10 +4719,34 @@ mod tests {
             cache
                 .frames
                 .values()
-                .map(|f| f.get().unwrap().as_ref().unwrap().len())
+                .map(|kept| kept.frame.get().unwrap().as_ref().unwrap().len())
                 .sum::<usize>()
         );
         assert!(cache.bytes <= first * 2);
+    }
+
+    #[test]
+    fn shared_frames_go_once_unused_between_two_sweeps() {
+        let frames = SharedFrames::new(usize::MAX);
+        let (sent_again, sent_once) = ([1; 9000], [2; 9000]);
+        let kept = frames.contents(&sent_again, 256).unwrap();
+        frames.contents(&sent_once, 256).unwrap();
+        frames.cache().drop_unused();
+        assert_eq!(frames.census().0, 2);
+        frames.contents(&sent_again, 256).unwrap();
+        frames.cache().drop_unused();
+        assert_eq!(frames.census(), (1, kept.len()));
+        assert!(Arc::ptr_eq(
+            &kept,
+            &frames.contents(&sent_again, 256).unwrap()
+        ));
+        // One still being compressed when it goes is never charged.
+        let (key, slot) = frames.frame_slot(&sent_once, 256);
+        frames.cache().drop_unused();
+        frames.cache().drop_unused();
+        frames.fill_frame(key, &slot, &sent_once).unwrap();
+        assert_eq!(frames.census(), (0, 0));
+        assert!(frames.cache().order.is_empty());
     }
 
     #[test]

@@ -4,6 +4,10 @@
 use super::*;
 use crate::store::{occupant::ServerOccupant, riding::RidingGraph};
 
+/// Ticks between two sweeps of the encoded chunk data: data nothing sent for one to two of
+/// these (30 to 60 s) is dropped, and made again if a player needs it later.
+const CHUNK_DATA_SWEEP_TICKS: u64 = 600;
+
 impl Hub {
     // ---- per tick ------------------------------------------------------
 
@@ -416,6 +420,10 @@ impl Hub {
 
     /// After every level: `PlayerList.tick`.
     pub fn end_tick(&mut self) {
+        if self.ticks.is_multiple_of(CHUNK_DATA_SWEEP_TICKS) {
+            self.encoder.drop_unused();
+            crate::lan::conn::drop_unused_shared_frames();
+        }
         let latencies: Vec<_> = self
             .guests
             .iter()

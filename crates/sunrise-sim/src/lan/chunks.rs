@@ -111,6 +111,8 @@ struct Heights {
     shape: LevelShape,
     sections: Vec<std::sync::Weak<Section>>,
     maps: ColumnHeightmaps,
+    /// Read or made since the last [`ChunkEncoder::drop_unused`].
+    used: bool,
 }
 
 /// Heightmap type ids with their packed long arrays.
@@ -119,18 +121,21 @@ type ColumnHeightmaps = Arc<Vec<(i32, Vec<i64>)>>;
 /// A column's cached heightmaps, while it holds the sections and shape they were made
 /// from.
 fn cached_heights(
-    heights: &FxHashMap<(i32, i32), Heights>, // LOOKUP
+    heights: &mut FxHashMap<(i32, i32), Heights>, // LOOKUP
     shape: LevelShape,
     chunk: &Chunk,
 ) -> Option<ColumnHeightmaps> {
-    let h = heights.get(&(chunk.x, chunk.z))?;
+    let h = heights.get_mut(&(chunk.x, chunk.z))?;
     let same = h.shape == shape
         && h.sections.len() == chunk.sections.len()
         && h.sections
             .iter()
             .zip(&chunk.sections)
             .all(|(w, s)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(s)));
-    same.then(|| h.maps.clone())
+    same.then(|| {
+        h.used = true;
+        h.maps.clone()
+    })
 }
 
 /// Cache a column's heightmaps with the sections and shape they were made from,
@@ -154,6 +159,7 @@ fn keep_heights(
             shape,
             sections: sections.iter().map(Arc::downgrade).collect(),
             maps: maps.clone(),
+            used: true,
         },
     );
 }
@@ -168,6 +174,20 @@ struct Encoded {
     non_air: bool,
     /// LevelChunkSection.write, and its block entity blocks.
     wire: Option<(Arc<[u8]>, Entities)>,
+    /// `wire` was read or made since the last [`ChunkEncoder::drop_unused`].
+    wire_used: bool,
+}
+
+impl Encoded {
+    fn read_wire(&mut self) -> Option<(Arc<[u8]>, Entities)> {
+        self.wire_used = true;
+        self.wire.clone()
+    }
+
+    fn keep_wire(&mut self, wire: (Arc<[u8]>, Entities)) {
+        self.wire_used = true;
+        self.wire = Some(wire);
+    }
 }
 
 /// A section's blocks that have a block entity type, as (index, state) in
@@ -649,7 +669,7 @@ impl ChunkEncoder {
         tables: &crate::save::SaveTables,
     ) -> ColumnHeightmaps {
         let mut heights = self.heights.lock().unwrap();
-        if let Some(maps) = cached_heights(&heights, layout.shape, chunk) {
+        if let Some(maps) = cached_heights(&mut heights, layout.shape, chunk) {
             return maps;
         }
         let (min_y, height) = layout.level();
@@ -668,6 +688,23 @@ impl ChunkEncoder {
             &maps,
         );
         maps
+    }
+
+    /// Drop the entries of the sections no longer resident, and the encoded sections and
+    /// heightmaps nothing read since the last call.
+    pub(super) fn drop_unused(&self) {
+        // ORDER-FREE: each entry is kept or dropped by its own state only
+        self.cache.lock().unwrap().retain(|_, e| {
+            if !std::mem::take(&mut e.wire_used) {
+                e.wire = None;
+            }
+            e.section.strong_count() > 0
+        });
+        // ORDER-FREE: each entry is kept or dropped by its own state only
+        self.heights
+            .lock()
+            .unwrap()
+            .retain(|_, h| std::mem::take(&mut h.used));
     }
 
     /// The section entries and the column heightmaps cached, each as (entries, bytes).
@@ -728,6 +765,7 @@ impl ChunkEncoder {
                 section: Arc::downgrade(section),
                 non_air: self.non_air(section),
                 wire: None,
+                wire_used: false,
             })
     }
 
@@ -748,11 +786,11 @@ impl ChunkEncoder {
 
     /// A section on the wire, from the cache or encoded now.
     fn section_wire(&self, section: &Arc<Section>) -> (Arc<[u8]>, Entities) {
-        if let Some(wire) = self.cached(section, |e| e.wire.clone()) {
+        if let Some(wire) = self.cached(section, Encoded::read_wire) {
             return wire;
         }
         let wire = self.coder.wire(section);
-        self.cached(section, |e| e.wire = Some(wire.clone()));
+        self.cached(section, |e| e.keep_wire(wire.clone()));
         wire
     }
     pub fn entity_type(&self, state: u32) -> Option<i32> {
@@ -974,13 +1012,13 @@ impl ChunkEncoder {
     fn job(&self, layout: &Layout, columns: &[&Chunk]) -> Option<Warm> {
         let stale: Vec<((i32, i32), Vec<Arc<Section>>)> = match &self.tables {
             Some(_) => {
-                let heights = self.heights.lock().unwrap();
+                let mut heights = self.heights.lock().unwrap();
                 let mut seen = crate::fast_hash::FxHashSet::default(); // LOOKUP
                 columns
                     .iter()
                     .filter(|c| {
                         seen.insert((c.x, c.z))
-                            && cached_heights(&heights, layout.shape, c).is_none()
+                            && cached_heights(&mut heights, layout.shape, c).is_none()
                     })
                     .map(|c| ((c.x, c.z), c.sections.clone()))
                     .collect()
@@ -1034,7 +1072,7 @@ impl ChunkEncoder {
         let mut cache = self.cache.lock().unwrap();
         for (s, done) in job.sections.iter().zip(&job.done) {
             if let Some(wire) = done.get() {
-                self.entry(&mut cache, s).wire = Some(wire.clone());
+                self.entry(&mut cache, s).keep_wire(wire.clone());
             }
         }
     }
@@ -2867,6 +2905,45 @@ mod tests {
         warmed.warm(LevelShape::OVERWORLD, &chunks);
         assert_eq!(bodies(&warmed), expected);
         warmed.warm(LevelShape::OVERWORLD, &[]);
+    }
+
+    #[test]
+    fn encoded_chunk_data_goes_once_unused_or_unloaded() {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(3, 70, 4, 1);
+        let mut encoder = encoder();
+        encoder.tables = Some(Arc::new(crate::save::SaveTables::for_heightmaps(
+            crate::assets::Properties::for_tests(&[
+                (true, false, false, false),
+                (false, false, true, true),
+                (false, true, true, true),
+            ]),
+        )));
+        let layout = Layout::of(LevelShape::OVERWORLD);
+        // Sections, those with their bytes, and columns with their heightmaps.
+        let kept = || {
+            let cache = encoder.cache.lock().unwrap();
+            (
+                cache.len(),
+                cache.values().filter(|e| e.wire.is_some()).count(),
+                encoder.heights.lock().unwrap().len(),
+            )
+        };
+        let section = chunk.sections[8].clone();
+        let wire = encoder.section_wire(&section).0;
+        let maps = encoder.heightmaps_of(&layout, &chunk);
+        encoder.drop_unused();
+        assert_eq!(kept(), (1, 1, 1));
+        assert!(Arc::ptr_eq(&encoder.heightmaps_of(&layout, &chunk), &maps));
+        encoder.drop_unused();
+        assert_eq!(kept(), (1, 0, 1));
+        encoder.drop_unused();
+        assert_eq!(kept(), (1, 0, 0));
+        assert_eq!(encoder.section_wire(&section).0, wire);
+        assert_eq!(encoder.heightmaps_of(&layout, &chunk), maps);
+        drop((chunk, section));
+        encoder.drop_unused();
+        assert_eq!(kept().0, 0);
     }
 
     #[test]
