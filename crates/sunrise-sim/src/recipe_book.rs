@@ -491,7 +491,7 @@ impl Book {
     /// of ghost slots and the overlay).
     pub fn items_of(&self, ingredient: &Ingredient) -> Vec<String> {
         ingredient.shown.as_ref().map_or_else(
-            || ingredient.order.clone(),
+            || ingredient.order.as_ref().clone(),
             |stacks| stacks.iter().map(|stack| stack.item.to_string()).collect(),
         )
     }
