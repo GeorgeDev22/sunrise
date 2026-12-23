@@ -306,11 +306,19 @@ fn a_guest_touches_the_items_vanillas_pickup_area_meets_in_section_order() {
                 assert_eq!(on_ground(game, lp, &[id]) == 0, touched, "{item} at {at:?}");
             }
             take_inventory(game);
-            for item in ["minecraft:gravel", "minecraft:clay", "minecraft:gravel"] {
-                game.spawn_item(lp, ItemStack::new(item, 1), [3.0, 64.0, 5.0], [0.0; 3], 0);
+            // The clay lies in the section below the others'.
+            for (item, y) in [
+                ("minecraft:gravel", 64.0),
+                ("minecraft:clay", 63.5),
+                ("minecraft:sand", 64.0),
+            ] {
+                game.spawn_item(lp, ItemStack::new(item, 1), [3.0, y, 5.0], [0.0; 3], 0);
             }
             game.guest_pickups(lp, gi);
-            assert_eq!(take_inventory(game), ["minecraft:gravel", "minecraft:clay"]);
+            assert_eq!(
+                take_inventory(game),
+                ["minecraft:clay", "minecraft:gravel", "minecraft:sand"]
+            );
         });
     });
 }
