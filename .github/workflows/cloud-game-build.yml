@@ -173,6 +173,15 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sim
+            args: -p sunrise-items -p sunrise-world -p sunrise-level -p sunrise-sim
+          - name: gameplay
+            args: -p sunrise-gameplay-common -p sunrise-gameplay -p sunrise-client
+    name: tests (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v7
         with:
@@ -190,8 +199,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: cloud-game-tests
+          shared-key: cloud-tests-${{ matrix.name }}
           cache-on-failure: true
-      - run: cargo test --locked --no-fail-fast -p sunrise-items -p sunrise-world -p sunrise-level -p sunrise-sim --lib
-      - if: always()
-        run: cargo test --locked --no-fail-fast -p sunrise-gameplay-common -p sunrise-gameplay -p sunrise-client --lib
+      - run: cargo test --locked --no-fail-fast ${{ matrix.args }} --lib
