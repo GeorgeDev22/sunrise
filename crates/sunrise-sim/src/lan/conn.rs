@@ -4736,7 +4736,15 @@ mod tests {
         frames.contents(&sent_again, 256).unwrap();
         frames.cache().drop_unused();
         assert_eq!(frames.census(), (1, kept.len()));
+        assert!(Arc::ptr_eq(
+            &kept,
+            &frames.contents(&sent_again, 256).unwrap()
+        ));
+        // One still being compressed when it goes is never charged.
+        let (key, slot) = frames.frame_slot(&sent_once, 256);
         frames.cache().drop_unused();
+        frames.cache().drop_unused();
+        frames.fill_frame(key, &slot, &sent_once).unwrap();
         assert_eq!(frames.census(), (0, 0));
         assert!(frames.cache().order.is_empty());
     }

@@ -2908,27 +2908,42 @@ mod tests {
     }
 
     #[test]
-    fn an_encoded_section_goes_once_unused_or_unloaded() {
+    fn encoded_chunk_data_goes_once_unused_or_unloaded() {
         let mut chunk = Chunk::empty(0, 0);
         chunk.set(3, 70, 4, 1);
-        let encoder = encoder();
-        let wires = || {
+        let mut encoder = encoder();
+        encoder.tables = Some(Arc::new(crate::save::SaveTables::for_heightmaps(
+            crate::assets::Properties::for_tests(&[
+                (true, false, false, false),
+                (false, false, true, true),
+                (false, true, true, true),
+            ]),
+        )));
+        let layout = Layout::of(LevelShape::OVERWORLD);
+        // Sections, those with their bytes, and columns with their heightmaps.
+        let kept = || {
             let cache = encoder.cache.lock().unwrap();
             (
                 cache.len(),
                 cache.values().filter(|e| e.wire.is_some()).count(),
+                encoder.heights.lock().unwrap().len(),
             )
         };
         let section = chunk.sections[8].clone();
-        let sent = encoder.section_wire(&section).0;
+        let wire = encoder.section_wire(&section).0;
+        let maps = encoder.heightmaps_of(&layout, &chunk);
         encoder.drop_unused();
-        assert_eq!(wires(), (1, 1));
+        assert_eq!(kept(), (1, 1, 1));
+        assert!(Arc::ptr_eq(&encoder.heightmaps_of(&layout, &chunk), &maps));
         encoder.drop_unused();
-        assert_eq!(wires(), (1, 0));
-        assert_eq!(encoder.section_wire(&section).0, sent);
+        assert_eq!(kept(), (1, 0, 1));
+        encoder.drop_unused();
+        assert_eq!(kept(), (1, 0, 0));
+        assert_eq!(encoder.section_wire(&section).0, wire);
+        assert_eq!(encoder.heightmaps_of(&layout, &chunk), maps);
         drop((chunk, section));
         encoder.drop_unused();
-        assert_eq!(wires(), (0, 0));
+        assert_eq!(kept().0, 0);
     }
 
     #[test]
