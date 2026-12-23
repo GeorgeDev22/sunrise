@@ -217,7 +217,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 3c502641be86
+          ref: 3c502641be869f53904b0fe01bd9c9c9674f7349
           persist-credentials: false
       - name: The pinned Rust (tools/ci/rust-version)
         id: rust
