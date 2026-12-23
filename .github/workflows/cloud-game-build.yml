@@ -162,7 +162,8 @@ jobs:
           shared-key: cloud-lint-${{ matrix.name }}
           cache-on-failure: true
       - run: cargo fmt --all -- --check
-      - run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going ${{ matrix.args }}
+      - if: ${{ !cancelled() }}
+        run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going ${{ matrix.args }}
 
   tests:
     # Unit tests of the crates a server memory or tick-time fix touches.
