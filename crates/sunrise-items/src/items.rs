@@ -1483,11 +1483,113 @@ impl Items {
         overlay: &PackOverlay,
         defaults: &ItemDefaults,
     ) -> Result<Self> {
-        let mut items = Self::load_registry(root, registry, facts, overlay, defaults)?;
+        let mut items = Self::load_registry(
+            root,
+            registry,
+            facts,
+            overlay,
+            defaults,
+            LoadEntityTags::Prepared,
+        )?;
         items.songs = Arc::new(load_songs(root)?);
         items.load_resource_registries(root, overlay, defaults)?;
         items.load_table_loot(root, overlay, defaults)?;
         Ok(items)
+    }
+
+    /// Verification build only: every field of two registries, maps sorted.
+    pub fn verify_same(&self, old: &Self) {
+        use std::collections::{BTreeMap, BTreeSet};
+        fn sets(map: &HashMap<String, HashSet<String>>) -> String {
+            let map: BTreeMap<_, BTreeSet<_>> =
+                map.iter().map(|(k, v)| (k, v.iter().collect())).collect();
+            format!("{map:?}")
+        }
+        fn sorted<K: Ord, V: std::fmt::Debug, S>(map: &HashMap<K, V, S>) -> String
+        where
+            K: std::fmt::Debug,
+        {
+            let map: BTreeMap<_, _> = map.iter().collect();
+            format!("{map:?}")
+        }
+        let fields = |i: &Self| -> Vec<(&'static str, String)> {
+            let visible: BTreeMap<_, _> = i
+                .mob_visibility
+                .iter()
+                .map(|(id, (slot, v))| {
+                    (
+                        id,
+                        (
+                            slot,
+                            v.visibility.to_bits(),
+                            v.targeting.iter().collect::<BTreeSet<_>>(),
+                        ),
+                    )
+                })
+                .collect();
+            vec![
+                ("items", sorted(&i.items)),
+                ("block_items", sorted(&i.block_items)),
+                ("stew_effects", sorted(&i.suspicious_stew_effects)),
+                ("stew_items", format!("{:?}", i.stew_items)),
+                ("component_registry", format!("{:?}", i.component_registry)),
+                ("component_defaults", i.component_defaults.len().to_string()),
+                ("mob_visibility", format!("{visible:?}")),
+                ("order", format!("{:?}", i.order)),
+                ("registry_order", format!("{:?}", i.registry_order)),
+                ("block_tags", sets(&i.block_tags)),
+                ("block_tag_flags", format!("{:?}", i.block_tag_flags)),
+                ("item_tags", sets(&i.item_tags)),
+                ("fluid_tags", sets(&i.fluid_tags)),
+                ("item_tag_order", sorted(&i.item_tag_order)),
+                ("item_tag_names", i.item_tag_names.is_some().to_string()),
+                ("tags_loaded", format!("{:?}", i.tags_loaded)),
+                ("block_tag_order", sorted(&i.block_tag_order)),
+                ("fluid_tag_order", sorted(&i.fluid_tag_order)),
+                ("biome_tag_order", sorted(&i.biome_tag_order)),
+                ("enchantment_tag_order", sorted(&i.enchantment_tag_order)),
+                ("instrument_tag_order", sorted(&i.instrument_tag_order)),
+                ("structure_tag_order", sorted(&i.structure_tag_order)),
+                ("potion_tag_order", sorted(&i.potion_tag_order)),
+                ("damage_type_tag_order", sorted(&i.damage_type_tag_order)),
+                ("world_clock_tag_order", sorted(&i.world_clock_tag_order)),
+                ("entity_ids", format!("{:?}", i.entity_type_tags.ids())),
+                ("entity_ordered", sorted(i.entity_type_tags.ordered())),
+                ("entity_members", sets(i.entity_type_tags.members())),
+                ("game_event_tags", sets(&i.game_event_tags)),
+                ("songs", i.songs.len().to_string()),
+                ("instruments", i.instruments.len().to_string()),
+                ("enchantments", i.enchantments.list.len().to_string()),
+            ]
+        };
+        let mut bytes = 0;
+        for ((name, new), (_, old)) in fields(self).into_iter().zip(fields(old)) {
+            bytes += new.len();
+            if new != old {
+                let at = new
+                    .bytes()
+                    .zip(old.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                let near = |s: &str| {
+                    String::from_utf8_lossy(
+                        &s.as_bytes()[at.saturating_sub(200)..(at + 200).min(s.len())],
+                    )
+                    .into_owned()
+                };
+                eprintln!(
+                    "VERIFY-ITEMS DIFFERENT {name}\nnew: {}\nold: {}",
+                    near(&new),
+                    near(&old)
+                );
+                panic!("VERIFY-ITEMS DIFFERENT {name}");
+            }
+        }
+        eprintln!(
+            "VERIFY-ITEMS same: {} items, {} item tags, {bytes} bytes compared",
+            self.items.len(),
+            self.item_tags.len()
+        );
     }
 
     /// The item registry a world's data packs see, before admitting dependent registries: this
@@ -1523,12 +1625,13 @@ impl Items {
         Ok(items)
     }
 
-    fn load_registry(
+    pub fn load_registry(
         root: &Path,
         registry: &BlockRegistry,
         facts: &BlockFacts,
         overlay: &PackOverlay,
         defaults: &ItemDefaults,
+        entity_tags: LoadEntityTags<'_>,
     ) -> Result<Self> {
         let mut block_for_item: FxHashMap<&str, BlockStateId> = FxHashMap::default(); // LOOKUP
         for (i, s) in facts.states.iter().enumerate() {
@@ -1547,10 +1650,15 @@ impl Items {
                 block_for_item.entry(item).or_insert(state);
             }
         }
-        let mut items =
-            Self::load_with(root, &block_for_item, &bindings, overlay, defaults, |id| {
-                registry.default_state(id).is_some()
-            })?;
+        let mut items = Self::load_with(
+            root,
+            &block_for_item,
+            &bindings,
+            overlay,
+            defaults,
+            entity_tags,
+            |id| registry.default_state(id).is_some(),
+        )?;
         items.block_items = Arc::new(
             facts
                 .states
@@ -1659,6 +1767,7 @@ impl Items {
             &bindings,
             overlay,
             defaults,
+            LoadEntityTags::Prepared,
             |id| block_items.contains_key(id),
         )?;
         Ok((items, block_items))
@@ -1670,10 +1779,11 @@ impl Items {
         bindings: &BlockBindings,
         overlay: &PackOverlay,
         defaults: &ItemDefaults,
+        entity_tags: LoadEntityTags<'_>,
         contains_block: impl Fn(&str) -> bool,
     ) -> Result<Self> {
         let (component_registry, entity_type_tags) =
-            ingredient_defaults::component_tables(root, overlay, LoadEntityTags::Prepared)?;
+            ingredient_defaults::component_tables(root, overlay, entity_tags)?;
         let by_item = |name: &str| -> Result<FxHashMap<String, String>> {
             // LOOKUP
             let path = root.join(name);

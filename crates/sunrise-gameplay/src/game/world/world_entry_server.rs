@@ -576,6 +576,18 @@ impl crate::game::ServerGame<'_> {
                 LoadEntityTags::Frozen(self.common.res.items().entity_type_tags.ids())
             },
         )?;
+        items.verify_same(&Items::load_registry(
+            root,
+            self.common.pack.assets.registry,
+            self.common.res.facts(),
+            &tag_files,
+            self.common.res.item_defaults(),
+            if reload {
+                LoadEntityTags::Reload(&self.items().entity_type_tags)
+            } else {
+                LoadEntityTags::Frozen(self.common.res.items().entity_type_tags.ids())
+            },
+        )?);
         if reload {
             items.retain_unbound_tags(self.items());
         }
