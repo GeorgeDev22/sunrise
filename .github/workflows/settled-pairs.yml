@@ -1,46 +1,23 @@
 # Fork only: the tick without its repeated scans, checked and measured.
-name: tick rescans
+name: settled pairs
 on:
   push:
-    branches: ['tick-rescans-ci']
+    branches: ['settled-pairs']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: tick-rescans
+  group: settled-pairs
   cancel-in-progress: true
 jobs:
-  server:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@v7
-        with: {persist-credentials: false}
-      - id: rust
-        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: stack-stack
-          cache-on-failure: true
-      - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
-      - uses: actions/upload-artifact@v7
-        with: {name: server-rescans, path: target/release/sunrise-client, retention-days: 7}
   bench:
-    needs: server
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        kind: [explore, settled]
-        round: [1, 2, 3, 4, 5]
+        pair: [stack rescans, rescans stack, stack stack]
+        round: [1, 2, 3, 4]
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -76,7 +53,11 @@ jobs:
           github-token: ${{ github.token }}
           path: tools-bin
       - uses: actions/download-artifact@v4
-        with: {name: server-rescans, path: rescans}
+        with:
+          name: server-rescans
+          run-id: '51666025662'
+          github-token: ${{ github.token }}
+          path: rescans
       - name: The game's files from Mojang (they stay in this job)
         run: |
           python3 - <<'PY'
@@ -100,19 +81,15 @@ jobs:
           tar -C target/release -xzf tools-bin/sunrise-linux-x86_64-fast.tar.gz sunrise-perf; cp target/release/sunrise-perf target/fast/
           lscpu | grep -E 'Model name|^CPU'
           bench() { SUNRISE_BENCH_BIN="$PWD/$1" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "$2" "${@:3}" | tail -5; }
-          if [ ${{ matrix.kind }} = explore ]; then
-            order="stack rescans rescans stack"; [ $((${{ matrix.round }} % 2)) = 0 ] && order="rescans stack stack rescans"
-            n=0; for run in $order; do n=$((n+1)); bench $run "out/$run-$n.json" --behaviour explore --bots 16 --warmup 30 --seconds 60; done
-          else
-            # Side by side, so both see the same machine.
-            cp -al "$PWD" ../second
-            (cd ../second && bench rescans "$OLDPWD/out/rescans-1.json" --behaviour walk --bots 25 --warmup 120 --seconds 180) &
-            bench stack out/stack-1.json --behaviour walk --bots 25 --warmup 120 --seconds 180
-            wait
-          fi
+          # Side by side, so both see the same machine; the first one runs from the copy.
+          set -- ${{ matrix.pair }}
+          cp -al "$PWD" ../second
+          (cd ../second && bench $1 "$OLDPWD/out/copy-$1.json" --behaviour walk --bots 25 --warmup 120 --seconds 180) &
+          bench $2 "out/main-$2.json" --behaviour walk --bots 25 --warmup 120 --seconds 180
+          wait
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: pair-${{ matrix.kind }}-${{ matrix.round }}
+          name: settled-${{ matrix.pair }}-${{ matrix.round }}
           path: out/*
           retention-days: 30
