@@ -30,6 +30,17 @@ fn borrow(region: &Region) -> [[Option<&Chunk>; 3]; 3] {
         .map(|row| row.each_ref().map(|chunk| chunk.as_deref()))
 }
 
+/// Experiment only: how many times deeper the queues are.
+fn queue_depth() -> usize {
+    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("SUNRISE_QUEUE_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
 /// How long a worker waits with nothing to do before it gives back its
 /// generator's scratch buffers ([`ChunkGenerator::idle`]).
 pub const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3031,7 +3042,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                         || generating.contains(&(x, z))
                 });
             }
-            if self.state.decorates && self.state.decorating < workers * 2 {
+            if self.state.decorates && self.state.decorating < workers * 2 * queue_depth() {
                 let wants = |s: &ChunkState, x: i32, z: i32| {
                     !s.decorated.contains(&(x, z))
                         && !world.chunks.contains_key(&(x, z))
@@ -3073,7 +3084,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                 let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default(); // LOOKUP
                 let mut initialized = Vec::new();
                 while let Some(std::cmp::Reverse((_, x, z))) = wanted.pop() {
-                    if self.state.decorating >= workers * 2 {
+                    if self.state.decorating >= workers * 2 * queue_depth() {
                         break;
                     }
                     if self.state.decoration_order.blocked(x, z, |nx, nz| {
@@ -3170,7 +3181,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
     }
     /// Schedule queued whole-column light jobs once all neighbours exist, nearest first.
     fn schedule_light(&mut self, world: &mut World) {
-        let room = (self.state.workers * 4).saturating_sub(self.state.lighting.len());
+        let room = (self.state.workers * 4 * queue_depth()).saturating_sub(self.state.lighting.len());
         if room == 0 {
             return;
         }
@@ -3271,7 +3282,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
             decorates: self.state.decorates,
             remote: self.state.remote,
         };
-        if let Some(wanted) = self.state.generation_scan.candidates(input, workers * 3) {
+        if let Some(wanted) = self.state.generation_scan.candidates(input, workers * 3 * queue_depth()) {
             for (_, x, z) in wanted {
                 self.state.generating.insert((x, z));
                 self.submit(Some((x, z)), 0, Job::Generate(x, z));
