@@ -121,8 +121,9 @@ mod tests {
         assert!(cache.any(&map, |id| id == 7));
         map.remove(&(0, 0));
         assert!(!cache.any(&map, |id| id == 7));
-        cache.clear();
         map.insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+        assert!(!cache.any(&map, |id| id == 7));
+        cache.clear(); // resource reload: the same blocks, with changed facts
         assert!(cache.any(&map, |id| id == 0));
     }
 

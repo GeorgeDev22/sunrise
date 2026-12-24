@@ -1327,6 +1327,7 @@ mod tests {
         let marks = vec![[3, 40, 5]];
         let mut chunk = Chunk::empty(0, 0);
         chunk.postprocess = marks.clone();
+        chunk.lit = true;
         map.insert((0, 0), Arc::new(chunk));
         for x in -1..=1 {
             for z in -1..=1 {
@@ -1339,6 +1340,7 @@ mod tests {
                 }
             }
         }
+        Arc::make_mut(map.get_mut(&(0, 0)).unwrap()).lit = false;
         assert!(map.marked_keys_ordered().is_empty(), "not lit yet");
         Arc::make_mut(map.get_mut(&(0, 0)).unwrap()).lit = true;
         assert_eq!(map.marked_keys_ordered(), [(0, 0)]);
