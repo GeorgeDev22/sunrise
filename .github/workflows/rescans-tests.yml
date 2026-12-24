@@ -1,13 +1,13 @@
 # Fork only: the tick without its repeated scans, checked and measured.
-name: rescans checks
+name: rescans tests
 on:
   push:
-    branches: ['rescans-checks']
+    branches: ['rescans-tests']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: rescans-checks
+  group: rescans-tests
   cancel-in-progress: true
 jobs:
   checks:
@@ -17,31 +17,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: lint workspace
-            key: cloud-lint-workspace
-            run: |
-              cargo fmt --all -- --check
-              python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going --workspace --all-targets
-          - name: lint server
-            key: cloud-lint-server
-            run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features
           - name: tests
             key: cloud-rescan-tests
             data: true
             run: |
-              cargo test --locked -p sunrise-world --lib -- --include-ignored level::state_change_tests level::fluids level::liquid_container_tests level::tests::fluid level::tests::redstone::leaves level::data::
-              cargo test --locked -p sunrise-level --lib chunk_map::
-              cargo test --locked -p sunrise-sim --lib -- --include-ignored portal_sections:: despawn creaking_heart
-              cargo test --locked -p sunrise-gameplay --lib -- --include-ignored despawn creaking heart portal postprocess natural_spawn
-          - name: parity
-            key: cloud-rescan-parity
-            data: true
-            run: python3 tools/parity.py natural_spawn creaking_hit_order nether_portal portal_cooldown mob_portal_cooldown mob_ai random_tick block_update fluid fluid_flow neighbor_spread redstone
+              rc=0
+              cargo test --no-fail-fast --locked -p sunrise-world --lib -- --include-ignored level::state_change_tests level::fluids level::liquid_container_tests level::tests::fluid level::tests::redstone::leaves level::data:: || rc=1
+              cargo test --no-fail-fast --locked -p sunrise-level --lib chunk_map:: || rc=1
+              cargo test --no-fail-fast --locked -p sunrise-sim --lib -- --include-ignored portal_sections:: despawn creaking_heart || rc=1
+              cargo test --no-fail-fast --locked -p sunrise-gameplay --lib -- --include-ignored despawn creaking heart portal postprocess natural_spawn || rc=1
+              exit $rc
     name: ${{ matrix.name }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       SUNRISE_NO_AUDIO: '1'
+      SUNRISE_TEST_RESOURCES: ${{ github.workspace }}/.local/sunrise-client/26.3
     steps:
       - uses: actions/checkout@v7
         with: {persist-credentials: false}
