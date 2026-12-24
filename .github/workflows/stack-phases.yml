@@ -1,0 +1,120 @@
+# Fork only: how fast each server makes new terrain, and where Sunrise's time goes.
+name: tick phases
+on:
+  push:
+    branches: ['stack-phases']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stack-phases
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - {name: explore, args: '--behaviour explore --bots 16 --warmup 30'}
+          - {name: settled, args: '--behaviour walk --bots 25 --warmup 180'}
+        round: [1, 2]
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-before
+          run-id: '51569106698'
+          github-token: ${{ github.token }}
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
+          run-id: '51322896147'
+          github-token: ${{ github.token }}
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-stack
+          run-id: '51648588415'
+          github-token: ${{ github.token }}
+          path: after
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-linux-x86_64-fast
+          run-id: '51322896147'
+          github-token: ${{ github.token }}
+          path: tools-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
+          run-id: '51581111009'
+          github-token: ${{ github.token }}
+          path: quick
+      - name: SteelMC's release and its default configuration
+        run: |
+          mkdir steel && cd steel
+          curl -fsSL --retry 5 --retry-all-errors -o steel-linux \
+            'https://github.com/Steel-Foundation/SteelMC/releases/download/v0.17.3%2Bmc26.3/steel-linux'
+          echo '2ed150bdadb84247a6c3a9548adc4f2af6de6c3e4dd189342511d39763d8bdeb  steel-linux' | sha256sum -c
+          for file in config.toml worlds.toml; do
+            curl -fsSL --retry 5 --retry-all-errors -o "$file" \
+              "https://raw.githubusercontent.com/Steel-Foundation/SteelMC/2f45e16d04582e7dc728e333874f6d1fb2b18d31/package-content/$file"
+          done
+      - name: The game's files from Mojang (they stay in this job)
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/ci')
+          import wire_grim_fetch
+          temp = Path(os.environ['RUNNER_TEMP'])
+          (temp / 'servers').mkdir()
+          wire_grim_fetch.minecraft(temp / 'mc', temp / 'servers')
+          PY
+      - name: Import vanilla and prepare Sunrise's resources
+        run: |
+          cp before/sunrise-bots before/sunrise-prepare before/sunrise-server after/; cp before/sunrise-bots before/sunrise-prepare before/sunrise-server quick/; chmod +x quick/*
+          chmod +x before/* after/* steel/steel-linux
+          python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+          before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" \
+            --root "$PWD"
+      - name: Sunrise with its own profiler
+        run: |
+          mkdir -p out target/release target/fast
+          tar -C target/release -xzf tools-bin/sunrise-linux-x86_64-fast.tar.gz sunrise-perf
+          cp target/release/sunrise-perf target/fast/; cp target/release/sunrise-perf after/
+          lscpu | grep -E 'Model name|^CPU'
+          for run in plain profiled; do
+            extra=--no-profile; [ "$run" = profiled ] && extra=--profile
+            SUNRISE_BENCH_BIN="$PWD/after" timeout 500 python3 tools/server_bench.py --servers sunrise \
+              ${{ matrix.scenario.args }} --seconds 60 $extra --out "out/$run.json" | tail -5
+          done
+          cp .local/server-bench/*.hzperf out/ 2>/dev/null || find .local -name 'profile-*.hzperf' -exec cp {} out/ \;
+          for capture in out/*.hzperf; do
+            target/release/sunrise-perf summary "$capture" > "$capture.txt" 2>&1 || true
+            target/release/sunrise-perf export --folded "$capture" > "$capture.folded" 2>&1 || true
+          done
+          ls -la out; test -n "$(ls out/*.hzperf)"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: phases-${{ matrix.scenario.name }}-${{ matrix.round }}
+          path: |
+            out/*
+            .local/server-bench/*.log
+          include-hidden-files: true
+          retention-days: 30
