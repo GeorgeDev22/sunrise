@@ -29,13 +29,14 @@ jobs:
             key: cloud-rescan-tests
             data: true
             run: |
+              cargo test --locked -p sunrise-world --lib -- --include-ignored level::state_change_tests level::fluids level::liquid_container_tests level::tests::fluid level::tests::redstone::leaves level::data::
               cargo test --locked -p sunrise-level --lib chunk_map::
               cargo test --locked -p sunrise-sim --lib -- --include-ignored portal_sections:: despawn creaking_heart
               cargo test --locked -p sunrise-gameplay --lib -- --include-ignored despawn creaking heart portal postprocess natural_spawn
           - name: parity
             key: cloud-rescan-parity
             data: true
-            run: python3 tools/parity.py natural_spawn creaking_hit_order nether_portal portal_cooldown mob_portal_cooldown mob_ai random_tick
+            run: python3 tools/parity.py natural_spawn creaking_hit_order nether_portal portal_cooldown mob_portal_cooldown mob_ai random_tick block_update fluid fluid_flow neighbor_spread redstone
     name: ${{ matrix.name }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -50,7 +51,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: 46da1053c0378397b07c387e5938563d124e50f4
+          ref: 4a04fda5f5aefa539e1161cc4517a18889fa745a
       - uses: actions/setup-python@v5
         with: {python-version: '3.13'}
       - uses: actions/setup-java@v4
