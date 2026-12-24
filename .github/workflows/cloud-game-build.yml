@@ -250,20 +250,23 @@ jobs:
           retention-days: 7
 
   bench:
+    # Every machine runs one scenario against every server, so servers are only compared on the same machine.
     needs: bench-before
-    name: bench ${{ matrix.round }}
+    name: bench ${{ matrix.scenario.name }} ${{ matrix.round.n }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - round: 1
-            order: before after vanilla after before
-          - round: 2
-            order: after before vanilla before after
-          - round: 3
-            order: before after vanilla after before
+        scenario:
+          - {name: idle, args: '--bots 0 --warmup 60'}
+          - {name: players, args: '--bots 25 --warmup 45'}
+          # The same work for every server: a flat world without mobs or structures.
+          - {name: flat, args: '--bots 25 --warmup 45 --ground --gamerule spawn_mobs=false'}
+        round:
+          - {n: 1, order: before after vanilla steel}
+          - {n: 2, order: steel vanilla after before}
+          - {n: 3, order: vanilla before steel after}
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -288,6 +291,16 @@ jobs:
           run-id: '51318772047'
           github-token: ${{ github.token }}
           path: after
+      - name: SteelMC's release and its default configuration
+        run: |
+          mkdir steel && cd steel
+          curl -fsSL --retry 5 --retry-all-errors -o steel-linux \
+            'https://github.com/Steel-Foundation/SteelMC/releases/download/v0.17.3%2Bmc26.3/steel-linux'
+          echo '2ed150bdadb84247a6c3a9548adc4f2af6de6c3e4dd189342511d39763d8bdeb  steel-linux' | sha256sum -c
+          for file in config.toml worlds.toml; do
+            curl -fsSL --retry 5 --retry-all-errors -o "$file" \
+              "https://raw.githubusercontent.com/Steel-Foundation/SteelMC/2f45e16d04582e7dc728e333874f6d1fb2b18d31/package-content/$file"
+          done
       - name: The game's files from Mojang (they stay in this job)
         run: |
           python3 - <<'PY'
@@ -302,24 +315,28 @@ jobs:
       - name: Import vanilla and prepare Sunrise's resources
         run: |
           cp before/sunrise-bots before/sunrise-prepare before/sunrise-server after/
-          chmod +x before/* after/*
+          chmod +x before/* after/* steel/steel-linux
           python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
           before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" \
             --root "$PWD"
-      - name: 25 mixed players against each server in turn
+      - name: Each server in turn
         run: |
           mkdir -p out; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m
-          n=0
-          for build in ${{ matrix.order }}; do
-            n=$((n+1)); kind=sunrise; [ "$build" = vanilla ] && kind=vanilla
-            bin="$PWD/$build"; [ "$build" = vanilla ] && bin="$PWD/before"
-            echo "== $n $build"
-            SUNRISE_BENCH_BIN="$bin" timeout 400 python3 tools/server_bench.py --servers "$kind" --behaviour mixed \
-              --bots 25 --warmup 45 --seconds 60 --no-profile --out "out/$n-$build.json" | grep -E "^$kind +mixed" || true
+          for build in ${{ matrix.round.order }}; do
+            echo "== $build"
+            bin=before; [ "$build" = after ] && bin=after
+            kind=sunrise; case "$build" in vanilla|steel) kind=$build;; esac
+            SUNRISE_BENCH_BIN="$PWD/$bin" timeout 500 python3 tools/server_bench.py --servers "$kind" \
+              --steel steel/steel-linux --steel-config steel --behaviour mixed ${{ matrix.scenario.args }} \
+              --seconds 60 --no-profile --out "out/$build.json" | grep -E "^$kind +mixed" || true
           done
-          test -n "$(ls out)"
+          test "$(ls out | wc -l)" = 4
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
         with:
-          name: bench-${{ matrix.round }}
-          path: out/*.json
+          name: bench-${{ matrix.scenario.name }}-${{ matrix.round.n }}
+          path: |
+            out/*.json
+            .local/server-bench/*.log
+          include-hidden-files: true
           retention-days: 30
