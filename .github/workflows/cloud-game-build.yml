@@ -6,7 +6,7 @@ name: cloud game build
 # to cloud-build branches of a fork, or by hand.
 on:
   push:
-    branches: ['cloud-build', 'cloud-build/**']
+    branches: ['cloud-build/**']
   workflow_dispatch:
     inputs:
       sdk:
