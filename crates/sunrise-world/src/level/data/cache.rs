@@ -798,6 +798,8 @@ impl Snapshot {
             }
         }
         let potted_by_content = super::potted_by_content(&blocks, &table);
+        let leaf_distances =
+            super::resolve_leaf_distances(&table, &props, &tags.prevents_nearby_leaf_decay);
         let behaviours = Behaviours {
             table,
             props,
@@ -806,6 +808,7 @@ impl Snapshot {
             item_axes: Arc::new(self.item_axes.into_iter().collect()),
             all_tags,
             facts,
+            leaf_distances,
             shapes,
             shape_info,
             fluid_tags,

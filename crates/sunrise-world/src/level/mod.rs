@@ -1617,6 +1617,7 @@ pub struct Behaviours {
     pub item_axes: Arc<FxHashSet<String>>,            // LOOKUP
     all_tags: FxHashMap<String, Arc<data::BlockSet>>, // LOOKUP
     facts: Vec<StateFacts>,
+    leaf_distances: Box<[i32]>,
     shapes: Vec<VoxelShape>,
     shape_info: Vec<data::ShapeInfo>,
     pub fluid_tags: data::FluidTags,
