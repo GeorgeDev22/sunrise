@@ -5014,14 +5014,18 @@ mod tests {
                             &mut mob.despawn,
                         );
                         let at = game.at_ref(lp);
-                        let mut world = at.mob_world_base(&[]);
-                        world.difficulty.effective = if peaceful { 0.0 } else { 2.0 };
+                        let world = at.mob_world_base(&[]);
                         let mut player = mob_at;
                         player.x += 40.0;
-                        world.nearest_player = Some(player);
                         let synced = mob_synced_ref(&lp.common.lv.store, key).unwrap();
-                        let kept =
-                            sunrise_sim::mobs::ai::despawn_check(&mut mob, &base, synced, &world);
+                        let kept = sunrise_sim::mobs::ai::despawn_check(
+                            &mut mob,
+                            &base,
+                            synced,
+                            world.rides,
+                            peaceful,
+                            Some(player),
+                        );
                         let untouched_random =
                             mob.random.next_int_bound(1 << 30) == untouched.next_int_bound(1 << 30);
                         (kept, untouched_random)
@@ -5085,13 +5089,18 @@ mod tests {
                 mob.ai.no_action_time = 601;
                 let mut untouched = mob.random.clone();
                 let at = game.at_ref(lp);
-                let mut world = at.mob_world_base(&[]);
-                world.difficulty.effective = 2.0;
+                let world = at.mob_world_base(&[]);
                 let mut player = base.position();
                 player.x += 40.0;
-                world.nearest_player = Some(player);
                 let synced = mob_synced_ref(&lp.common.lv.store, key).unwrap();
-                sunrise_sim::mobs::ai::despawn_check(&mut mob, &base, synced, &world);
+                sunrise_sim::mobs::ai::despawn_check(
+                    &mut mob,
+                    &base,
+                    synced,
+                    world.rides,
+                    false,
+                    Some(player),
+                );
                 assert_eq!(mob.despawn, mod_api::Despawn::Default);
                 assert_ne!(
                     mob.random.next_int_bound(1 << 30),
