@@ -1,0 +1,80 @@
+name: swap when empty
+# Builds and checks the server that moves its unused memory to swap while empty. Fork only.
+on:
+  push:
+    branches: ['swap-empty-ci']
+permissions:
+  contents: read
+concurrency:
+  group: swap-empty
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: server
+            key: cloud-dedicated-server
+            run: cargo build --locked --profile fast --no-default-features -p sunrise-game --bin sunrise-client
+          - name: unit tests
+            key: cloud-swap-tests
+            run: |
+              cargo test --locked -p sunrise-threads --lib
+              cargo test --locked -p sunrise-gameplay --lib game::interface::dedicated::
+          - name: lint workspace
+            key: cloud-lint-workspace
+            run: |
+              cargo fmt --all -- --check
+              python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going --workspace --all-targets
+          - name: lint server
+            key: cloud-lint-server
+            run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features
+    name: ${{ matrix.name }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - run: swapon --show; uname -r
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.key }}
+          cache-on-failure: true
+      - run: ${{ matrix.run }}
+      - if: matrix.name == 'server'
+        uses: actions/upload-artifact@v7
+        with:
+          name: swap-server
+          path: target/fast/sunrise-client
+          retention-days: 7
+  other-systems:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - id: rust
+        shell: bash
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy
+      - run: cargo clippy --locked -p sunrise-threads --all-targets -- -D warnings
