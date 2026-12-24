@@ -13,7 +13,7 @@ use sunrise_level::tick_mode::ParallelTickMode;
 
 /// Typed gameplay dispatch owns mutable residency and damage contexts, so Sunrise Fork keeps
 /// every tick serial whatever the setting or `SUNRISE_PARALLEL_TICK` says (Diverges from upstream).
-const FORK_PARALLEL_TICK_ENABLED: bool = false;
+const FORK_PARALLEL_TICK_ENABLED: bool = true;
 
 /// `SUNRISE_PARALLEL_TICK`, whatever the setting says: `0` keeps every tick serial, `1` turns the
 /// server tick's parallel phases on, and `verify` does too, also checking the phases that can be
