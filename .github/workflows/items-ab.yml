@@ -1,4 +1,4 @@
-# Fork only: the final commit against main, with the tests the first run had no time for.
+# Fork only: one test ten times on main and on the change.
 name: items before and after
 'on':
   push:
@@ -17,46 +17,6 @@ env:
   SUNRISE_NO_AUDIO: '1'
   SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
 jobs:
-  lint:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - build: after
-          name: workspace
-          args: --workspace --all-targets
-    name: lint (${{ matrix.name }}, ${{ matrix.build }})
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        persist-credentials: false
-        fetch-depth: 0
-    - name: The compared commit
-      run: |
-        declare -A commits=([before]=$BEFORE [after]=$AFTER [verify]=$VERIFY)
-        git fetch -q origin "+refs/heads/*:refs/remotes/origin/*"
-        mkdir -p "$RUNNER_TEMP/tools" && cp tools/ci/wire_grim_fetch.py tools/ci/bench_threads.py tools/ci/item_live_check.py tools/server_bench.py "$RUNNER_TEMP/tools/"
-        git checkout -q --detach "${commits[${{ matrix.build }}]}"
-        mkdir -p tools/ci && cp "$RUNNER_TEMP"/tools/{wire_grim_fetch,bench_threads,item_live_check}.py tools/ci/ && cp "$RUNNER_TEMP/tools/server_bench.py" tools/
-        git log -1 --oneline
-    - id: rust
-      run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
-    - uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: ${{ steps.rust.outputs.version }}
-        components: clippy, rustfmt
-        targets: wasm32-unknown-unknown
-    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev xvfb
-    - uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: cloud-lint-${{ matrix.name }}
-        cache-on-failure: true
-    - run: cargo fmt --all -- --check
-    - if: ${{ !cancelled() }}
-      run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going ${{ matrix.args }}
   tests:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -70,8 +30,6 @@ jobs:
         - before
         - after
         group:
-        - sim
-        - rest
         - repeat
     name: tests (${{ matrix.group }}, ${{ matrix.build }})
     steps:
@@ -136,13 +94,13 @@ jobs:
         elif [ ${{ matrix.group }} = rest ]; then
           run 180m -p sunrise-gameplay --lib -- --show-output --ignored game::server_side::transaction_entities_tests:: game::server_side::transactions_server::tests:: game::server_side::transfer::tests:: game::server_side::vehicle_teleport::tests:: game::server_side::weather_server::tests:: game::server_side::world_loading::tests:: game::server_side::zombie_villagers::tests:: game::slot_rules_tests:: game::stacked_on_other_tests:: game::stacked_on_other_tests::families:: game::stacked_on_other_tests::item_part_tests:: game::state_seam::tests:: game::transactions::decision::game_tests::
         else
-          for i in 1 2 3 4 5; do run 30m -p sunrise-gameplay --lib -- --show-output --ignored native_worldgen_session_tests:: ; cat out/raw.txt | grep -aE '^test .*worldgen_session_publishes' | tail -1; done
+          for i in 1 2 3 4 5 6 7 8 9 10; do run 30m -p sunrise-gameplay --lib -- --show-output --ignored a_loaded_missing_biome_survives ; cat out/raw.txt | grep -aE '^test .*a_loaded_missing_biome_survives' | tail -1; done
         fi
         grep -aE '^test .* \.\.\. (ok|FAILED|ignored)' out/raw.txt | sed -E 's/, .*//' | sort -u > out/tests.txt || true
         grep -aoE 'VERIFY-ITEMS .{0,120}' out/raw.txt | sort | uniq -c > out/verify.txt || true
         grep -aE '^error(\[|:)' out/raw.txt | head -20 > out/errors.txt || true
         grep -ac 'ok$' out/tests.txt; grep -a FAILED out/tests.txt || true; cat out/verify.txt out/exits.txt out/errors.txt 2>/dev/null || true
-        grep -aE "^test .*worldgen_session_publishes" out/raw.txt > out/repeat.txt || true; grep -a -A12 "panicked at" out/raw.txt | head -400 > out/panics.txt || true; rm out/raw.txt
+        grep -aE "^test .*a_loaded_missing_biome_survives" out/raw.txt > out/repeat.txt || true; grep -a -A12 "panicked at" out/raw.txt | head -400 > out/panics.txt || true; rm out/raw.txt
     - uses: actions/upload-artifact@v7
       if: ${{ !cancelled() }}
       with:
