@@ -32,100 +32,6 @@ jobs:
       - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
       - uses: actions/upload-artifact@v7
         with: {name: server-rescans, path: target/release/sunrise-client, retention-days: 7}
-  checks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: lint workspace
-            key: cloud-lint-workspace
-            run: |
-              cargo fmt --all -- --check
-              python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going --workspace --all-targets
-          - name: lint server
-            key: cloud-lint-server
-            run: python3 tools/ci/check_warnings.py cargo clippy --locked --keep-going -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features
-          - name: tests
-            key: cloud-rescan-tests
-            data: true
-            run: |
-              cargo test --locked -p sunrise-level --lib chunk_map::
-              cargo test --locked -p sunrise-sim --lib -- --include-ignored portal_sections:: despawn creaking_heart
-              cargo test --locked -p sunrise-gameplay --lib -- --include-ignored despawn creaking heart portal postprocess natural_spawn
-          - name: parity
-            key: cloud-rescan-parity
-            data: true
-            run: python3 tools/parity.py natural_spawn creaking_hit_order nether_portal portal_cooldown mob_portal_cooldown mob_ai random_tick
-    name: ${{ matrix.name }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-      SUNRISE_NO_AUDIO: '1'
-    steps:
-      - uses: actions/checkout@v7
-        with: {persist-credentials: false}
-      - name: The game's files from Mojang (they stay in this job)
-        if: matrix.data
-        run: cp tools/ci/wire_grim_fetch.py "$RUNNER_TEMP/"
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: 0700225b907f464dbd100e362f88df52fad560f7
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.13'}
-      - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '25'}
-      - id: rust
-        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ matrix.key }}
-          cache-on-failure: true
-      - if: matrix.data
-        uses: actions/download-artifact@v4
-        with:
-          name: bench-before
-          run-id: '51569106698'
-          github-token: ${{ github.token }}
-          path: before
-      - if: matrix.data
-        uses: actions/download-artifact@v4
-        with:
-          name: sunrise-dedicated-server-fast
-          run-id: '51322896147'
-          github-token: ${{ github.token }}
-          path: before
-      - name: The game's files from Mojang (they stay in this job, fetched)
-        if: matrix.data
-        run: |
-          python3 - <<'PY'
-          import os, sys
-          from pathlib import Path
-          sys.path.insert(0, os.environ['RUNNER_TEMP'])
-          import wire_grim_fetch
-          temp = Path(os.environ['RUNNER_TEMP'])
-          (temp / 'servers').mkdir()
-          wire_grim_fetch.minecraft(temp / 'mc', temp / 'servers')
-          PY
-      - name: Import vanilla and prepare Sunrise's resources
-        if: matrix.data
-        run: |
-          chmod +x before/*
-          python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
-          before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
-      - run: ${{ matrix.run }}
-      - if: ${{ !cancelled() && matrix.data }}
-        uses: actions/upload-artifact@v7
-        with: {name: '${{ matrix.name }}-output', path: '.local/parity*', include-hidden-files: true, if-no-files-found: ignore, retention-days: 7}
   bench:
     needs: server
     runs-on: ubuntu-24.04
@@ -133,14 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario:
-          - {name: explore, args: '--behaviour explore --bots 16 --warmup 30'}
-          - {name: settled, args: '--behaviour walk --bots 25 --warmup 120'}
-        round:
-          - {n: 1, order: stack rescans shared}
-          - {n: 2, order: shared stack rescans}
-          - {n: 3, order: rescans shared stack}
-          - {n: 4, order: shared rescans stack}
+        kind: [explore, settled]
+        round: [1, 2, 3, 4, 5]
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -193,37 +93,26 @@ jobs:
           chmod +x before/*
           python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
           before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
-      - name: The three servers on this machine
+      - name: Both servers on this machine
         run: |
-          mkdir -p out target/release target/fast shared
-          cp rescans/* shared/
-          for d in stack rescans shared; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
+          mkdir -p out target/release target/fast
+          for d in stack rescans; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
           tar -C target/release -xzf tools-bin/sunrise-linux-x86_64-fast.tar.gz sunrise-perf; cp target/release/sunrise-perf target/fast/
           lscpu | grep -E 'Model name|^CPU'
-          for run in ${{ matrix.round.order }}; do
-            parallel=0; [ "$run" = shared ] && parallel=1
-            SUNRISE_PARALLEL_TICK=$parallel SUNRISE_BENCH_BIN="$PWD/$run" timeout 500 python3 tools/server_bench.py --servers sunrise \
-              ${{ matrix.scenario.args }} --seconds 60 --no-profile --out "out/$run.json" | tail -5
-          done
-      - name: Where the time goes now, and the shared moves against the serial ones
-        if: matrix.round.n == 1
-        run: |
-          SUNRISE_PARALLEL_TICK=0 SUNRISE_BENCH_BIN="$PWD/rescans" timeout 500 python3 tools/server_bench.py --servers sunrise \
-            ${{ matrix.scenario.args }} --seconds 60 --profile --out out/profiled.json | tail -5
-          find .local -name 'profile-*.hzperf' -exec cp {} out/ \;
-          for c in out/profile-*.hzperf; do
-            target/release/sunrise-perf summary "$c" > "$c.txt" 2>&1 || true
-            target/release/sunrise-perf export --folded "$c" > "$c.folded" 2>&1 || true
-          done
-          SUNRISE_PARALLEL_TICK=verify SUNRISE_BENCH_BIN="$PWD/rescans" timeout 500 python3 tools/server_bench.py --servers sunrise \
-            ${{ matrix.scenario.args }} --seconds 60 --no-profile --out out/verify.json | tail -5
-          grep -rhE 'parallel tick|helper threads' .local/server-bench/*.log | tail -5 | tee out/verify.txt
+          bench() { SUNRISE_BENCH_BIN="$PWD/$1" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "$2" "${@:3}" | tail -5; }
+          if [ ${{ matrix.kind }} = explore ]; then
+            order="stack rescans rescans stack"; [ $((${{ matrix.round }} % 2)) = 0 ] && order="rescans stack stack rescans"
+            n=0; for run in $order; do n=$((n+1)); bench $run "out/$run-$n.json" --behaviour explore --bots 16 --warmup 30 --seconds 60; done
+          else
+            # Side by side, so both see the same machine.
+            cp -al "$PWD" ../second
+            (cd ../second && bench rescans "$OLDPWD/out/rescans-1.json" --behaviour walk --bots 25 --warmup 120 --seconds 180) &
+            bench stack out/stack-1.json --behaviour walk --bots 25 --warmup 120 --seconds 180
+            wait
+          fi
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: rescans-${{ matrix.scenario.name }}-${{ matrix.round.n }}
-          path: |
-            out/*
-            .local/server-bench/*.log
-          include-hidden-files: true
+          name: pair-${{ matrix.kind }}-${{ matrix.round }}
+          path: out/*
           retention-days: 30

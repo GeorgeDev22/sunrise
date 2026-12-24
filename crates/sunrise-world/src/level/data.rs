@@ -1165,6 +1165,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             }
         }
     }
+    let leaf_distances = resolve_leaf_distances(&table, &props, &tags.prevents_nearby_leaf_decay);
     Ok(Behaviours::from(BlockTables {
         table,
         props,
@@ -1173,6 +1174,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         item_axes,
         all_tags,
         facts,
+        leaf_distances,
         shapes,
         shape_info,
         fluid_tags,
@@ -1183,6 +1185,26 @@ fn build_with_gameplay<G: GameplayStateSource>(
         liquid_blocks,
         dynamic,
     }))
+}
+
+pub(super) fn resolve_leaf_distances(
+    table: &StateTable,
+    props: &Props,
+    prevents_nearby_leaf_decay: &BlockSet,
+) -> Box<[i32]> {
+    (0..table.state_count())
+        .map(|id| {
+            let state = BlockStateId(id as u32);
+            if prevents_nearby_leaf_decay.contains(table.block(state)) {
+                0
+            } else {
+                match table.value(state, props.distance) {
+                    Some(value) => value.int.unwrap_or(0),
+                    None => 7,
+                }
+            }
+        })
+        .collect()
 }
 
 pub(super) fn potted_by_content(
@@ -1379,14 +1401,17 @@ pub(super) fn inert_support_fixture() -> Behaviours {
             collision_offset: None,
         })
         .collect();
+    let tags = Tags::default();
+    let leaf_distances = resolve_leaf_distances(&table, &props, &tags.prevents_nearby_leaf_decay);
     Behaviours::from(BlockTables {
         table,
         props,
         named,
-        tags: Tags::default(),
+        tags,
         item_axes: Arc::default(),
         all_tags: FxHashMap::default(),
         facts,
+        leaf_distances,
         shapes: Vec::new(),
         shape_info: Vec::new(),
         fluid_tags: FluidTags::default(),
@@ -1540,14 +1565,17 @@ pub(super) fn can_place_fixture() -> (BlockRegistry, Behaviours) {
         })
         .collect();
     let liquid_blocks = FluidBlockBindings::new(&registry).unwrap();
+    let tags = Tags::default();
+    let leaf_distances = resolve_leaf_distances(&table, &props, &tags.prevents_nearby_leaf_decay);
     let behaviours = Behaviours::from(BlockTables {
         table,
         props,
         named,
-        tags: Tags::default(),
+        tags,
         item_axes: Arc::default(),
         all_tags: FxHashMap::default(),
         facts,
+        leaf_distances,
         shapes: Vec::new(),
         shape_info: Vec::new(),
         fluid_tags: FluidTags::default(),
