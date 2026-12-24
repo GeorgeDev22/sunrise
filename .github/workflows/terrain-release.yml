@@ -1,13 +1,13 @@
 # Fork only: how fast each server makes new terrain, and where Sunrise's time goes.
-name: terrain bench
+name: terrain release bench
 on:
   push:
-    branches: ['terrain-bench']
+    branches: ['terrain-release']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: terrain-bench
+  group: terrain-release
   cancel-in-progress: true
 jobs:
   server:
@@ -31,13 +31,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: cloud-dedicated-server
+          shared-key: cloud-dedicated-server-release
           cache-on-failure: true
-      - run: cargo build --locked --profile fast --no-default-features -p sunrise-game --bin sunrise-client
+      - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
       - uses: actions/upload-artifact@v7
         with:
-          name: sunrise-dedicated-server-fast
-          path: target/fast/sunrise-client
+          name: sunrise-dedicated-server-release
+          path: target/release/sunrise-client
           retention-days: 7
 
   bench:
@@ -48,9 +48,9 @@ jobs:
       fail-fast: false
       matrix:
         round:
-          - {n: 1, order: x1 x2 x4 steel}
-          - {n: 2, order: x4 steel x2 x1}
-          - {n: 3, order: x2 x1 steel x4}
+          - {n: 1, order: quick x1 x4 steel}
+          - {n: 2, order: x4 steel x1 quick}
+          - {n: 3, order: x1 quick steel x4}
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -79,8 +79,14 @@ jobs:
           path: before
       - uses: actions/download-artifact@v4
         with:
-          name: sunrise-dedicated-server-fast
+          name: sunrise-dedicated-server-release
           path: after
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
+          run-id: '51581111009'
+          github-token: ${{ github.token }}
+          path: quick
       - name: SteelMC's release and its default configuration
         run: |
           mkdir steel && cd steel
@@ -104,7 +110,7 @@ jobs:
           PY
       - name: Import vanilla and prepare Sunrise's resources
         run: |
-          cp before/sunrise-bots before/sunrise-prepare before/sunrise-server after/
+          cp before/sunrise-bots before/sunrise-prepare before/sunrise-server after/; cp before/sunrise-bots before/sunrise-prepare before/sunrise-server quick/; chmod +x quick/*
           chmod +x before/* after/* steel/steel-linux
           python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
           before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" \
@@ -119,10 +125,10 @@ jobs:
           mkdir -p out; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m
           for build in ${{ matrix.round.order }}; do
             echo "== $build"
-            bin=after; export SUNRISE_QUEUE_DEPTH="${build#x}"
+            bin=after; [ "$build" = quick ] && bin=quick; export SUNRISE_QUEUE_DEPTH="${build#x}"
             kind=sunrise; case "$build" in vanilla|steel) kind=$build;; esac
             python3 tools/ci/bench_threads.py 45 40 > "out/$build-threads.txt" &
-            [ "$build" = steel ] && unset SUNRISE_QUEUE_DEPTH; SUNRISE_BENCH_BIN="$PWD/$bin" timeout 400 python3 tools/server_bench.py --servers "$kind" \
+            case "$build" in steel|quick) unset SUNRISE_QUEUE_DEPTH;; esac; true ||  unset SUNRISE_QUEUE_DEPTH; SUNRISE_BENCH_BIN="$PWD/$bin" timeout 400 python3 tools/server_bench.py --servers "$kind" \
               --steel steel/steel-linux --steel-config steel --behaviour explore --bots 8 --warmup 30 \
               --seconds 60 --no-profile --out "out/$build.json" | grep -E "^$kind +explore" || true
             wait
@@ -142,7 +148,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: terrain-${{ matrix.round.n }}
+          name: terrain-release-${{ matrix.round.n }}
           path: |
             out/*
             .local/server-bench/*.log
