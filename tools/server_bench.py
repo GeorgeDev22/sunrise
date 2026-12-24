@@ -50,6 +50,9 @@ only, without telemetry) writes its default configuration; every run gets that f
 as the others (seed, view and simulation distance 10, creative, offline, no encryption, 127.0.0.1) and
 Pumpkin's Bedrock and LAN listeners, query, plugins and telemetry off. docs/performance/server-vs-pumpkin.md
 has the comparison and its commands.
+
+`steel` runs SteelMC (github.com/Steel-Foundation/SteelMC, AGPL-3.0) the same way: a release binary named with
+`--steel`, and its default configuration files of the same release in the folder `--steel-config`.
 """
 
 import argparse
@@ -193,6 +196,8 @@ class Server:
         if self.process.poll() is None:
             try:
                 self.console('stop')
+                # SteelMC's process ends only once its console input does.
+                self.process.stdin.close()
                 self.process.wait(timeout=180)
             except (BrokenPipeError, subprocess.TimeoutExpired):
                 self.process.kill()
@@ -205,6 +210,9 @@ class Server:
 DONE = r'INFO\]: Done \('
 # Pumpkin's, once it listens.
 PUMPKIN_READY = r'Server is now running|Done \('
+# SteelMC's, once it listens.
+STEEL_READY = r'Started Steel Server'
+READY = {'pumpkin': PUMPKIN_READY, 'steel': STEEL_READY}
 TICK_AVERAGE = re.compile(r'Average time per tick: ([0-9.]+) ?ms')
 TICK_PERCENTILES = re.compile(r'P50: ([0-9.]+) ?ms P95: ([0-9.]+) ?ms P99: ([0-9.]+) ?ms')
 GAMETIME = re.compile(r'The game time is (-?\d+) tick\(s\)')
@@ -367,6 +375,30 @@ def pumpkin_config(text, port, args, properties=PROPERTIES):
     return head + rest
 
 
+def steel_config(directory, args, properties):
+    """SteelMC's default configuration files with the benchmark's settings."""
+    def write(name, settings):
+        text = (args.steel_config / name).read_text()
+        for key, value in settings.items():
+            text, found = re.subn(r'(?m)^' + re.escape(key) + r' = .*$', f'{key} = {value}', text, count=1)
+            if not found:
+                raise RuntimeError(f'SteelMC\'s {name} has no {key}')
+        if name == 'worlds.toml' and args.ground:
+            text = text.replace('generator = "minecraft:overworld"', 'generator = "minecraft:flat"')
+        (directory / 'config' / name).write_text(text)
+    (directory / 'config').mkdir()
+    write('config.toml', {
+        'server_port': args.port, 'max_players': properties['max-players'],
+        'view_distance': properties['view-distance'], 'simulation_distance': properties['simulation-distance'],
+        'online_mode': 'false', 'encryption': 'false', 'use_favicon': 'false',
+        'allow_flight': properties.get('allow-flight', 'false'),
+    })
+    write('worlds.toml', {
+        'seed': f'"{args.seed}"', 'default_gamemode': f'"{properties["gamemode"]}"',
+        'difficulty': f'"{properties["difficulty"]}"',
+    })
+
+
 def tick_query(server, timeout=5.0):
     """Asks `tick query` and reads the average and percentiles it prints (both servers print the same)."""
     if timeout <= 0:
@@ -436,6 +468,11 @@ def server_command(kind, directory, args, properties=PROPERTIES):
             (directory / name).write_text(pumpkin_config(text, args.port, args, properties)
                                           if '[networking.java]' in text else text)
         return [args.pumpkin]
+    if kind == 'steel':
+        if not args.steel or not args.steel_config:
+            raise RuntimeError('--steel names the SteelMC binary to run, --steel-config its default configuration')
+        steel_config(directory, args, properties)
+        return [args.steel.resolve()]
     server = BIN / f'sunrise-server{EXE}'
     subprocess.run([server, '--dir', directory, 'import', directory / 'server.properties'], check=True,
                    capture_output=True)
@@ -930,7 +967,7 @@ def run_once(kind, bots, behaviour, args, out, round_num=1, invocation_id=None):
     bot_process = None
     bot_reader = None
     try:
-        server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
+        server.wait_for(READY.get(kind, DONE), 600)
         result['start_seconds'] = round(time.time() - started, 2)
         # Every bot appears on the world spawn itself, not spread around it, so both servers see the same paths.
         server.console('gamerule respawn_radius 0')
@@ -1012,6 +1049,12 @@ def run_once(kind, bots, behaviour, args, out, round_num=1, invocation_id=None):
             load_status=(lambda timeout=5.0: entity_load_status(directory, timeout=timeout)) if entity_load else None,
             start_at=measure_start, deadline=deadline)
         wall_end = wall_start + (measure_end - measure_start)
+        # What each server had to simulate, players included.
+        asked = server.count()
+        server.console('execute if entity @e')
+        server.wait_for(r'Test (?:passed|failed)', 30, after=asked)
+        result['entities'] = next((int(m.group(1)) for line in server.since(asked)
+                                   if (m := re.search(r'Test passed\. Count: (\d+)', line))), 0)
         measured_seconds = round(measure_end - measure_start, 3)
         result['measured_seconds'] = measured_seconds
         result['measure_window'] = {
@@ -1165,7 +1208,7 @@ def versions(kinds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--servers', default='sunrise,vanilla', help='sunrise, vanilla, paper, fabric (Lithium), pumpkin')
+    parser.add_argument('--servers', default='sunrise,vanilla', help='sunrise, vanilla, paper, fabric (Lithium), pumpkin, steel')
     parser.add_argument('--bots', default='1,10,25,50')
     parser.add_argument('--behaviour', default='walk,explore', help='one pass per behaviour (comma-separated)')
     parser.add_argument('--join-every', type=float, default=1.0)
@@ -1203,6 +1246,9 @@ def main():
     parser.add_argument('--bots-bin', default='', help='sunrise-bots (on the --bots-via machine)')
     parser.add_argument('--connect', default='127.0.0.1', help='the address the bots reach the server at')
     parser.add_argument('--pumpkin', type=Path, default=None, help='the Pumpkin binary (--servers pumpkin)')
+    parser.add_argument('--steel', type=Path, default=None, help='the SteelMC binary (--servers steel)')
+    parser.add_argument('--steel-config', type=Path, default=None,
+                        help="the folder with SteelMC's default config.toml and worlds.toml")
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument('--profile', nargs='?', const='', default='', metavar='ARGS',
                           help="configure the default Sunrise capture (e.g. --profile=--no-samples)")
@@ -1252,6 +1298,8 @@ def main():
         'versions': versions(args.servers.split(',')),
         'settings': {**{k: v for k, v in vars(args).items() if k != 'pumpkin_files'}, 'out': str(args.out),
                      'pumpkin': str(args.pumpkin) if args.pumpkin else None,
+                     'steel': str(args.steel) if args.steel else None,
+                     'steel_config': str(args.steel_config) if args.steel_config else None,
                      'capture': str(args.capture) if args.capture else None,
                      'spawn_plan': str(args.spawn_plan) if args.spawn_plan else None,
                      'properties': {**PROPERTIES, 'view-distance': str(args.view_distance),
