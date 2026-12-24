@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   game:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[ab]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -210,7 +210,8 @@ jobs:
 
   bench:
     # Every machine runs one scenario against every server, so servers are only compared on the same machine.
-    if: contains(github.event.head_commit.message, '[bench]')
+    needs: server
+    if: contains(github.event.head_commit.message, '[ab]')
     name: bench ${{ matrix.scenario.name }} ${{ matrix.round.n }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -222,9 +223,9 @@ jobs:
           - {name: settled, args: '--behaviour walk --bots 25 --warmup 180'}
           - {name: flat, args: '--behaviour mixed --bots 25 --warmup 45 --ground --gamerule spawn_mobs=false'}
         round:
-          - {n: 1, order: after vanilla steel}
-          - {n: 2, order: steel after vanilla}
-          - {n: 3, order: vanilla steel after}
+          - {n: 1, order: before after steel}
+          - {n: 2, order: after steel before}
+          - {n: 3, order: steel before after}
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -248,8 +249,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sunrise-dedicated-server-fast
-          run-id: '51318772047'
+          run-id: '51322896147'
           github-token: ${{ github.token }}
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
           path: after
       - name: SteelMC's release and its default configuration
         run: |
