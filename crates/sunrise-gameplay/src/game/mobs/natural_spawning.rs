@@ -1277,7 +1277,10 @@ impl SpawnLevel for GameLevel<'_, '_> {
     }
     #[inline]
     fn state(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        self.cursor(x >> 4, z >> 4).block(x, y, z)
+        // Spawn heights are random: the cursor's remembered section would rarely be this one.
+        self.w
+            .world
+            .block_with_chunk(x, y, z, self.chunk_at(x >> 4, z >> 4))
     }
     #[inline]
     fn facts(&self) -> &BlockFacts {
