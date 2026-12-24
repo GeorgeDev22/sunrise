@@ -7179,7 +7179,6 @@ impl crate::game::ServerGame<'_> {
             goal_host: authoritative && hooks.goal_host(),
             asks_animal_tame: hooks.animal_tame(),
             asks_living_destroy_block: hooks.living_destroy_block(),
-            asks_baby_spawn: hooks.baby_spawn(),
             host_player: self.player_view(lp),
             host_identity: self.player_identity(lp),
             default_difficulty,
