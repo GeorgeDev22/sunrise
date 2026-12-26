@@ -304,6 +304,17 @@ impl PalettedContainer {
         let (word, shift) = locate(self.bits, i);
         ((self.words[word] >> shift) & mask(self.bits)) as usize
     }
+    /// The packed storage word holding entry `i`, or the uniform value when single-valued.
+    #[inline]
+    pub fn packed_word(&self, i: usize) -> u64 {
+        match &self.palette {
+            Palette::Single(value) => u64::from(*value),
+            Palette::List(_) | Palette::Global => {
+                let (word, _) = locate(self.bits, i);
+                self.words[word]
+            }
+        }
+    }
     #[inline(always)]
     pub fn get(&self, i: usize) -> u32 {
         if let Palette::Single(value) = self.palette {

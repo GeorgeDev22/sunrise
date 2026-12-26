@@ -648,6 +648,16 @@ impl Section {
     pub fn get(&self, i: usize) -> u32 {
         self.blocks.get(i)
     }
+    /// Touches this section's block-container header and returns a folded value for `black_box`.
+    #[inline]
+    pub fn touch_header(&self) -> u64 {
+        u64::from(self.blocks.bits()) ^ (self.blocks.palette_len() as u64)
+    }
+    /// Touches the packed block storage word holding `i` and returns it for `black_box`.
+    #[inline]
+    pub fn touch_block_word(&self, i: usize) -> u64 {
+        self.blocks.packed_word(i)
+    }
     pub fn set(&mut self, i: usize, v: u32) -> u32 {
         self.blocks.set(i, v)
     }
@@ -998,6 +1008,31 @@ impl Chunk {
     #[inline]
     pub fn min_y(&self) -> i32 {
         self.min_y
+    }
+    /// Touches chunk header fields read by column lookups (`min_y`, section count).
+    #[inline]
+    pub fn touch_header(&self) -> u64 {
+        (self.min_y as u32 as u64) ^ (self.sections.len() as u64)
+    }
+    /// `WORLD_SURFACE` height for `(x, z)` only when already built and clean.
+    #[inline]
+    pub fn cached_world_surface(&self, x: i32, z: i32) -> Option<i32> {
+        let heights = self.surface.heights.get()?;
+        let i = column(x, z);
+        if self.surface.stale[i >> 6].load(Ordering::Acquire) & (1u64 << (i & 63)) != 0 {
+            return None;
+        }
+        Some(i32::from(heights[i].load(Ordering::Relaxed)))
+    }
+    /// Touches the `WORLD_SURFACE` slot for `(x, z)` without building or refreshing it.
+    #[inline]
+    pub fn touch_surface_slot(&self, x: i32, z: i32) -> u64 {
+        let i = column(x, z);
+        let stale = self.surface.stale[i >> 6].load(Ordering::Relaxed);
+        let height = self.surface.heights.get().map_or(0, |heights| {
+            heights[i].load(Ordering::Relaxed) as u16 as u64
+        });
+        stale ^ height
     }
     /// The column the chunk holds.
     pub fn layout(&self) -> ColumnLayout {

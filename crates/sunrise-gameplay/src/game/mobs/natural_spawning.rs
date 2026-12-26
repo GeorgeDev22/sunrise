@@ -385,6 +385,194 @@ struct NaturalPassScratch {
     ids: FxHashMap<EntityId, EntityId>, // LOOKUP
 }
 
+/// Predicts a small batch of upcoming `spawn_start` positions from a detached copy of the level
+/// random and touches their chunk headers, heightmap entries, sections and packed block words in
+/// separate loops. Never builds/refreshes heightmaps or mutates `SpawnState` or the real random.
+struct SpawnReadAhead {
+    starts: [spawn_selection::PredictedStart; spawn_selection::SPAWN_PREFETCH_BATCH],
+    next: usize,
+    len: usize,
+    miss_streak: u8,
+    cooldown: u8,
+}
+
+impl Default for SpawnReadAhead {
+    fn default() -> Self {
+        Self {
+            starts: [spawn_selection::PredictedStart {
+                chunk: (0, 0),
+                pos: [0; 3],
+                rng_before: (0, None),
+            }; spawn_selection::SPAWN_PREFETCH_BATCH],
+            next: 0,
+            len: 0,
+            miss_streak: 0,
+            cooldown: 0,
+        }
+    }
+}
+
+impl SpawnReadAhead {
+    fn before_start(
+        &mut self,
+        level: &GameLevel<'_, '_>,
+        random: &LevelRandom,
+        state: &SpawnState,
+        categories: &[Category],
+        category_index: usize,
+        chunk: (i32, i32),
+        upcoming: &[(i32, i32)],
+    ) {
+        if cfg!(feature = "rng-trace") {
+            return;
+        }
+        let rng_now = (random.state(), random.cached_gaussian().map(f64::to_bits));
+        if self.next < self.len {
+            let expected = self.starts[self.next];
+            if expected.chunk == chunk && expected.rng_before == rng_now {
+                if self.next > 0 {
+                    self.miss_streak = 0;
+                    self.cooldown = 0;
+                }
+                self.next += 1;
+                return;
+            }
+            // A start passed and drew extra RNG (or the loop skipped past the batch): back off
+            // exponentially (1, 2, 4, 8 starts between refills) so passing-heavy areas do not thrash.
+            self.next = 0;
+            self.len = 0;
+            self.miss_streak = self.miss_streak.saturating_add(1);
+            self.cooldown = (1u8 << (self.miss_streak - 1).min(3)) - 1;
+            return;
+        }
+        self.next = 0;
+        self.len = 0;
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return;
+        }
+        self.refill(
+            level,
+            random,
+            state,
+            categories,
+            category_index,
+            chunk,
+            upcoming,
+        );
+    }
+
+    fn refill(
+        &mut self,
+        level: &GameLevel<'_, '_>,
+        random: &LevelRandom,
+        state: &SpawnState,
+        categories: &[Category],
+        category_index: usize,
+        chunk: (i32, i32),
+        upcoming: &[(i32, i32)],
+    ) {
+        const CHUNKS: usize = spawn_selection::SPAWN_PREFETCH_CHUNKS;
+        const BATCH: usize = spawn_selection::SPAWN_PREFETCH_BATCH;
+        let mut chunks: [Option<(i32, i32, &sunrise_level::chunk::Chunk)>; CHUNKS] = [None; CHUNKS];
+        let mut chunk_count = 0usize;
+        let Some(current) = level.w.world.chunk_at(chunk.0, chunk.1) else {
+            return;
+        };
+        chunks[chunk_count] = Some((chunk.0, chunk.1, current));
+        chunk_count += 1;
+        for &(cx, cz) in upcoming {
+            if chunk_count >= CHUNKS {
+                break;
+            }
+            if level.within_world_border(cx << 4, cz << 4)
+                && level.within_world_border((cx << 4).wrapping_add(15), (cz << 4).wrapping_add(15))
+                && let Some(loaded) = level.w.world.chunk_at(cx, cz)
+            {
+                chunks[chunk_count] = Some((cx, cz, loaded));
+                chunk_count += 1;
+            }
+        }
+        // Stage 1: chunk headers.
+        let mut acc = 0u64;
+        for entry in chunks[..chunk_count].iter().flatten() {
+            acc ^= entry.2.touch_header();
+        }
+        // Stage 2: predict starts and touch heightmap entries without building or refreshing them.
+        // Construct from (state, gaussian) so `rng-count`'s `level_owned` flag stays false.
+        let mut predicted = LegacyRandom::from((random.state(), random.cached_gaussian()));
+        let min_y = level.w.world.shape.min_y;
+        let mut keys = [(0i32, 0i32); CHUNKS];
+        for (slot, entry) in keys[..chunk_count]
+            .iter_mut()
+            .zip(chunks[..chunk_count].iter().flatten())
+        {
+            *slot = (entry.0, entry.1);
+        }
+        let len = spawn_selection::predict_spawn_starts(
+            &mut predicted,
+            state,
+            categories,
+            category_index,
+            &keys[..chunk_count],
+            min_y,
+            |slot, x, z| {
+                let c = chunks[slot].unwrap().2;
+                let height = c.cached_world_surface(x, z);
+                if height.is_none() {
+                    acc ^= c.touch_surface_slot(x, z);
+                }
+                height.map(|h| h.max(min_y))
+            },
+            &mut self.starts,
+        );
+        // Stage 3: section headers for starts above min_y.
+        let mut targets = [(0usize, 0usize, 0usize); BATCH];
+        let mut target_count = 0usize;
+        for start in &self.starts[..len] {
+            if start.pos[1] <= min_y {
+                continue;
+            }
+            let Some(slot) = chunks[..chunk_count]
+                .iter()
+                .position(|entry| entry.is_some_and(|(cx, cz, _)| (cx, cz) == start.chunk))
+            else {
+                continue;
+            };
+            let Some((_, _, c)) = chunks[slot] else {
+                continue;
+            };
+            if let Some(section_idx) = c.section_index(start.pos[1]) {
+                let block_idx =
+                    sunrise_level::chunk::index(start.pos[0], start.pos[1], start.pos[2]);
+                targets[target_count] = (slot, section_idx, block_idx);
+                target_count += 1;
+            }
+        }
+        let mut sections: [Option<&sunrise_level::chunk::Section>; BATCH] = [None; BATCH];
+        for (out, &(slot, section_idx, _)) in sections[..target_count]
+            .iter_mut()
+            .zip(&targets[..target_count])
+        {
+            let section = &*chunks[slot].unwrap().2.sections[section_idx];
+            acc ^= section.touch_header();
+            *out = Some(section);
+        }
+        // Stage 4: packed block words.
+        for (section, &(_, _, block_idx)) in sections[..target_count]
+            .iter()
+            .zip(&targets[..target_count])
+        {
+            if let Some(section) = section {
+                acc ^= section.touch_block_word(block_idx);
+            }
+        }
+        std::hint::black_box(acc);
+        self.len = len;
+        self.next = usize::from(len > 0);
+    }
+}
+
 impl SpawnScratch {
     /// The 128-block square holding `x`, `z`: a chunk centre closer than 128 blocks lies in it or a neighbour.
     fn near_cell(x: f64, z: f64) -> (i64, i64) {
@@ -2444,7 +2632,7 @@ impl<'a> crate::game::ServerGame<'a> {
                 Ok(()) if !categories.is_empty() => Self::run_natural_spawn_pass(
                     &mut scope,
                     &categories,
-                    scratch.candidates.drain(..),
+                    &scratch.candidates,
                     &mut state,
                     &mut scratch.pass,
                 ),
@@ -2478,14 +2666,16 @@ impl<'a> crate::game::ServerGame<'a> {
     fn run_natural_spawn_pass(
         scope: &mut LevelLoanScope<'_, 'a, RandomLoan>,
         categories: &[Category],
-        mut chunks: impl Iterator<Item = (i32, i32)>,
+        chunks: &[(i32, i32)],
         state: &mut SpawnState,
         scratch: &mut NaturalPassScratch,
     ) -> Result<(), LoanFault> {
+        let mut chunk_idx = 0usize;
         let mut chunk = (0, 0);
         let mut category_index = categories.len();
         let mut cluster: Option<SpawnCluster> = None;
         let mut provisional = 0;
+        let mut read_ahead = SpawnReadAhead::default();
         let may_edit_players = mod_api::__private::listened(mod_api::HookId::EntityJoinLevel)
             || mod_api::__private::listened(mod_api::HookId::EntityConstructing)
             || mod_api::__private::listened(mod_api::HookId::FinalizeSpawn)
@@ -2523,6 +2713,15 @@ impl<'a> crate::game::ServerGame<'a> {
                     if let Some(&category) = categories.get(category_index) {
                         category_index += 1;
                         if state.can_spawn_local(category, chunk.0, chunk.1) {
+                            read_ahead.before_start(
+                                &level,
+                                random,
+                                state,
+                                categories,
+                                category_index - 1,
+                                chunk,
+                                &chunks[chunk_idx..],
+                            );
                             let start = spawn_selection::spawn_start(&level, random, chunk);
                             if start[1] > level.min_y() {
                                 cluster = SpawnCluster::new(&level, state, category, chunk, start);
@@ -2530,8 +2729,16 @@ impl<'a> crate::game::ServerGame<'a> {
                         }
                     } else {
                         level.unpin_chunk();
-                        let Some(next) = chunks.find(|&(x, z)| level.can_spawn_in_chunk(x, z))
-                        else {
+                        let next = loop {
+                            let Some(&cand) = chunks.get(chunk_idx) else {
+                                break None;
+                            };
+                            chunk_idx += 1;
+                            if level.can_spawn_in_chunk(cand.0, cand.1) {
+                                break Some(cand);
+                            }
+                        };
+                        let Some(next) = next else {
                             break None;
                         };
                         chunk = next;
@@ -5688,7 +5895,7 @@ mod tests {
                         let ran = crate::game::ServerGame::run_natural_spawn_pass(
                             &mut scope,
                             &[Category::Monster],
-                            std::iter::once((2, 2)),
+                            &[(2, 2)],
                             &mut state,
                             &mut scratch,
                         );

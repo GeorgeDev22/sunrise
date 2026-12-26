@@ -29,7 +29,7 @@ use std::{
 use sunrise_core::{
     geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
     jmath,
-    random::RandomSource,
+    random::{LegacyRandom, RandomSource},
 };
 
 pub use crate::biome::{SpawnCost, parse_costs, parse_entries};
@@ -1257,6 +1257,40 @@ impl SpawnState {
             .iter()
             .any(|&p| i64::from(self.player_counts[p][category.index()]) < max)
     }
+    /// Whether `can_spawn_local` would pass without populating `players_near`.
+    pub fn peek_can_spawn_local(&self, category: Category, cx: i32, cz: i32) -> bool {
+        let max = category.max(&self.limits);
+        let cat = category.index();
+        if let Some(&(start, len)) = self.players_near.get(&(cx, cz)) {
+            let end = start as usize + len as usize;
+            return self.near_list[start as usize..end]
+                .iter()
+                .any(|&p| i64::from(self.player_counts[p][cat]) < max);
+        }
+        let (x, z) = (f64::from(cx * 16 + 8), f64::from(cz * 16 + 8));
+        for kx in cx.saturating_sub(8) >> 3..=cx.saturating_add(8) >> 3 {
+            for kz in cz.saturating_sub(8) >> 3..=cz.saturating_add(8) >> 3 {
+                let Some(players) = self.cells.cells.get(&(kx, kz)) else {
+                    continue;
+                };
+                for &(i, px, pz) in players {
+                    if (px - cx).abs().max((pz - cz).abs()) > 8 {
+                        continue;
+                    }
+                    let i = i as usize;
+                    let p = &self.players[i];
+                    let (dx, dz) = (x - p.position[0], z - p.position[2]);
+                    if !p.spectator
+                        && dx * dx + dz * dz < 16384.0
+                        && i64::from(self.player_counts[i][cat]) < max
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
     /// `getFilteredSpawningCategories`.
     pub fn filtered_categories(
         &self,
@@ -1433,18 +1467,85 @@ pub fn spawn_category_for_chunk<L: NaturalLevel, R: RandomSource + Clone>(
     }
 }
 
+/// How many upcoming spawn starts one read-ahead batch predicts.
+pub const SPAWN_PREFETCH_BATCH: usize = 10;
+/// How many eligible chunks (the current one plus the next two) one batch spans.
+pub const SPAWN_PREFETCH_CHUNKS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictedStart {
+    pub chunk: (i32, i32),
+    pub pos: [i32; 3],
+    pub rng_before: (u64, Option<u64>),
+}
+
+/// One `spawn_start` draw using a caller-supplied `WORLD_SURFACE` lookup.
+/// Returns `None` without drawing `y` when the height is unavailable.
+pub fn try_spawn_start(
+    random: &mut impl RandomSource,
+    chunk: (i32, i32),
+    min_y: i32,
+    surface: impl FnOnce(i32, i32) -> Option<i32>,
+) -> Option<[i32; 3]> {
+    let x = chunk.0 * 16 + random.next_int_bound(16).unwrap_or(0);
+    let z = chunk.1 * 16 + random.next_int_bound(16).unwrap_or(0);
+    let top = surface(x, z)?;
+    let y = min_y + random.next_int_bound(top - min_y + 1).unwrap_or(0);
+    Some([x, y, z])
+}
+
+/// Predicts upcoming `spawn_start` draws using a detached `LegacyRandom` without mutating
+/// `state` or building missing heightmaps. Stops as soon as `surface` returns `None`.
+pub fn predict_spawn_starts(
+    random: &mut LegacyRandom,
+    state: &SpawnState,
+    categories: &[Category],
+    first_category: usize,
+    chunks: &[(i32, i32)],
+    min_y: i32,
+    mut surface: impl FnMut(usize, i32, i32) -> Option<i32>,
+    out: &mut [PredictedStart],
+) -> usize {
+    let mut len = 0usize;
+    for (slot, &chunk) in chunks.iter().enumerate() {
+        let start_cat = if slot == 0 { first_category } else { 0 };
+        let Some(cats) = categories.get(start_cat..) else {
+            continue;
+        };
+        for &category in cats {
+            if len >= out.len() {
+                return len;
+            }
+            if !state.peek_can_spawn_local(category, chunk.0, chunk.1) {
+                continue;
+            }
+            let rng_before = (random.state(), random.cached_gaussian().map(f64::to_bits));
+            let Some(pos) = try_spawn_start(random, chunk, min_y, |x, z| surface(slot, x, z))
+            else {
+                return len;
+            };
+            out[len] = PredictedStart {
+                chunk,
+                pos,
+                rng_before,
+            };
+            len += 1;
+        }
+    }
+    len
+}
+
 /// NaturalSpawner.getRandomPosWithin.
 pub fn spawn_start(
     l: &impl NaturalLevel,
     random: &mut impl RandomSource,
     chunk: (i32, i32),
 ) -> [i32; 3] {
-    let x = chunk.0 * 16 + random.next_int_bound(16).unwrap_or(0);
-    let z = chunk.1 * 16 + random.next_int_bound(16).unwrap_or(0);
-    let top = l.heightmap(Heightmap::WorldSurface, x, z);
     let min = l.min_y();
-    let y = min + random.next_int_bound(top - min + 1).unwrap_or(0);
-    [x, y, z]
+    try_spawn_start(random, chunk, min, |x, z| {
+        Some(l.heightmap(Heightmap::WorldSurface, x, z))
+    })
+    .unwrap_or_else(|| unreachable!())
 }
 
 /// `NaturalSpawner.spawnCategoryForPosition`, for probes which model insertion locally.
@@ -2549,5 +2650,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn predicted_starts_match_real_draws_without_mutating_state_cache() {
+        let players = vec![SpawnPlayer {
+            position: [8.5, 64.0, 8.5],
+            spectator: false,
+        }];
+        let mut state = SpawnState::uncounted(289, players);
+        assert!(state.players_near.is_empty());
+        let mut real_rng = LegacyRandom::new(98765);
+        let mut clone_rng = LegacyRandom::from((real_rng.state(), real_rng.cached_gaussian()));
+        let chunks = [(0, 0), (1, 0), (2, 0)];
+        let categories = [
+            Category::Monster,
+            Category::Creature,
+            Category::Ambient,
+            Category::WaterAmbient,
+        ];
+        let surface_of = |slot: usize, x: i32, z: i32| {
+            // Leave the third chunk's surface unavailable so prediction must stop before it.
+            if slot == 2 {
+                None
+            } else {
+                Some(64 + ((x + z) & 7))
+            }
+        };
+        let mut predicted = [PredictedStart {
+            chunk: (0, 0),
+            pos: [0; 3],
+            rng_before: (0, None),
+        }; SPAWN_PREFETCH_BATCH];
+        let count = predict_spawn_starts(
+            &mut clone_rng,
+            &state,
+            &categories,
+            1,
+            &chunks,
+            -64,
+            surface_of,
+            &mut predicted,
+        );
+        // Chunk 0 has 3 remaining categories (1..4), chunk 1 has 4; chunk 2 stops on None.
+        assert_eq!(count, 7);
+        assert!(state.players_near.is_empty());
+        let mut idx = 0;
+        for (slot, &chunk) in chunks[..2].iter().enumerate() {
+            let start_cat = if slot == 0 { 1 } else { 0 };
+            for &category in &categories[start_cat..] {
+                assert!(state.can_spawn_local(category, chunk.0, chunk.1));
+                let rng_before = (
+                    real_rng.state(),
+                    real_rng.cached_gaussian().map(f64::to_bits),
+                );
+                let real_pos =
+                    try_spawn_start(&mut real_rng, chunk, -64, |x, z| surface_of(slot, x, z))
+                        .unwrap();
+                assert_eq!(
+                    predicted[idx],
+                    PredictedStart {
+                        chunk,
+                        pos: real_pos,
+                        rng_before,
+                    }
+                );
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, count);
     }
 }
