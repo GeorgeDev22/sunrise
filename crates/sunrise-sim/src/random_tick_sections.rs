@@ -354,6 +354,149 @@ impl RandomTickSections {
         let index = self.entry_index(key);
         self.entries[index].as_mut().unwrap()
     }
+    /// Touches cached entries, chunk headers and ticking section headers for up to three
+    /// upcoming chunks in staged loops without mutating the cache or `self.last`.
+    pub fn read_ahead_chunks(&self, keys: &[(i32, i32)], chunks: &crate::chunk_map::ChunkMap) {
+        let mut found: [Option<(&Cached, &Arc<Chunk>)>; 3] = [None; 3];
+        let mut acc = 0u64;
+        // Stage 1: map lookups (chunks and cached entries).
+        for (slot, &key) in found.iter_mut().zip(keys.iter()) {
+            let Some(chunk) = chunks.get(&key) else {
+                continue;
+            };
+            let Some(cached) = self.existing_ref(key) else {
+                acc ^= chunk.touch_header();
+                continue;
+            };
+            *slot = Some((cached, chunk));
+        }
+        // Stage 2: chunk headers and cached metadata.
+        for &(cached, chunk) in found.iter().flatten() {
+            acc ^= chunk.touch_header();
+            acc ^= u64::from(cached.chunk.as_ptr() == Arc::as_ptr(chunk));
+            acc ^= cached.sections.mask.len() as u64;
+            acc ^= cached.masks.len() as u64;
+        }
+        // Stage 3: section headers for sections the snapshot marks as ticking.
+        for &(cached, chunk) in found.iter().flatten() {
+            if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
+                continue;
+            }
+            for i in cached.sections.mask.iter() {
+                if let Some(section) = chunk.sections.get(i) {
+                    acc ^= section.touch_header();
+                }
+            }
+        }
+        std::hint::black_box(acc);
+    }
+    /// Predicts `(section_index, block_index)` pairs for the chunk's upcoming
+    /// `Ticks::block_random_pos` draws without mutating the cache or advancing `ticks`.
+    /// Returns `0` when the cache has no matching snapshot for `chunk`.
+    fn predict_chunk_draws(
+        &self,
+        key: (i32, i32),
+        chunk: &Arc<Chunk>,
+        speed: i32,
+        min_y_limit: i32,
+        max_y_limit: i32,
+        mut random_tick_value: i32,
+        out: &mut [(usize, usize)],
+    ) -> usize {
+        if speed <= 0 {
+            return 0;
+        }
+        let Some(cached) = self.existing_ref(key) else {
+            return 0;
+        };
+        if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
+            return 0;
+        }
+        let base = cached.sections.base;
+        let first = ((min_y_limit - base) >> 4).max(0) as usize;
+        let mut mask = cached.sections.mask;
+        let mut count = 0usize;
+        while let Some(index) = mask.first_from(first) {
+            mask.remove(index);
+            if base + index as i32 * 16 >= max_y_limit {
+                break;
+            }
+            for _ in 0..speed {
+                if count >= out.len() {
+                    return count;
+                }
+                random_tick_value = Ticks::next_random_tick_value(random_tick_value);
+                let value = random_tick_value >> 2;
+                let at =
+                    (((value >> 16) & 15) << 8 | ((value >> 8) & 15) << 4 | (value & 15)) as usize;
+                out[count] = (index, at);
+                count += 1;
+            }
+        }
+        count
+    }
+    /// Touches `RandomTickMask` words and packed block words for a chunk's upcoming random
+    /// tick draws in staged loops. Call after precipitation draws finish for the chunk.
+    pub fn read_ahead_chunk_draws(
+        &self,
+        key: (i32, i32),
+        chunk: &Arc<Chunk>,
+        speed: i32,
+        min_y_limit: i32,
+        max_y_limit: i32,
+        random_tick_value: i32,
+    ) {
+        const CAP: usize = 64;
+        let mut draws = [(0usize, 0usize); CAP];
+        let count = self.predict_chunk_draws(
+            key,
+            chunk,
+            speed,
+            min_y_limit,
+            max_y_limit,
+            random_tick_value,
+            &mut draws,
+        );
+        if count == 0 {
+            return;
+        }
+        let Some(cached) = self.existing_ref(key) else {
+            return;
+        };
+        let mut acc = 0u64;
+        let mut want_block = [false; CAP];
+        // Stage 1: mask words across every predicted draw.
+        for (k, &(index, at)) in draws[..count].iter().enumerate() {
+            match cached.masks.get(index).and_then(Option::as_deref) {
+                Some(tick_mask) => {
+                    let word = tick_mask.0[at >> 6];
+                    acc ^= word;
+                    want_block[k] = (word >> (at & 63)) & 1 != 0;
+                }
+                None => {
+                    want_block[k] = true;
+                }
+            }
+        }
+        // Stage 2: packed block words only for candidate or unmasked draws.
+        for (&(index, at), &need) in draws[..count].iter().zip(&want_block[..count]) {
+            if need && let Some(section) = chunk.sections.get(index) {
+                acc ^= section.touch_block_word(at);
+            }
+        }
+        std::hint::black_box(acc);
+    }
+    fn existing_ref(&self, key: (i32, i32)) -> Option<&Cached> {
+        let index = if let Some((last, index)) = self.last
+            && last == key
+            && self.entries[index].is_some()
+        {
+            index
+        } else {
+            *self.keys.get(&key)?
+        };
+        self.entries[index].as_ref()
+    }
     fn existing(&mut self, key: &(i32, i32)) -> Option<&mut Cached> {
         let index = *self.keys.get(key)?;
         self.entries[index].as_mut()
@@ -625,6 +768,71 @@ mod tests {
             [from(top), from(top + 16), from(top + 1000)],
             [Some(top), None, None]
         );
+    }
+
+    #[test]
+    fn read_ahead_predicts_chunk_draws_without_mutating_cache() {
+        let mut chunk = Chunk::empty(2, -1);
+        for i in [1, 5] {
+            Arc::make_mut(&mut chunk.sections[i]).blocks =
+                Section::from_blocks(&std::array::from_fn(|j| u32::from(j & 3 == 0)));
+        }
+        let chunk = Arc::new(chunk);
+        let mut map = crate::chunk_map::ChunkMap::default();
+        map.insert((2, -1), Arc::clone(&chunk));
+        let mut cache = RandomTickSections::default();
+        let sections = cache.get_with((2, -1), &chunk, |id| id == 1);
+        assert_eq!(sections.collect::<Vec<_>>(), [MIN_Y + 16, MIN_Y + 5 * 16]);
+        let before_last = cache.last;
+        let before_keys = cache.keys.len();
+
+        // Unknown chunk key and cached chunk key must not mutate cache state.
+        cache.read_ahead_chunks(&[(9, 9), (2, -1)], &map);
+        assert_eq!(cache.last, before_last);
+        assert_eq!(cache.keys.len(), before_keys);
+
+        let mut ticks = Ticks::new(77_777);
+        let before_lcg = ticks.random_tick_value;
+        let mut predicted = [(0usize, 0usize); 16];
+        let count = cache.predict_chunk_draws(
+            (2, -1),
+            &chunk,
+            3,
+            MIN_Y,
+            MIN_Y + SECTIONS as i32 * 16,
+            before_lcg,
+            &mut predicted,
+        );
+        cache.read_ahead_chunk_draws(
+            (2, -1),
+            &chunk,
+            3,
+            MIN_Y,
+            MIN_Y + SECTIONS as i32 * 16,
+            before_lcg,
+        );
+        assert_eq!(ticks.random_tick_value, before_lcg);
+        assert_eq!(cache.last, before_last);
+        assert_eq!(cache.keys.len(), before_keys);
+        assert!(
+            cache
+                .existing_ref((2, -1))
+                .unwrap()
+                .masks
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(count, 6);
+
+        let mut expected = Vec::new();
+        for index in [1usize, 5] {
+            let min_y = MIN_Y + index as i32 * 16;
+            for _ in 0..3 {
+                let p = ticks.block_random_pos(2 * 16, min_y, -16, 15);
+                expected.push((index, crate::chunk::index(p.x, p.y, p.z)));
+            }
+        }
+        assert_eq!(&predicted[..count], expected.as_slice());
     }
 }
 

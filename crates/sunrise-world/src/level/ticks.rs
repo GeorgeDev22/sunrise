@@ -295,12 +295,14 @@ impl Ticks {
         self.blocks
             .will_tick_this_tick(pos, TickTypeId(u32::from(block.0)))
     }
+    /// Advances a `block_random_pos` LCG state by one step.
+    #[inline]
+    pub fn next_random_tick_value(value: i32) -> i32 {
+        value.wrapping_mul(3).wrapping_add(1_013_904_223)
+    }
     /// `Level.getBlockRandomPos`.
     pub fn block_random_pos(&mut self, x: i32, y: i32, z: i32, y_mask: i32) -> BlockPos {
-        self.random_tick_value = self
-            .random_tick_value
-            .wrapping_mul(3)
-            .wrapping_add(1_013_904_223);
+        self.random_tick_value = Self::next_random_tick_value(self.random_tick_value);
         let value = self.random_tick_value >> 2;
         BlockPos::new(
             x + (value & 15),

@@ -282,9 +282,37 @@ impl crate::game::ServerGame<'_> {
                     return;
                 }
                 let (min_y_limit, max_y_limit) = (level.min_y(), level.max_y());
-                for (x, z) in scratch.ticking.drain(..) {
+                let len = scratch.ticking.len();
+                const CHUNK_PREFETCH_BATCH: usize = 3;
+                const CHUNK_PREFETCH_LEAD: usize = 2;
+                level.random_tick_sections.read_ahead_chunks(
+                    &scratch.ticking[..len.min(CHUNK_PREFETCH_LEAD)],
+                    &level.world.chunks,
+                );
+                for i in 0..len {
+                    if i.is_multiple_of(CHUNK_PREFETCH_BATCH) {
+                        let start = i + CHUNK_PREFETCH_LEAD;
+                        if start < len {
+                            let end = (start + CHUNK_PREFETCH_BATCH).min(len);
+                            level.random_tick_sections.read_ahead_chunks(
+                                &scratch.ticking[start..end],
+                                &level.world.chunks,
+                            );
+                        }
+                    }
+                    let (x, z) = scratch.ticking[i];
                     let pos = sunrise_core::position::ChunkPos::new(x, z);
                     b.tick_chunk_precipitation(level, ticks, pos);
+                    if let Some(chunk) = level.world.chunks.get(&(x, z)) {
+                        level.random_tick_sections.read_ahead_chunk_draws(
+                            (x, z),
+                            chunk,
+                            speed,
+                            min_y_limit,
+                            max_y_limit,
+                            ticks.random_tick_value,
+                        );
+                    }
                     let mut draws = sunrise_sim::random_tick_sections::ChunkDraws::new(
                         (x, z),
                         speed,
@@ -315,6 +343,7 @@ impl crate::game::ServerGame<'_> {
                         }
                     }
                 }
+                scratch.ticking.clear();
             });
         });
         sunrise_threads::work::clear_work();
