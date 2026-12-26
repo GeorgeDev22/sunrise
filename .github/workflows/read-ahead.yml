@@ -1,21 +1,25 @@
-# Fork only: the tick without its repeated scans, checked and measured.
-name: tick rescans
+# Fork only: reading memory ahead in the tick, checked and measured.
+name: read ahead
 on:
   push:
-    branches: ['tick-rescans-ci']
+    branches: ['read-ahead-ci']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: tick-rescans
+  group: read-ahead
   cancel-in-progress: true
 jobs:
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{arm: spawn, ref: 7fb9f8e278c9d6166c8123a7ef065add971b7b5c}, {arm: both, ref: d542e2f31b5949394158dcf8c3bd915f4efeef8a}]
     steps:
       - uses: actions/checkout@v7
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, ref: '${{ matrix.ref }}'}
       - id: rust
         run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
@@ -31,7 +35,25 @@ jobs:
           cache-on-failure: true
       - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
       - uses: actions/upload-artifact@v7
-        with: {name: server-rescans, path: target/release/sunrise-client, retention-days: 7}
+        with: {name: "server-${{ matrix.arm }}", path: target/release/sunrise-client, retention-days: 7}
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false, ref: 'd542e2f31b5949394158dcf8c3bd915f4efeef8a'}
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@v2
+        with: {shared-key: read-ahead-tests, cache-on-failure: true}
+      - run: cargo test --locked -p sunrise-sim -p sunrise-level -p sunrise-core --lib -- random_tick_sections spawn_selection paletted
+      - run: cargo clippy --locked -p sunrise-core -p sunrise-level -p sunrise-world -p sunrise-sim -p sunrise-gameplay --all-targets -- -D warnings
   bench:
     needs: server
     runs-on: ubuntu-24.04
@@ -39,7 +61,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [explore, settled]
         round: [1, 2, 3, 4, 5]
     env:
       SUNRISE_NO_AUDIO: '1'
@@ -65,18 +86,14 @@ jobs:
           path: before
       - uses: actions/download-artifact@v4
         with:
-          name: server-stack
-          run-id: '51648588415'
+          name: server-rescans
+          run-id: '51666025662'
           github-token: ${{ github.token }}
-          path: stack
+          path: base
       - uses: actions/download-artifact@v4
-        with:
-          name: sunrise-linux-x86_64-fast
-          run-id: '51322896147'
-          github-token: ${{ github.token }}
-          path: tools-bin
+        with: {name: server-spawn, path: spawn}
       - uses: actions/download-artifact@v4
-        with: {name: server-rescans, path: rescans}
+        with: {name: server-both, path: both}
       - name: The game's files from Mojang (they stay in this job)
         run: |
           python3 - <<'PY'
@@ -93,26 +110,19 @@ jobs:
           chmod +x before/*
           python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
           before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
-      - name: Both servers on this machine
+      - name: Each build in turn, there and back
         run: |
-          mkdir -p out target/release target/fast
-          for d in stack rescans; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
-          tar -C target/release -xzf tools-bin/sunrise-linux-x86_64-fast.tar.gz sunrise-perf; cp target/release/sunrise-perf target/fast/
-          lscpu | grep -E 'Model name|^CPU'
-          bench() { SUNRISE_BENCH_BIN="$PWD/$1" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "$2" "${@:3}" | tail -5; }
-          if [ ${{ matrix.kind }} = explore ]; then
-            order="stack rescans rescans stack"; [ $((${{ matrix.round }} % 2)) = 0 ] && order="rescans stack stack rescans"
-            n=0; for run in $order; do n=$((n+1)); bench $run "out/$run-$n.json" --behaviour explore --bots 16 --warmup 30 --seconds 60; done
-          else
-            # Side by side, so both see the same machine.
-            cp -al "$PWD" ../second
-            (cd ../second && bench rescans "$OLDPWD/out/rescans-1.json" --behaviour walk --bots 25 --warmup 120 --seconds 180) &
-            bench stack out/stack-1.json --behaviour walk --bots 25 --warmup 120 --seconds 180
-            wait
-          fi
+          mkdir -p out; lscpu | grep 'Model name' | tee out/machine.txt
+          for d in base spawn both; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
+          order='base spawn both both spawn base'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='both spawn base base spawn both'
+          n=0; for run in $order; do n=$((n+1))
+            SUNRISE_BENCH_BIN="$PWD/$run" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "out/$run-$n.json" \
+              --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed 5.6 | grep -E '^sunrise +' || true
+          done
+          test "$(ls out/*.json | wc -l)" = 6
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: pair-${{ matrix.kind }}-${{ matrix.round }}
+          name: read-ahead-${{ matrix.round }}
           path: out/*
           retention-days: 30
