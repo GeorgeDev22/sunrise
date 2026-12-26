@@ -1,13 +1,13 @@
-# Fork only: the tick without its repeated scans, checked and measured.
-name: tick rescans
+# Fork only: counts the work in the tick.
+name: tick count
 on:
   push:
-    branches: ['tick-rescans-ci']
+    branches: ['tick-count']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: tick-rescans
+  group: tick-count
   cancel-in-progress: true
 jobs:
   server:
@@ -31,7 +31,7 @@ jobs:
           cache-on-failure: true
       - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
       - uses: actions/upload-artifact@v7
-        with: {name: server-rescans, path: target/release/sunrise-client, retention-days: 7}
+        with: {name: server-count, path: target/release/sunrise-client, retention-days: 7}
   bench:
     needs: server
     runs-on: ubuntu-24.04
@@ -39,8 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [explore, settled]
-        round: [1, 2, 3, 4, 5]
+        speed: [3, 5.6]
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -64,19 +63,7 @@ jobs:
           github-token: ${{ github.token }}
           path: before
       - uses: actions/download-artifact@v4
-        with:
-          name: server-stack
-          run-id: '51648588415'
-          github-token: ${{ github.token }}
-          path: stack
-      - uses: actions/download-artifact@v4
-        with:
-          name: sunrise-linux-x86_64-fast
-          run-id: '51322896147'
-          github-token: ${{ github.token }}
-          path: tools-bin
-      - uses: actions/download-artifact@v4
-        with: {name: server-rescans, path: rescans}
+        with: {name: server-count, path: count}
       - name: The game's files from Mojang (they stay in this job)
         run: |
           python3 - <<'PY'
@@ -93,26 +80,16 @@ jobs:
           chmod +x before/*
           python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
           before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
-      - name: Both servers on this machine
+      - name: Count
         run: |
-          mkdir -p out target/release target/fast
-          for d in stack rescans; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
-          tar -C target/release -xzf tools-bin/sunrise-linux-x86_64-fast.tar.gz sunrise-perf; cp target/release/sunrise-perf target/fast/
-          lscpu | grep -E 'Model name|^CPU'
-          bench() { SUNRISE_BENCH_BIN="$PWD/$1" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "$2" "${@:3}" | tail -5; }
-          if [ ${{ matrix.kind }} = explore ]; then
-            order="stack rescans rescans stack"; [ $((${{ matrix.round }} % 2)) = 0 ] && order="rescans stack stack rescans"
-            n=0; for run in $order; do n=$((n+1)); bench $run "out/$run-$n.json" --behaviour explore --bots 16 --warmup 30 --seconds 60; done
-          else
-            # Side by side, so both see the same machine.
-            cp -al "$PWD" ../second
-            (cd ../second && bench rescans "$OLDPWD/out/rescans-1.json" --behaviour walk --bots 25 --warmup 120 --seconds 180) &
-            bench stack out/stack-1.json --behaviour walk --bots 25 --warmup 120 --seconds 180
-            wait
-          fi
+          mkdir -p out; cp before/sunrise-bots before/sunrise-prepare before/sunrise-server count/; chmod +x count/*
+          SUNRISE_BENCH_BIN="$PWD/count" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile \
+            --out out/count.json --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed ${{ matrix.speed }} | tail -5
+          grep -rh 'COUNT ticks' .local/server-bench | tee out/counts.txt | tail -3
+          test -s out/counts.txt
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: pair-${{ matrix.kind }}-${{ matrix.round }}
+          name: count-${{ matrix.speed }}
           path: out/*
           retention-days: 30
