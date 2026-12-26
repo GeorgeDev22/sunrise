@@ -450,6 +450,9 @@ pub trait EntityCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             &self.res.motion().fluids,
             &self.loop_context,
         );
+        if !client {
+            sunrise_core::tick_counts::set_last_item_fluid(water > 0.0 || lava > 0.0);
+        }
         item.water_entry(*pos, fall, water > 0.0, *ticks == 0, before, splash);
         let in_lava = *ticks > 0 && lava > 0.0;
         ItemEntity::lava_fall(fall, in_lava);

@@ -780,6 +780,19 @@ pub struct Seen {
     pub golem_detected: bool,
 }
 impl Seen {
+    pub(super) fn same_projection(&self, expected: &Self) -> bool {
+        self.invisible == expected.invisible
+            && self.crouching == expected.crouching
+            && self.armor == expected.armor
+            && self.gossips == expected.gossips
+            && self.last_gossip_time == expected.last_gossip_time
+            && self.food_points == expected.food_points
+            && self.interaction_target == expected.interaction_target
+            && self.path_nodes == expected.path_nodes
+            && self.last_slept == expected.last_slept
+            && self.golem_detected == expected.golem_detected
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn assert_same_projection(&self, expected: &Self) {
         let Self {

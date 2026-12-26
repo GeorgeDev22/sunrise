@@ -3581,6 +3581,10 @@ impl crate::game::ServerGame<'_> {
             None
         };
         let server = self.server.serving.is_some() || self.common.options.dedicated.is_some();
+        let sample_groups = server
+            && running == Some(true)
+            && sunrise_core::tick_counts::begin_tick()
+                .is_multiple_of(sunrise_core::tick_counts::REPORT_INTERVAL);
         if server {
             self.run_requested_saves(lp);
         }
@@ -3750,6 +3754,9 @@ impl crate::game::ServerGame<'_> {
                 drop(tick_span);
                 g.drain_entity_inside(lp);
                 tick_result?;
+                if sample_groups {
+                    g.count_mob_groups(lp);
+                }
                 if observe_level && let Some(level) = g.level(lp, dim.id()) {
                     g.native_level_tick_post(lp, level);
                 }
@@ -3814,7 +3821,82 @@ impl crate::game::ServerGame<'_> {
             let _span = sunrise_level::spans::guard("mods_server_tick_end");
             self.native_lifecycle_server_tick_end(lp, paused);
         }
+        if sample_groups {
+            log::warn!("{}", sunrise_core::tick_counts::take_report());
+        }
         Ok(())
+    }
+
+    fn count_mob_groups(&self, lp: &crate::game::server_side::ServerTurn) {
+        let mut nodes: Vec<(f64, f64, bool)> = Vec::new();
+        let lv = &lp.common.lv;
+        for (key, _) in lv.bodies.mobs.iter() {
+            if let Some(base) = lv.store.base(key).filter(|b| !b.is_removed()) {
+                let p = base.position();
+                nodes.push((p.x, p.z, true));
+            }
+        }
+        for p in self.level_players_iter(lp) {
+            nodes.push((p.position.x, p.position.z, false));
+        }
+        let n = nodes.len();
+        if n == 0 {
+            return;
+        }
+        const R: f64 = 48.0;
+        const R2: f64 = R * R;
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let mut grid: sunrise_core::fast_hash::FxHashMap<(i32, i32), Vec<usize>> =
+            sunrise_core::fast_hash::FxHashMap::default();
+        for (i, &(x, z, _)) in nodes.iter().enumerate() {
+            let cx = (x / R).floor() as i32;
+            let cz = (z / R).floor() as i32;
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cz + dz)) {
+                        for &j in bucket {
+                            let ddx = x - nodes[j].0;
+                            let ddz = z - nodes[j].1;
+                            if ddx * ddx + ddz * ddz <= R2 {
+                                let ri = find(&mut parent, i);
+                                let rj = find(&mut parent, j);
+                                if ri != rj {
+                                    parent[ri] = rj;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            grid.entry((cx, cz)).or_default().push(i);
+        }
+        let mut group_mobs: sunrise_core::fast_hash::FxHashMap<usize, u64> =
+            sunrise_core::fast_hash::FxHashMap::default();
+        let mut groups = 0u64;
+        let mut mobs = 0u64;
+        let mut largest_mobs = 0u64;
+        for (i, &(_, _, is_mob)) in nodes.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let count = group_mobs.entry(r).or_insert_with(|| {
+                groups += 1;
+                0
+            });
+            if is_mob {
+                *count += 1;
+                mobs += 1;
+                if *count > largest_mobs {
+                    largest_mobs = *count;
+                }
+            }
+        }
+        sunrise_core::tick_counts::record_level_groups(groups, mobs, largest_mobs);
     }
 
     /// `tick_server` as a server thread runs it, timed whenever spans are on.

@@ -2524,9 +2524,34 @@ impl<'a> crate::game::ServerGame<'a> {
                         category_index += 1;
                         if state.can_spawn_local(category, chunk.0, chunk.1) {
                             let start = spawn_selection::spawn_start(&level, random, chunk);
+                            let cat = category.index();
+                            sunrise_core::tick_counts::inc(
+                                &sunrise_core::tick_counts::SPAWN_STARTS,
+                            );
+                            sunrise_core::tick_counts::inc_cat(
+                                &sunrise_core::tick_counts::SPAWN_STARTS_BY_CAT,
+                                cat,
+                            );
                             if start[1] > level.min_y() {
                                 cluster = SpawnCluster::new(&level, state, category, chunk, start);
+                                if cluster.is_some() {
+                                    sunrise_core::tick_counts::inc(
+                                        &sunrise_core::tick_counts::SPAWN_PASSED,
+                                    );
+                                    sunrise_core::tick_counts::inc_cat(
+                                        &sunrise_core::tick_counts::SPAWN_PASS_BY_CAT,
+                                        cat,
+                                    );
+                                }
+                            } else {
+                                sunrise_core::tick_counts::inc(
+                                    &sunrise_core::tick_counts::SPAWN_SKIP_MIN_Y,
+                                );
                             }
+                        } else {
+                            sunrise_core::tick_counts::inc(
+                                &sunrise_core::tick_counts::SPAWN_LOCAL_REFUSED,
+                            );
                         }
                     } else {
                         level.unpin_chunk();
@@ -2534,6 +2559,7 @@ impl<'a> crate::game::ServerGame<'a> {
                         else {
                             break None;
                         };
+                        sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SPAWN_CHUNKS);
                         chunk = next;
                         category_index = 0;
                         level.pin_chunk(chunk.0, chunk.1);
@@ -2804,6 +2830,9 @@ impl<'a> crate::game::ServerGame<'a> {
                 }
             };
             if let Some(((base, mob), mob_id)) = view {
+                if matches!(&outcome, NaturalAdmission::Placed { .. }) {
+                    sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SPAWN_MOBS);
+                }
                 let at = base.position();
                 let kind = mob.kind.id.clone();
                 let vanilla = spawn_selection::max_cluster_size(mob.species());

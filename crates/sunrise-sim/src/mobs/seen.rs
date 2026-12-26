@@ -208,6 +208,181 @@ impl Seen {
         }
     }
 
+    pub fn same_projection(&self, expected: &Self) -> bool {
+        let Self {
+            kind,
+            in_water,
+            playing_dead,
+            last_damage,
+            id,
+            species,
+            position,
+            bounds,
+            eye_y,
+            alive,
+            removed,
+            invulnerable,
+            baby,
+            in_love,
+            tame,
+            bred,
+            owner,
+            hostile,
+            target,
+            health,
+            max_health,
+            variant,
+            size,
+            color,
+            job,
+            bed,
+            yaw,
+            velocity,
+            known_speed,
+            leash,
+            caravan,
+            school,
+            section,
+            delay,
+            hurt_by,
+            invisible,
+            cover,
+            panicking,
+            active_raid,
+            opened_chest,
+            passenger,
+            vehicle,
+            hitbox,
+            pushable,
+            climbable_suppressed_push,
+            climbing,
+            fall_flying,
+            sleeping,
+            cold_strider,
+            category,
+            potential_job,
+            meeting,
+            profession,
+            custom_profession,
+            secondary_variant,
+            xp,
+            villager,
+            stats,
+            sitting,
+            silent,
+            lying,
+            ridden,
+            is_vehicle,
+            knockback_resistance,
+            effects,
+            hunted_recently,
+            hurt_recently,
+            huntable,
+            still,
+            carrying,
+        } = self;
+        let vector_bits = |value: Vec3| value.components().map(f64::to_bits);
+        let box_bits = |value: Aabb| {
+            [
+                vector_bits(value.min_position()),
+                vector_bits(value.max_position()),
+            ]
+        };
+        let damage_bits = |Damage {
+                               kind,
+                               attacker,
+                               from,
+                               direct,
+                               direct_on_fire,
+                               attacker_species,
+                           }| {
+            (
+                kind,
+                attacker,
+                from.map(|from| from.map(f64::to_bits)),
+                direct,
+                direct_on_fire,
+                attacker_species,
+            )
+        };
+        let villager_same = match (villager.as_deref(), expected.villager.as_deref()) {
+            (Some(actual), Some(expected)) => actual.same_projection(expected),
+            (None, None) => true,
+            _ => false,
+        };
+        Arc::ptr_eq(kind, &expected.kind)
+            && in_water == &expected.in_water
+            && playing_dead == &expected.playing_dead
+            && id == &expected.id
+            && species == &expected.species
+            && alive == &expected.alive
+            && removed == &expected.removed
+            && invulnerable == &expected.invulnerable
+            && baby == &expected.baby
+            && in_love == &expected.in_love
+            && tame == &expected.tame
+            && bred == &expected.bred
+            && owner == &expected.owner
+            && hostile == &expected.hostile
+            && target == &expected.target
+            && variant == &expected.variant
+            && size == &expected.size
+            && color == &expected.color
+            && job == &expected.job
+            && bed == &expected.bed
+            && leash == &expected.leash
+            && caravan == &expected.caravan
+            && school == &expected.school
+            && section == &expected.section
+            && delay == &expected.delay
+            && hurt_by == &expected.hurt_by
+            && invisible == &expected.invisible
+            && panicking == &expected.panicking
+            && active_raid == &expected.active_raid
+            && opened_chest == &expected.opened_chest
+            && passenger == &expected.passenger
+            && vehicle == &expected.vehicle
+            && pushable == &expected.pushable
+            && climbable_suppressed_push == &expected.climbable_suppressed_push
+            && climbing == &expected.climbing
+            && fall_flying == &expected.fall_flying
+            && sleeping == &expected.sleeping
+            && cold_strider == &expected.cold_strider
+            && category == &expected.category
+            && potential_job == &expected.potential_job
+            && meeting == &expected.meeting
+            && profession == &expected.profession
+            && custom_profession == &expected.custom_profession
+            && secondary_variant == &expected.secondary_variant
+            && xp == &expected.xp
+            && sitting == &expected.sitting
+            && silent == &expected.silent
+            && lying == &expected.lying
+            && ridden == &expected.ridden
+            && is_vehicle == &expected.is_vehicle
+            && effects == &expected.effects
+            && hunted_recently == &expected.hunted_recently
+            && hurt_recently == &expected.hurt_recently
+            && huntable == &expected.huntable
+            && still == &expected.still
+            && carrying == &expected.carrying
+            && eye_y.to_bits() == expected.eye_y.to_bits()
+            && health.to_bits() == expected.health.to_bits()
+            && max_health.to_bits() == expected.max_health.to_bits()
+            && yaw.to_bits() == expected.yaw.to_bits()
+            && knockback_resistance.to_bits() == expected.knockback_resistance.to_bits()
+            && stats.map(f64::to_bits) == expected.stats.map(f64::to_bits)
+            && vector_bits(*position) == vector_bits(expected.position)
+            && vector_bits(*velocity) == vector_bits(expected.velocity)
+            && vector_bits(*known_speed) == vector_bits(expected.known_speed)
+            && box_bits(*bounds) == box_bits(expected.bounds)
+            && box_bits(*hitbox) == box_bits(expected.hitbox)
+            && cover.head == expected.cover.head
+            && cover.armor.to_bits() == expected.cover.armor.to_bits()
+            && last_damage.map(damage_bits) == expected.last_damage.map(damage_bits)
+            && villager_same
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn assert_same_projection(&self, expected: &Self) {
         let Self {

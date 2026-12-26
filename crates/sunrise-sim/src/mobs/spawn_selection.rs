@@ -109,7 +109,7 @@ impl Category {
             .find(|c| c.name() == name)
             .unwrap_or(Self::Misc)
     }
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self as usize
     }
     /// `getMaxInstancesPerChunk` under a level's `limits` (vanilla's are
@@ -1529,6 +1529,7 @@ impl SpawnCluster {
     ) -> Option<Self> {
         let [x, y, z] = start;
         if l.mob_data().state(l.state(x, y, z)).flags & super::data::REDSTONE_CONDUCTOR != 0 {
+            sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SPAWN_REJECT_CONDUCTOR);
             return None;
         }
         Some(Self {
@@ -1575,6 +1576,7 @@ impl SpawnCluster {
             let (xx, zz) = (f64::from(x) + 0.5, f64::from(z) + 0.5);
             trace(Event::Try(x, z));
             attempt_count(0);
+            sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SPAWN_CANDIDATES);
             let Some(distance) = self.nearest.distance_sqr(l, xx, f64::from(y), zz) else {
                 continue;
             };

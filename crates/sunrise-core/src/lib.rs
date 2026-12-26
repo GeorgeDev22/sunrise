@@ -54,6 +54,7 @@ pub mod release;
 pub mod short_open_set;
 pub mod storage;
 pub mod text;
+pub mod tick_counts;
 pub mod tick_phase;
 pub mod ticks;
 pub mod trading;

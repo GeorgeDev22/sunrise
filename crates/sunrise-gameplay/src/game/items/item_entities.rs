@@ -174,6 +174,7 @@ impl crate::game::ServerGame<'_> {
             false,
             &mut |splash| entered.push(splash),
         );
+        let touched_fluid = sunrise_core::tick_counts::take_last_item_fluid();
         state.on_ground = item.ground.on_ground;
         let (previous, health, age, bounds) = (
             item.previous,
@@ -181,6 +182,21 @@ impl crate::game::ServerGame<'_> {
             item.age,
             item.bounds_at(state.pos),
         );
+        if merging {
+            let slow_h = state.vel.x * state.vel.x + state.vel.z * state.vel.z < 1e-6;
+            sunrise_core::tick_counts::record_item(
+                id,
+                [
+                    state.pos.x.to_bits(),
+                    state.pos.y.to_bits(),
+                    state.pos.z.to_bits(),
+                ],
+                state.on_ground,
+                slow_h,
+                touched_fluid,
+                age,
+            );
+        }
         let stack_item = item.stack.item.clone();
         lp.common.lv.bodies.items.insert(key, item);
         self.commit_body_state(lp, key, &state);

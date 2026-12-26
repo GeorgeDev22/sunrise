@@ -247,10 +247,23 @@ impl crate::game::ServerGame<'_> {
                 };
                 let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
                 if slot < held {
+                    let mut changed = false;
                     let written = cache.write_row(slot, |row| {
+                        let before = refresh.then(|| row.clone());
                         m.seen_into(row, base, read, &rides, items);
                         stamp_section(&lv.store, key, row);
+                        if let Some(before) = before {
+                            changed = !row.same_projection(&before);
+                        }
                     });
+                    if refresh {
+                        sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SEEN_WALK_ROWS);
+                        if changed {
+                            sunrise_core::tick_counts::inc(
+                                &sunrise_core::tick_counts::SEEN_WALK_DIFF,
+                            );
+                        }
+                    }
                     if !written {
                         synced = false;
                         break;
@@ -356,6 +369,8 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let mut cache = std::mem::take(&mut lp.lv.seen);
+        let mut refreshed = false;
+        let mut changed = false;
         let written = {
             let lv = &lp.common.lv;
             let items = self.items();
@@ -363,12 +378,21 @@ impl crate::game::ServerGame<'_> {
             mob_read(&lv.bodies.mobs, &lv.store, key).is_some_and(|read| {
                 let rides = rides.with_known_key(read.base.id.get(), lv.store.instance(), key);
                 cache.write_row(slot, |row| {
+                    let before = row.clone();
                     read.mob
                         .seen_into(row, read.base, read.synced, &rides, items);
                     stamp_section(&lv.store, key, row);
+                    refreshed = true;
+                    changed = !row.same_projection(&before);
                 })
             })
         };
+        if refreshed {
+            sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SEEN_TURN_ROWS);
+            if changed {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::SEEN_TURN_DIFF);
+            }
+        }
         if !written {
             cache.epoch = None;
         }

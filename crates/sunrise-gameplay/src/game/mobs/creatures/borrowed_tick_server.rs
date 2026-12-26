@@ -1317,6 +1317,103 @@ impl sunrise_sim::health::PlayerMemory for LivingCreditMemory<'_> {
     }
 }
 
+const MOB_FLAG_BLOCK: u8 = 1 << 0;
+const MOB_FLAG_SOUND: u8 = 1 << 1;
+const MOB_FLAG_SPAWN_REM: u8 = 1 << 2;
+const MOB_FLAG_DAMAGE: u8 = 1 << 3;
+
+fn mob_event_flags(event: &MobEvent) -> u8 {
+    match event {
+        MobEvent::ForPlayer { event, .. } => mob_event_flags(event),
+        MobEvent::IfBroke {
+            effects, otherwise, ..
+        } => effects
+            .iter()
+            .chain(otherwise.iter())
+            .fold(0, |acc, e| acc | mob_event_flags(e)),
+        MobEvent::SetBlock { .. }
+        | MobEvent::PlaceBlock { .. }
+        | MobEvent::EndermanPlaceBlock { .. }
+        | MobEvent::CrackTurtleEgg { .. }
+        | MobEvent::BedOccupied { .. }
+        | MobEvent::SetDoorOpen { .. }
+        | MobEvent::BreakDoor { .. }
+        | MobEvent::CropRaided { .. }
+        | MobEvent::Infest { .. }
+        | MobEvent::BreakBlock { .. }
+        | MobEvent::TakeBlock { .. }
+        | MobEvent::SetBlockName { .. }
+        | MobEvent::WorkAtComposter { .. } => MOB_FLAG_BLOCK,
+        MobEvent::Sound(..)
+        | MobEvent::ProfessionWorkSound(..)
+        | MobEvent::BoundSound { .. }
+        | MobEvent::SoundId(..)
+        | MobEvent::ConsumeSound(..)
+        | MobEvent::LocalSound(..)
+        | MobEvent::LevelEventSound { .. }
+        | MobEvent::CrossbowLoad { .. }
+        | MobEvent::RingBell { .. }
+        | MobEvent::Hiss { .. } => MOB_FLAG_SOUND,
+        MobEvent::ElderCurse { silent, .. } => {
+            if *silent {
+                0
+            } else {
+                MOB_FLAG_SOUND
+            }
+        }
+        MobEvent::LayEgg { .. } => MOB_FLAG_SOUND | MOB_FLAG_SPAWN_REM,
+        MobEvent::LeashBreak { drop, sound, .. } => {
+            (if *drop { MOB_FLAG_SPAWN_REM } else { 0 }) | (if *sound { MOB_FLAG_SOUND } else { 0 })
+        }
+        MobEvent::Explode(..) => MOB_FLAG_SPAWN_REM | MOB_FLAG_DAMAGE,
+        MobEvent::Spawn { .. }
+        | MobEvent::SpawnKind { .. }
+        | MobEvent::Convert { .. }
+        | MobEvent::DropItem { .. }
+        | MobEvent::DropInventory { .. }
+        | MobEvent::DropStack { .. }
+        | MobEvent::ThrowItem { .. }
+        | MobEvent::DropGoatHorn { .. }
+        | MobEvent::DropGift { .. }
+        | MobEvent::Projectile { .. }
+        | MobEvent::BowShot { .. }
+        | MobEvent::Trident { .. }
+        | MobEvent::CrossbowShot { .. }
+        | MobEvent::Fangs { .. }
+        | MobEvent::LingeringCloud { .. }
+        | MobEvent::Infested { .. }
+        | MobEvent::RemoveKilled { .. }
+        | MobEvent::EnterHive { .. }
+        | MobEvent::ParrotToShoulder { .. }
+        | MobEvent::BecomeStatue { .. }
+        | MobEvent::Breed { .. }
+        | MobEvent::VillagerBirth { .. }
+        | MobEvent::Firework { .. }
+        | MobEvent::ThrowGift { .. }
+        | MobEvent::GiftLoot { .. }
+        | MobEvent::ShedScute { .. }
+        | MobEvent::CureZombieVillager { .. }
+        | MobEvent::Experience { .. }
+        | MobEvent::Reinforcements { .. } => MOB_FLAG_SPAWN_REM,
+        MobEvent::AttackPlayer(..)
+        | MobEvent::WeaponAttack(..)
+        | MobEvent::Sting { .. }
+        | MobEvent::AttackPlayerWithEffect { .. }
+        | MobEvent::DamagePlayer { .. }
+        | MobEvent::SonicBoom { .. }
+        | MobEvent::DamageMob { .. }
+        | MobEvent::ContactDamageMob { .. }
+        | MobEvent::AttackMob { .. }
+        | MobEvent::AttackMobWithEffect { .. }
+        | MobEvent::CubeHurtPlayer { .. }
+        | MobEvent::CubeHurtMob { .. }
+        | MobEvent::PufferfishSting { .. }
+        | MobEvent::IronGolemHit { .. }
+        | MobEvent::FallToPassengers { .. } => MOB_FLAG_DAMAGE,
+        _ => 0,
+    }
+}
+
 /// One mob's turn carried across its stretches: what the tick resumes from and what its tail settles.
 struct TurnState {
     id: u32,
@@ -1345,6 +1442,7 @@ struct TurnState {
     grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
     /// The guests were projected again since `grid` last took them.
     grid_stale: bool,
+    event_flags: u8,
 }
 
 /// Whether `grid`'s host row differs from `host` in any bit the grid indexes.
@@ -1441,6 +1539,7 @@ impl crate::game::ServerGame<'_> {
         let Some(stored) = lv.store.base(key) else {
             return;
         };
+        sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_SETTLE_CALLS);
         let commit = base.filter(|base| !base_bits_eq(base, stored));
         let plan = MobSyncPlan::of(
             &lv.store,
@@ -1453,6 +1552,7 @@ impl crate::game::ServerGame<'_> {
         if plan.is_empty() {
             return;
         }
+        sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_SETTLE_DIFF);
         self.ensure_host_store_scope(lp);
         let pin = self
             .server
@@ -1880,10 +1980,68 @@ impl crate::game::ServerGame<'_> {
             outcome: None,
             grid,
             grid_stale: refill,
+            event_flags: 0,
         };
+        let rng_before = (!lp.common.lv.world.random.is_lent()).then(|| {
+            let r = lp.common.lv.world.random.get();
+            (r.state(), r.cached_gaussian().map(f64::to_bits))
+        });
+        let block_log_before = lp.common.lv.world.block_log.as_ref().map(Vec::len);
+        let path_writes_before = lp.common.lv.world.path_writes.as_ref().map(Vec::len);
+        let sounds_before = self.server.pending_sounds.len();
+        let native_sounds_before = self.server.pending_native_sounds.len();
+        let store_len_before = lp.common.lv.store.len();
+        let mobs_len_before = lp.common.lv.bodies.mobs.len();
+        let mobs_epoch_before = lp.common.lv.bodies.mobs.order_epoch();
+        let ev_start = st.events.len();
+        let gev_start = st.guest_events.len();
         sunrise_sim::mobs::living::section_writes::begin(capture);
         let driven = self.drive_mob_turn(lp, key, &mut st);
         sunrise_sim::mobs::living::section_writes::finish();
+        {
+            let mut flags = st.event_flags;
+            for event in &st.events[ev_start..] {
+                flags |= mob_event_flags(event);
+            }
+            for (_, _, event) in &st.guest_events[gev_start..] {
+                flags |= mob_event_flags(event);
+            }
+            let rng_after = (!lp.common.lv.world.random.is_lent()).then(|| {
+                let r = lp.common.lv.world.random.get();
+                (r.state(), r.cached_gaussian().map(f64::to_bits))
+            });
+            let drew_rng = rng_before.is_some() && rng_after.is_some() && rng_before != rng_after;
+            let wrote_block = (flags & MOB_FLAG_BLOCK) != 0
+                || lp.common.lv.world.block_log.as_ref().map(Vec::len) != block_log_before
+                || lp.common.lv.world.path_writes.as_ref().map(Vec::len) != path_writes_before;
+            let queued_sound = (flags & MOB_FLAG_SOUND) != 0
+                || self.server.pending_sounds.len() != sounds_before
+                || self.server.pending_native_sounds.len() != native_sounds_before;
+            let spawn_rem = (flags & MOB_FLAG_SPAWN_REM) != 0
+                || lp.common.lv.store.len() != store_len_before
+                || lp.common.lv.bodies.mobs.len() != mobs_len_before
+                || lp.common.lv.bodies.mobs.order_epoch() != mobs_epoch_before;
+            let damaged = (flags & MOB_FLAG_DAMAGE) != 0;
+            sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURNS);
+            if drew_rng {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_RNG);
+            }
+            if wrote_block {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_BLOCK);
+            }
+            if queued_sound {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_SOUND);
+            }
+            if spawn_rem {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_SPAWN_REM);
+            }
+            if damaged {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_DAMAGE);
+            }
+            if !drew_rng && !wrote_block && !queued_sound && !spawn_rem && !damaged {
+                sunrise_core::tick_counts::inc(&sunrise_core::tick_counts::MOB_TURN_CLEAN);
+            }
+        }
         if let Some(binding) = st.binding
             && lp.common.lv.bodies.mobs.contains(key)
         {
@@ -1934,6 +2092,9 @@ impl crate::game::ServerGame<'_> {
     ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
         loop {
             let run = self.mob_stretch(lp, key, st)?;
+            if st.paused_hurt.is_some() || matches!(run, StretchRun::Settled(Some(_))) {
+                st.event_flags |= MOB_FLAG_DAMAGE;
+            }
             #[cfg(any(test, feature = "test-support"))]
             if !matches!(run, StretchRun::Settled(None) | StretchRun::Panicked(_)) {
                 BORROWED_MOB_YIELDS.with(|count| count.set(count.get() + 1));
@@ -2993,6 +3154,9 @@ impl crate::game::ServerGame<'_> {
         let had_effects = !st.pending_effects.is_empty();
         if had_effects {
             let effects = std::mem::take(&mut st.pending_effects);
+            for event in &effects {
+                st.event_flags |= mob_event_flags(event);
+            }
             let _ = self.handle_mob_events(lp, effects);
         }
         let had_lid_push = lid_push.is_some();
