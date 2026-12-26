@@ -1,63 +1,24 @@
 # Fork only: main, main with every open server PR, vanilla and SteelMC on the same machines.
-name: all server PRs bench
+name: fair explore
 on:
   push:
-    branches: ['stack-bench']
+    branches: ['fair-explore']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: stack-bench
+  group: fair-explore
   cancel-in-progress: true
 jobs:
-  server:
-    # The dedicated server alone, to measure its memory and tick time, with the load bots.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      matrix:
-        build:
-          - {name: main, ref: ada3964a12395b1e0c7072c469caabe96dab4e95}
-          - {name: stack, ref: ''}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.build.ref }}
-      - name: The pinned Rust (tools/ci/rust-version)
-        id: rust
-        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          targets: wasm32-unknown-unknown
-      - name: Room for target/ (the hosted image ships tools this build never uses)
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
-      - name: ALSA and udev headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: stack-${{ matrix.build.name }}
-          cache-on-failure: true
-      - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
-      - uses: actions/upload-artifact@v7
-        with:
-          name: server-${{ matrix.build.name }}
-          path: target/release/sunrise-client
-          retention-days: 7
-
   bench:
-    needs: server
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         scenario:
-          - {name: idle, args: '--behaviour mixed --bots 0 --warmup 60', threads: '70 40'}
-          - {name: settled, args: '--behaviour walk --bots 25 --warmup 180', threads: '225 40'}
-          - {name: flat, args: '--behaviour mixed --bots 25 --warmup 45 --ground --gamerule spawn_mobs=false', threads: '88 35'}
-          - {name: explore, args: '--behaviour explore --bots 16 --warmup 30', threads: '60 35'}
+          - {name: sprint, args: '--behaviour explore --bots 16 --warmup 90 --explore-speed 5.6'}
+          - {name: slow, args: '--behaviour explore --bots 16 --warmup 90 --explore-speed 3'}
         round:
           - {n: 1, order: main stack steel vanilla}
           - {n: 2, order: vanilla steel stack main}
@@ -91,10 +52,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: server-main
+          run-id: '51648588415'
+          github-token: ${{ github.token }}
           path: main
       - uses: actions/download-artifact@v4
         with:
-          name: server-stack
+          name: server-rescans
+          run-id: '51666025662'
+          github-token: ${{ github.token }}
           path: stack
       - name: SteelMC's release and its default configuration
         run: |
@@ -130,22 +95,16 @@ jobs:
           for build in ${{ matrix.round.order }}; do
             echo "== $build"
             bin=$build; kind=sunrise; case "$build" in vanilla|steel) kind=$build; bin=before;; esac
-            python3 tools/ci/bench_threads.py ${{ matrix.scenario.threads }} > "out/$build-threads.txt" &
             SUNRISE_BENCH_BIN="$PWD/$bin" timeout 600 python3 tools/server_bench.py --servers "$kind" \
               --steel steel/steel-linux --steel-config steel ${{ matrix.scenario.args }} \
               --seconds 60 --no-profile --out "out/$build.json" | grep -E "^$kind +" || true
             wait
           done
           test "$(ls out/*.json | wc -l)" = 4
-      - name: Asleep while empty
-        if: matrix.scenario.name == 'idle'
-        run: |
-          timeout 600 python3 tools/server_swap_when_empty_e2e.py --bin-dir stack --out out/sleep > out/sleep.txt 2>&1; echo "exit $?" >> out/sleep.txt
-          tail -40 out/sleep.txt
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: stack-${{ matrix.scenario.name }}-${{ matrix.round.n }}
+          name: fair-${{ matrix.scenario.name }}-${{ matrix.round.n }}
           path: |
             out/*
             .local/server-bench/*.log
