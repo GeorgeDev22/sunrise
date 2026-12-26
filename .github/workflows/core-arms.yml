@@ -1,13 +1,13 @@
-# Fork only: huge pages and a core for the tick thread, against the same build without them.
-name: huge pin
+# Fork only: ways to keep the workers off the tick thread, against the same build without them.
+name: core arms
 on:
   push:
-    branches: ['huge-pin']
+    branches: ['core-arms']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: huge-pin
+  group: core-arms
   cancel-in-progress: true
 jobs:
   bench:
@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5]
+        n: [1, 2, 3, 4]
+        speed: [5.6, 0]
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -70,23 +71,19 @@ jobs:
       - name: Each arm in turn, there and back
         run: |
           mkdir -p out; { lscpu; free -m; } > out/machine.txt; grep 'Model name' out/machine.txt
-          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
-          gcc -shared -fPIC -O2 -o "$RUNNER_TEMP/thp.so" bench/thp_shim.c
           i=0
-          for arm in base huge pin pin huge base; do
+          for arm in base pin soft share share soft pin base; do
             i=$((i + 1)); echo "== $i $arm"
-            if [ $arm = huge ]; then echo "$RUNNER_TEMP/thp.so" | sudo tee /etc/ld.so.preload; else sudo rm -f /etc/ld.so.preload; fi
             python3 bench/watch_server.py $arm "out/$i-$arm.watch" & w=$!
             SUNRISE_BENCH_BIN="$PWD/stack" timeout 600 python3 tools/server_bench.py --servers sunrise \
-              --behaviour explore --bots 16 --warmup 90 --explore-speed 5.6 \
+              --behaviour explore --bots 16 --warmup 90 --explore-speed ${{ matrix.speed }} \
               --seconds 60 --no-profile --out "out/$i-$arm.json" | grep -E '^sunrise +' || true
             kill $w; tail -1 "out/$i-$arm.watch"
           done
-          sudo rm -f /etc/ld.so.preload
-          test "$(ls out/*.json | wc -l)" = 6
+          test "$(ls out/*.json | wc -l)" = 8
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: huge-pin-${{ matrix.n }}
+          name: core-arms-${{ matrix.speed }}-${{ matrix.n }}
           path: out/*
           retention-days: 30

@@ -1,4 +1,4 @@
-"""Fork-only measurement: log the server's huge pages; with `pin`, give its tick thread a core of its own."""
+"""Fork-only measurement: log the server's huge pages; place its threads as the arm says."""
 import os, re, sys, time
 from pathlib import Path
 
@@ -31,11 +31,17 @@ while True:
     low = min(r[3] for r in rows)
     used = {r[0]: r[2] - last.get(r[0], 0) for r in rows}
     last = {r[0]: r[2] for r in rows}
-    tick = max((r for r in rows if r[3] == low), key=lambda r: used[r[0]])
-    if arm == 'pin':
+    named = [r for r in rows if r[1].startswith('sunrise-client')]
+    tick = max(named or rows, key=lambda r: used[r[0]])
+    # pin: the tick on one CPU, the rest off its core. soft: the tick anywhere on that core.
+    # share: the tick on one CPU, the rest everywhere else, its sibling too.
+    if arm != 'base':
+        one = {min(core)}
+        mine = core if arm == 'soft' else one
+        rest = set(range(os.cpu_count())) - one if arm == 'share' else others
         for r in rows:
             try:
-                os.sched_setaffinity(r[0], {min(core)} if r[0] == tick[0] else others)
+                os.sched_setaffinity(r[0], mine if r[0] == tick[0] else rest)
             except OSError:
                 pass
     try:
