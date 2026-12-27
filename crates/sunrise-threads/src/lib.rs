@@ -27,6 +27,8 @@ pub mod swap_out;
 pub mod system_menu;
 #[cfg(feature = "test-game-dir")]
 pub mod test_game_dir;
+mod tick_core;
+pub use tick_core::mark_tick_core;
 pub mod unwind;
 pub mod work;
 
