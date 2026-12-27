@@ -1,0 +1,123 @@
+name: spawn-lines
+'on':
+  push:
+    branches:
+    - spawn-lines
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: spawn-lines
+  cancel-in-progress: true
+jobs:
+  first:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        ref: 6c1a2d92be2a05fa482dbcb9fa9a8be2a2dc5b9c
+    - id: rust
+      run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.rust.outputs.version }}
+        components: clippy, rustfmt, llvm-tools
+        targets: wasm32-unknown-unknown
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: spawn-lines
+        cache-on-failure: true
+    - run: 'export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none
+
+        cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client --target x86_64-unknown-linux-gnu
+
+        ls -l target/x86_64-unknown-linux-gnu/release/sunrise-client'
+    - uses: actions/upload-artifact@v7
+      with:
+        name: server-lines
+        path: target/x86_64-unknown-linux-gnu/release/sunrise-client
+        retention-days: 14
+    name: build with line tables
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-lines
+        path: combo
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: Sample the tick thread, by line
+      run: "mkdir -p out; lscpu | tee out/machine.txt | grep 'Model name'\ncp before/sunrise-bots before/sunrise-prepare before/sunrise-server combo/; chmod +x combo/*\nexport SUNRISE_BENCH_BIN=\"$PWD/combo\"\nsudo apt-get update > /dev/null; sudo apt-get install -y --no-install-recommends linux-tools-common \"linux-tools-$(uname -r)\" binutils > /dev/null || true\nsudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0\n(sleep 115; p=$(pgrep -nx sunrise-client); perf record -e cpu-clock -F 1999 -o perf.data -t \"$p\" -- sleep 45) &\ntimeout 700 python3 tools/server_bench.py --servers sunrise --no-profile --out out/run.json --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed 5.6 | grep -E '^sunrise +' || true\nwait\ngrep ' r-xp .*sunrise-client' /proc/self/maps || true\nperf report -i perf.data --no-children --sort symbol --stdio 2>/dev/null | head -120 > out/self.txt\nperf script -i perf.data -F ip,sym,symoff --no-inline 2>/dev/null | grep -E 'run_natural_spawn_pass|tick_blocks|run_k9_pass'\
+        \ | sort | uniq -c | sort -rn | gzip > out/ips.txt.gz\nreadelf -lW combo/sunrise-client | grep LOAD > out/load.txt\nnm -C combo/sunrise-client | grep -E 'run_natural_spawn_pass|ServerGame>::tick_blocks|run_k9_pass' > out/nm.txt\npython3 - <<'PY'\n# Each sampled instruction to its chain of inlined functions and lines.\nimport gzip, re, subprocess, collections\nsyms = collections.defaultdict(list)\nfor l in open('out/nm.txt'):\n    a, _, n = l.strip().split(' ', 2); syms[n].append(int(a, 16))\nhits = collections.Counter()\nfor l in gzip.open('out/ips.txt.gz', 'rt'):\n    m = re.match(r'\\s*(\\d+)\\s+[0-9a-f]+\\s+(.*)\\+0x([0-9a-f]+)', l)\n    if not m: continue\n    n = m[2]; base = syms.get(n) or next((v for k, v in syms.items() if n.split('::')[-1] in k or k in n), None)\n    if base: hits[(n[:80], base[0] + int(m[3], 16))] += int(m[1])\naddrs = [a for _, a in hits]\nout = subprocess.run(['addr2line', '-e', 'combo/sunrise-client', '-a', '-i', '-f', '-C'], input='\\n'.join(map(hex,\
+        \ addrs)), text=True, capture_output=True).stdout\nchains = {}; cur = None\nfor l in out.splitlines():\n    if l.startswith('0x'): cur = int(l, 16); chains[cur] = []\n    else: chains[cur].append(l)\nwith open('out/lines.txt', 'w') as f:\n    for (n, a), c in hits.most_common(700):\n        ch = chains.get(a, []); fr = [ch[i][:70] + ' ' + re.sub(r'.*/(crates|library)/', '', ch[i + 1]) for i in range(0, len(ch) - 1, 2)]\n        f.write(f'{c}\\t{n[-40:]}\\t{a:x}\\t' + ' <- '.join(fr) + '\\n')\nPY\nhead -5 out/lines.txt\nobjdump -d --no-show-raw-insn combo/sunrise-client | awk '/^[0-9a-f]+ <.*run_natural_spawn_pass/{p=1} p{print} /^$/{p=0}' | gzip > out/spawn.asm.gz\n"
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: spawn-lines-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
+    needs: first
