@@ -2111,9 +2111,22 @@ impl Behaviours {
 /// ([`Behaviours::random_tick_candidate`]), one bit each in the section's
 /// index order (`y << 8 | z << 4 | x`). Vanilla reads the block at every drawn
 /// position; most hold stone, dirt or air, and the read is a cache miss.
+/// `occupied` has a bit for each word of `bits` that isn't zero: it sits beside
+/// the pointer, so a draw among blocks that never tick doesn't read `bits`,
+/// itself a cache miss.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RandomTickMask(pub [u64; 64]);
+pub struct RandomTickMask {
+    occupied: u64,
+    bits: Box<[u64; 64]>,
+}
 impl RandomTickMask {
+    pub fn new(bits: [u64; 64]) -> Self {
+        let occupied = (0..64).fold(0, |set, i| set | u64::from(bits[i] != 0) << i);
+        Self {
+            occupied,
+            bits: Box::new(bits),
+        }
+    }
     /// The mask of `blocks` (4,096 states in index order).
     pub fn of(blocks: &[u32], mut candidate: impl FnMut(u32) -> bool) -> Self {
         let mut bits = [0u64; 64];
@@ -2129,12 +2142,12 @@ impl RandomTickMask {
             };
             bits[i >> 6] |= u64::from(hit) << (i & 63);
         }
-        Self(bits)
+        Self::new(bits)
     }
     #[inline]
     pub fn may_tick(&self, pos: BlockPos) -> bool {
         let i = ((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15)) as usize;
-        self.0[i >> 6] >> (i & 63) & 1 != 0
+        self.occupied >> (i >> 6) & 1 != 0 && self.bits[i >> 6] >> (i & 63) & 1 != 0
     }
 }
 
