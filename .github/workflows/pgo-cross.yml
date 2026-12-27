@@ -1,0 +1,40 @@
+name: pgo-cross
+'on':
+  push:
+    branches:
+    - pgo-cross
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pgo-cross
+  cancel-in-progress: true
+jobs:
+  cross:
+    name: server with the cross tools
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      BIN: target/x86_64-unknown-linux-gnu/release
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        ref: ac1d67d48c7544029fca51cf660b0b5ae57b5b9a
+    - run: DYNA_CI_KEEP="$RUNNER_TEMP/keep" tools/ci/cross/setup.sh "$TARGET"
+    - uses: actions/download-artifact@v8
+      with:
+        name: original-exporters
+        path: exporters
+        run-id: '52047800353'
+        github-token: ${{ github.token }}
+    - run: cargo build --release --locked --target "$TARGET" -p sunrise-prepare --bin sunrise-prepare -p sunrise-server --bin sunrise-server
+    - run: bash tools/ci/pgo_server.sh "$BIN"
+    - run: 'python3 tools/check_imports.py --server "$BIN/sunrise-client"
+
+        python3 tools/check_glibc.py "$BIN/sunrise-client"
+
+        "$BIN/sunrise-client" --help | grep -q -- ''--resources''
+
+        '
