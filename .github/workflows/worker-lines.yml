@@ -1,0 +1,94 @@
+name: worker-lines
+'on':
+  push:
+    branches:
+    - worker-lines
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: worker-lines
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+        - 4
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-lines
+        path: combo
+        run-id: '52103060337'
+        github-token: ${{ github.token }}
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: Sample the terrain threads, by line, on four seeds
+      run: "mkdir -p out; lscpu | tee out/machine.txt | grep 'Model name'\ncp before/sunrise-bots before/sunrise-prepare before/sunrise-server combo/; chmod +x combo/*\nexport SUNRISE_BENCH_BIN=\"$PWD/combo\"\nsudo apt-get update > /dev/null; sudo apt-get install -y --no-install-recommends linux-tools-common \"linux-tools-$(uname -r)\" binutils > /dev/null || true\nsudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0\nseeds=(0 12345 777 2024 -98765)\n(sleep 90; perf record -e cpu-clock -F 999 -o perf.data -p \"$(pgrep -nx sunrise-client)\" -- sleep 40) &\ntimeout 700 python3 tools/server_bench.py --servers sunrise --no-profile --seed=\"${seeds[${{ matrix.round }}]}\" --out out/run.json --behaviour explore --bots 16 --warmup 70 --seconds 60 --explore-speed 5.6 | grep -E '^sunrise +' || true\nwait\nperf report -i perf.data --no-children --sort comm --stdio 2>/dev/null > out/threads.txt\nperf report -i perf.data --no-children --sort comm,symbol --stdio 2>/dev/null | grep -E 'sunrise-(worker|save|region)'\
+        \ | head -150 > out/self.txt\nperf script -i perf.data -F comm,ip,sym,symoff --no-inline 2>/dev/null | grep -aE '^ *sunrise-worker' > /tmp/ips.txt; wc -l /tmp/ips.txt\nnm -C combo/sunrise-client | grep -iE '^[0-9a-f]+ t ' > /tmp/nm.txt\npython3 - <<'PY'\nimport re, subprocess, collections\nsyms = {}\nfor l in open('/tmp/nm.txt'):\n    a, _, n = l.rstrip('\\n').split(' ', 2); syms.setdefault(n, int(a, 16))\nhits = collections.Counter(); total = missed = 0\nfor l in open('/tmp/ips.txt', errors='replace'):\n    m = re.match(r'\\s*sunrise-worker\\S*\\s+[0-9a-f]+\\s+(.*)\\+0x([0-9a-f]+)', l); total += 1\n    if m and m[1] in syms: hits[(m[1], syms[m[1]] + int(m[2], 16))] += 1\n    else: missed += 1\naddrs = sorted({a for _, a in hits})\nout = subprocess.run(['addr2line', '-e', 'combo/sunrise-client', '-a', '-i', '-f', '-C'], input='\\n'.join(map(hex, addrs)), text=True, capture_output=True).stdout\nchains = {}; cur = None\nfor l in out.splitlines():\n    if l.startswith('0x'): cur = int(l,\
+        \ 16); chains[cur] = []\n    else: chains[cur].append(l)\nown = collections.Counter(); files = collections.Counter(); inner = collections.Counter()\nfor (n, a), c in hits.items():\n    ch = chains.get(a, []); fr = [(ch[i][:90], re.sub(r'.*/(crates|library)/', '', ch[i + 1]).split(' ')[0]) for i in range(0, len(ch) - 1, 2)]\n    mine = next((x for x in fr if x[1].startswith('sunrise-')), ('?', '?'))\n    own[(n[:110], mine[1])] += c; files[mine[1].split(':')[0]] += c\n    for f in {x[0] + ' ' + x[1].split(':')[0] for x in fr}: inner[f] += c\nwith open('out/lines.txt', 'w') as f:\n    f.write(f'total {total} missed {missed}\\n## files\\n')\n    for k, c in files.most_common(50): f.write(f'{100*c/total:.2f} {k}\\n')\n    f.write('## inlined functions, inclusive in their symbol\\n')\n    for k, c in inner.most_common(150): f.write(f'{100*c/total:.2f} {k}\\n')\n    f.write('## lines\\n')\n    for (n, k), c in own.most_common(400): f.write(f'{100*c/total:.2f} {k} | {n}\\n')\nPY\nhead -30\
+        \ out/lines.txt\n"
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: worker-lines-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
