@@ -1,0 +1,91 @@
+# Fork only: ways to keep the workers off the tick thread, against the same build without them.
+name: core swap
+on:
+  push:
+    branches: ['core-swap']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: core-swap
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+        speed: [5.6]
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-before
+          run-id: '51569106698'
+          github-token: ${{ github.token }}
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-dedicated-server-fast
+          run-id: '51322896147'
+          github-token: ${{ github.token }}
+          path: before
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-rescans
+          run-id: '51666025662'
+          github-token: ${{ github.token }}
+          path: stack
+      - name: The game's files from Mojang (they stay in this job)
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/ci')
+          import wire_grim_fetch
+          temp = Path(os.environ['RUNNER_TEMP'])
+          (temp / 'servers').mkdir()
+          wire_grim_fetch.minecraft(temp / 'mc', temp / 'servers')
+          PY
+      - name: Import vanilla and prepare Sunrise's resources
+        run: |
+          for to in stack; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $to/; done; chmod +x stack/*
+          chmod +x before/*
+          python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+          before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" \
+            --root "$PWD"
+      - name: Both in a balanced order, swapped on every other machine
+        run: |
+          mkdir -p out; { lscpu; free -m; } > out/machine.txt; grep 'Model name' out/machine.txt
+          i=0
+          order='base pin pin base pin base base pin'
+          [ $((${{ matrix.n }} % 2)) = 0 ] && order='pin base base pin base pin pin base'
+          for arm in $order; do
+            i=$((i + 1)); echo "== $i $arm"
+            python3 bench/watch_server.py $arm "out/$i-$arm.watch" & w=$!
+            SUNRISE_BENCH_BIN="$PWD/stack" timeout 600 python3 tools/server_bench.py --servers sunrise \
+              --behaviour explore --bots 16 --warmup 90 --explore-speed ${{ matrix.speed }} \
+              --seconds 60 --no-profile --out "out/$i-$arm.json" | grep -E '^sunrise +' || true
+            kill $w; tail -1 "out/$i-$arm.watch"
+          done
+          test "$(ls out/*.json | wc -l)" = 8
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: core-swap-${{ matrix.speed }}-${{ matrix.n }}
+          path: out/*
+          retention-days: 30
