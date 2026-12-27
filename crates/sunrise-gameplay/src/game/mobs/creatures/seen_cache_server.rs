@@ -5,8 +5,18 @@ use sunrise_level::fast_hash::FxHashMap;
 use sunrise_sim::mobs::{Seen, Species, seen_grid::SeenGrid};
 use sunrise_sim::store::entity_store::EntityStore;
 use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::level_lifetime::LevelInstance;
 use sunrise_sim::store::occupant::ServerOccupant;
-use sunrise_sim::turn_changes::RevisionStamp;
+use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId, RevisionStamp};
+
+const SEEN_DOMAINS: [ChangeDomain; 6] = [
+    ChangeDomain::StoreBase,
+    ChangeDomain::StoreBounds,
+    ChangeDomain::StoreSynced,
+    ChangeDomain::StoreMembership,
+    ChangeDomain::StoreTransfer,
+    ChangeDomain::Riding,
+];
 
 /// Stamps `row` with the section seat the store files mob `key` under.
 fn stamp_section(store: &EntityStore<ServerOccupant>, key: EntityKey, row: &mut Seen) {
@@ -18,11 +28,38 @@ fn stamp_section(store: &EntityStore<ServerOccupant>, key: EntityKey, row: &mut 
 #[cfg(test)]
 thread_local! {
     static SEEN_CACHE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEEN_ROW_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn seen_rebuild_count() -> usize {
     SEEN_CACHE_REBUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn seen_row_rebuild_count() -> usize {
+    SEEN_ROW_REBUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_row_rebuild() {
+    SEEN_ROW_REBUILDS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn assert_row_matches_rebuild(
+    row: &Seen,
+    mob: &sunrise_sim::mobs::Mob,
+    key: EntityKey,
+    base: &sunrise_sim::store::base::EntityBase,
+    synced: sunrise_sim::mobs::MobSyncedRef<'_>,
+    rides: &dyn sunrise_sim::mobs::MobRides,
+    store: &EntityStore<ServerOccupant>,
+    items: &sunrise_items::items::Items,
+) {
+    let mut expected = mob.seen(base, synced, rides, None, items);
+    stamp_section(store, key, &mut expected);
+    row.assert_same_projection(&expected);
 }
 
 /// The others' view one level's mobs read during its walk: aligned keys and the row mirror `MobWorld` borrows.
@@ -34,7 +71,14 @@ pub(in crate::game) struct SeenCache {
     villagers: Vec<u32>,
     solids: Vec<u32>,
     grid: SeenGrid,
+    is_dirty: Vec<bool>,
+    dirty: Vec<u32>,
     epoch: Option<RevisionStamp>,
+    mobs_column_id: u64,
+    mobs_write_rev: RevisionStamp,
+    store_instance: Option<LevelInstance>,
+    store_overall_rev: RevisionStamp,
+    players_actor_rev: RevisionStamp,
     refreshed_pass: Option<u64>,
 }
 
@@ -67,6 +111,24 @@ impl SeenCache {
     fn slot_of(&self, key: EntityKey, id: u32) -> Option<usize> {
         let slot = *self.index.get(&id)? as usize;
         (self.keys.get(slot) == Some(&key)).then_some(slot)
+    }
+
+    fn mark_dirty_slot(&mut self, slot: usize) {
+        if let Some(dirty) = self.is_dirty.get_mut(slot)
+            && !*dirty
+        {
+            *dirty = true;
+            self.dirty.push(slot as u32);
+        }
+    }
+
+    fn clear_dirty_slot(&mut self, slot: usize) {
+        if let Some(dirty) = self.is_dirty.get_mut(slot) {
+            *dirty = false;
+        }
+        if self.dirty.last() == Some(&(slot as u32)) {
+            self.dirty.pop();
+        }
     }
 
     /// Rewrites row `slot` through `write`, keeping the grid and slot lists in step; false when the row's mob id changed.
@@ -112,6 +174,7 @@ impl SeenCache {
         self.grid.push(row.bounds);
         self.keys.push(key);
         self.rows.push(row);
+        self.is_dirty.push(false);
     }
 
     /// Takes row `slot` out: the last row moves into its slot.
@@ -119,6 +182,19 @@ impl SeenCache {
         let last = self.rows.len() - 1;
         self.rows.swap_remove(slot);
         self.keys.swap_remove(slot);
+        self.is_dirty.swap_remove(slot);
+        let mut i = 0;
+        while i < self.dirty.len() {
+            let entry = self.dirty[i];
+            if entry == slot as u32 {
+                self.dirty.swap_remove(i);
+            } else {
+                if entry == last as u32 {
+                    self.dirty[i] = slot as u32;
+                }
+                i += 1;
+            }
+        }
         swap_remove_slot(&mut self.villagers, slot as u32, last as u32);
         swap_remove_slot(&mut self.solids, slot as u32, last as u32);
         if let Some(moved) = self.rows.get(slot) {
@@ -131,6 +207,80 @@ impl SeenCache {
         }
         self.grid.remove_and_shift(last);
     }
+}
+
+/// Folds pending mob-column and store changes into `cache`'s dirty slots; false when a full rebuild is required.
+fn drain_dirty_into(
+    cache: &mut SeenCache,
+    lp: &mut ServerTurn,
+    players_actor_rev: RevisionStamp,
+) -> bool {
+    let held = cache.rows.len();
+    let lv = &mut lp.common.lv;
+    let mobs = &mut lv.bodies.mobs;
+    let store = &mut lv.store;
+    if cache.epoch != Some(mobs.order_epoch())
+        || cache.mobs_column_id != mobs.column_id()
+        || cache.store_instance != Some(store.instance())
+        || cache.players_actor_rev != players_actor_rev
+        || cache.keys.len() != held
+        || cache.is_dirty.len() != held
+        || held > mobs.len()
+    {
+        return false;
+    }
+    if !mobs.changes().is_recording() {
+        return false;
+    }
+    let feed = store.turn_changes();
+    if feed.consumer_needs_rebuild(ConsumerId::Seen)
+        || SEEN_DOMAINS
+            .iter()
+            .any(|&domain| feed.is_consumer_domain_only_dirty(ConsumerId::Seen, domain))
+    {
+        return false;
+    }
+    if mobs.changes().dirty_all() {
+        for slot in 0..held {
+            cache.mark_dirty_slot(slot);
+        }
+        mobs.changes_mut().clear_dirty();
+        cache.mobs_write_rev = mobs.changes().write_rev();
+    } else if mobs.changes().write_rev() != cache.mobs_write_rev {
+        for &key in mobs.changes().dirty_keys() {
+            if let Some(slot) = mobs.dense_index(key)
+                && slot < held
+            {
+                debug_assert_eq!(cache.keys[slot], key);
+                cache.mark_dirty_slot(slot);
+            }
+        }
+        mobs.changes_mut().clear_dirty();
+        cache.mobs_write_rev = mobs.changes().write_rev();
+    }
+    if store.store_revision() != cache.store_overall_rev {
+        let feed = store.turn_changes();
+        for change in feed.pending_for(ConsumerId::Seen) {
+            if change.old_domain == ChangeDomain::All || change.new_domain == ChangeDomain::All {
+                return false;
+            }
+            if !SEEN_DOMAINS.contains(&change.old_domain)
+                && !SEEN_DOMAINS.contains(&change.new_domain)
+            {
+                continue;
+            }
+            if let ServerOccupant::Entity(key) = change.occupant
+                && let Some(slot) = mobs.dense_index(key)
+                && slot < held
+            {
+                debug_assert_eq!(cache.keys[slot], key);
+                cache.mark_dirty_slot(slot);
+            }
+        }
+        store.turn_changes_mut().ack_consumer(ConsumerId::Seen);
+        cache.store_overall_rev = store.store_revision();
+    }
+    true
 }
 
 /// Puts `slot` in or out of an ascending slot list.
@@ -163,10 +313,17 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn rebuild_seen_cache(&mut self, lp: &mut ServerTurn) {
         #[cfg(test)]
         SEEN_CACHE_REBUILDS.with(|count| count.set(count.get() + 1));
+        lp.common.lv.bodies.mobs.changes_mut().set_recording(true);
+        lp.common.lv.bodies.mobs.changes_mut().clear_dirty();
+        lp.common
+            .lv
+            .store
+            .turn_changes_mut()
+            .ack_consumer(ConsumerId::Seen);
         let mut cache = std::mem::take(&mut lp.lv.seen);
         let mut keys = std::mem::take(&mut cache.keys);
         keys.clear();
-        {
+        let count = {
             let lv = &lp.common.lv;
             let items = self.items();
             let rides = self.mob_rides(lp);
@@ -178,6 +335,8 @@ impl crate::game::ServerGame<'_> {
                     continue;
                 };
                 let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
+                #[cfg(test)]
+                note_row_rebuild();
                 match cache.rows.get_mut(count) {
                     Some(row) => {
                         m.seen_into(row, base, synced, &rides, items);
@@ -193,7 +352,8 @@ impl crate::game::ServerGame<'_> {
                 count += 1;
             }
             cache.rows.truncate(count);
-        }
+            count
+        };
         cache.keys = keys;
         cache.index.clear();
         cache.villagers.clear();
@@ -208,8 +368,17 @@ impl crate::game::ServerGame<'_> {
             }
         }
         cache.grid.rebuild(cache.rows.iter().map(|row| row.bounds));
+        cache.is_dirty.clear();
+        cache.is_dirty.resize(count, false);
+        cache.dirty.clear();
         let mobs = &lp.common.lv.bodies.mobs;
+        let store = &lp.common.lv.store;
         cache.epoch = (cache.rows.len() == mobs.len()).then(|| mobs.order_epoch());
+        cache.mobs_column_id = mobs.column_id();
+        cache.mobs_write_rev = mobs.changes().write_rev();
+        cache.store_instance = Some(store.instance());
+        cache.store_overall_rev = store.store_revision();
+        cache.players_actor_rev = self.server.players.actor_revision();
         cache.refreshed_pass = Some(self.server.ordered.round.pass);
         lp.lv.seen = cache;
     }
@@ -219,34 +388,52 @@ impl crate::game::ServerGame<'_> {
         lp.lv.seen.refreshed_pass = None;
     }
 
-    /// Brings the others' view up to the resident rows without rebuilding it: re-reads every row when `refresh`, then appends the rows spawned since; false when it cannot lead them.
+    /// Brings the others' view up to the resident rows without rebuilding it: refreshes dirty rows when `refresh`, then appends rows spawned since; false when it cannot lead them.
     fn sync_seen_rows(&mut self, lp: &mut ServerTurn, refresh: bool) -> bool {
         let held = lp.lv.seen.rows.len();
         {
             let mobs = &lp.common.lv.bodies.mobs;
             let cache = &lp.lv.seen;
             if cache.epoch != Some(mobs.order_epoch())
+                || cache.mobs_column_id != mobs.column_id()
                 || cache.keys.len() != held
+                || cache.is_dirty.len() != held
                 || held > mobs.len()
             {
                 return false;
             }
         }
         let mut cache = std::mem::take(&mut lp.lv.seen);
+        let players_actor_rev = self.server.players.actor_revision();
+        if refresh && !drain_dirty_into(&mut cache, lp, players_actor_rev) {
+            cache.epoch = None;
+            lp.lv.seen = cache;
+            return false;
+        }
         let mut synced = true;
         {
             let lv = &lp.common.lv;
             let items = self.items();
             let rides = self.mob_rides(lp);
-            let from = if refresh { 0 } else { held };
-            for (slot, (key, m)) in lv.bodies.mobs.iter().enumerate().skip(from) {
-                let (Some(base), Some(read)) = (lv.store.base(key), mob_synced_ref(&lv.store, key))
-                else {
-                    synced = false;
-                    break;
-                };
-                let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
-                if slot < held {
+            if refresh {
+                while let Some(slot) = cache.dirty.pop() {
+                    let slot = slot as usize;
+                    if !cache.is_dirty[slot] {
+                        continue;
+                    }
+                    cache.is_dirty[slot] = false;
+                    let key = cache.keys[slot];
+                    let (Some(m), Some(base), Some(read)) = (
+                        lv.bodies.mobs.get(key),
+                        lv.store.base(key),
+                        mob_synced_ref(&lv.store, key),
+                    ) else {
+                        synced = false;
+                        break;
+                    };
+                    let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
+                    #[cfg(test)]
+                    note_row_rebuild();
                     let written = cache.write_row(slot, |row| {
                         m.seen_into(row, base, read, &rides, items);
                         stamp_section(&lv.store, key, row);
@@ -255,7 +442,41 @@ impl crate::game::ServerGame<'_> {
                         synced = false;
                         break;
                     }
-                } else {
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if synced {
+                    for (slot, (key, m)) in lv.bodies.mobs.iter().enumerate().take(held) {
+                        let (Some(base), Some(read)) =
+                            (lv.store.base(key), mob_synced_ref(&lv.store, key))
+                        else {
+                            synced = false;
+                            break;
+                        };
+                        let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
+                        assert_row_matches_rebuild(
+                            &cache.rows[slot],
+                            m,
+                            key,
+                            base,
+                            read,
+                            &rides,
+                            &lv.store,
+                            items,
+                        );
+                    }
+                }
+            }
+            if synced {
+                for (key, m) in lv.bodies.mobs.iter().skip(held) {
+                    let (Some(base), Some(read)) =
+                        (lv.store.base(key), mob_synced_ref(&lv.store, key))
+                    else {
+                        synced = false;
+                        break;
+                    };
+                    let rides = rides.with_known_key(base.id.get(), lv.store.instance(), key);
+                    #[cfg(test)]
+                    note_row_rebuild();
                     let mut row = m.seen(base, read, &rides, None, items);
                     stamp_section(&lv.store, key, &mut row);
                     cache.push_row(key, row);
@@ -329,7 +550,7 @@ impl crate::game::ServerGame<'_> {
         cache.epoch = (cache.rows.len() == mobs.len()).then(|| mobs.order_epoch());
     }
 
-    /// Re-reads mob `key`'s row of the others' view; a mob that left (`!kept`, or no longer resident) leaves the view.
+    /// Re-reads mob `key`'s row of the others' view when its inputs changed; a mob that left (`!kept`, or no longer resident) leaves the view.
     pub(in crate::game) fn refresh_seen_slot(
         &mut self,
         lp: &mut ServerTurn,
@@ -356,18 +577,51 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let mut cache = std::mem::take(&mut lp.lv.seen);
-        let written = {
+        let players_actor_rev = self.server.players.actor_revision();
+        if !drain_dirty_into(&mut cache, lp, players_actor_rev) {
+            cache.epoch = None;
+            lp.lv.seen = cache;
+            return;
+        }
+        let written = if cache.is_dirty[slot] {
             let lv = &lp.common.lv;
             let items = self.items();
             let rides = self.mob_rides(lp);
-            mob_read(&lv.bodies.mobs, &lv.store, key).is_some_and(|read| {
+            #[cfg(test)]
+            note_row_rebuild();
+            let ok = mob_read(&lv.bodies.mobs, &lv.store, key).is_some_and(|read| {
                 let rides = rides.with_known_key(read.base.id.get(), lv.store.instance(), key);
                 cache.write_row(slot, |row| {
                     read.mob
                         .seen_into(row, read.base, read.synced, &rides, items);
                     stamp_section(&lv.store, key, row);
                 })
-            })
+            });
+            if ok {
+                cache.clear_dirty_slot(slot);
+            }
+            ok
+        } else {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let lv = &lp.common.lv;
+                let items = self.items();
+                let rides = self.mob_rides(lp);
+                if let Some(read) = mob_read(&lv.bodies.mobs, &lv.store, key) {
+                    let rides = rides.with_known_key(read.base.id.get(), lv.store.instance(), key);
+                    assert_row_matches_rebuild(
+                        &cache.rows[slot],
+                        read.mob,
+                        key,
+                        read.base,
+                        read.synced,
+                        &rides,
+                        &lv.store,
+                        items,
+                    );
+                }
+            }
+            true
         };
         if !written {
             cache.epoch = None;
@@ -429,6 +683,37 @@ mod tests {
     use mod_api::EntityTypeKey;
     use sunrise_core::geometry::Vec3;
     use sunrise_sim::mobs::{Mob, sensor_scan_tests};
+    use sunrise_sim::store::base::RemovalReason;
+    use sunrise_sim::store::riding::{RideRules, RidingGraph, authority::Side};
+    use sunrise_sim::turn_changes::ChangeReason;
+
+    struct OpenRideRules;
+
+    impl RideRules<ServerOccupant> for OpenRideRules {
+        fn side(&self) -> Side {
+            Side::Server
+        }
+        fn is_player(&self, _o: ServerOccupant) -> bool {
+            false
+        }
+        fn same_level(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+        fn accepts_passengers(&self, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+        fn can_ride(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+        fn can_add_passenger(
+            &self,
+            _graph: &RidingGraph<ServerOccupant>,
+            _vehicle: ServerOccupant,
+            _rider: ServerOccupant,
+        ) -> bool {
+            true
+        }
+    }
 
     fn put_as(
         game: &mut crate::game::ServerGame<'_>,
@@ -444,6 +729,11 @@ mod tests {
         put_mob_key(game, lp, id, type_key, Vec3::new(0.5, 64.0, 0.5), mob)
     }
 
+    fn next_walk(game: &mut crate::game::ServerGame<'_>, lp: &mut ServerTurn, id: u32) {
+        game.server.ordered.round.pass += 1;
+        game.ensure_seen_cache(lp, id);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_level_keeps_its_seen_cache_across_walks_and_exchanges() {
@@ -452,13 +742,18 @@ mod tests {
                 put_as(game, lp, 1, Species::Cow, vt::COW);
                 put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
                 let before = seen_rebuild_count();
+                let before_rows = seen_row_rebuild_count();
                 for _ in 0..3 {
-                    game.server.ordered.round.pass += 1;
-                    game.ensure_seen_cache(lp, 1);
+                    next_walk(game, lp, 1);
                     let parked = std::mem::take(&mut lp.lv.seen);
                     lp.lv.seen = parked;
                 }
                 assert_eq!(seen_rebuild_count() - before, 1, "one rebuild per level");
+                assert_eq!(
+                    seen_row_rebuild_count() - before_rows,
+                    2,
+                    "clean walks skip rows"
+                );
                 game.assert_seen_matches_rebuild(lp);
             });
         });
@@ -484,6 +779,201 @@ mod tests {
                 game.ensure_seen_cache(lp, 1);
                 assert_eq!(seen_rebuild_count() - before, 1);
                 assert_eq!(lp.lv.seen.keys.last(), Some(&key));
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_column_write_refreshes_only_that_slot() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let cow = put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                let rows = seen_row_rebuild_count();
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(cow)
+                    .expect("cow is resident")
+                    .extra
+                    .in_love = 600;
+                next_walk(game, lp, 1);
+                assert_eq!(seen_rebuild_count(), rebuilds);
+                assert_eq!(seen_row_rebuild_count() - rows, 1);
+                assert!(lp.lv.seen.rows()[0].in_love);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_store_write_refreshes_only_that_slot() {
+        for (label, is_synced) in [("base", false), ("synced", true)] {
+            with_resident_game(|game| {
+                game.with_turn(|game, lp| {
+                    let cow = put_as(game, lp, 1, Species::Cow, vt::COW);
+                    put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                    game.ensure_seen_cache(lp, 1);
+                    let rebuilds = seen_rebuild_count();
+                    let rows = seen_row_rebuild_count();
+                    if is_synced {
+                        game.with_mob_synced(lp, cow, |work| work.set_silent(true))
+                            .expect("cow is live");
+                    } else {
+                        let _ = game
+                            .edit_server(lp)
+                            .set_position(ServerOccupant::Entity(cow), Vec3::new(2.5, 64.0, 0.5));
+                    }
+                    next_walk(game, lp, 1);
+                    assert_eq!(seen_rebuild_count(), rebuilds, "{label}");
+                    assert_eq!(seen_row_rebuild_count() - rows, 1, "{label}");
+                    if is_synced {
+                        assert!(lp.lv.seen.rows()[0].silent, "{label}");
+                    } else {
+                        assert_eq!(lp.lv.seen.rows()[0].position.x, 2.5, "{label}");
+                    }
+                    game.assert_seen_matches_rebuild(lp);
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_dirty_all_column_refreshes_in_place_without_rebuilding() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let cow = put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                let rows = seen_row_rebuild_count();
+                for (key, m) in lp.common.lv.bodies.mobs.iter_mut() {
+                    if key == cow {
+                        m.extra.in_love = 600;
+                    }
+                }
+                next_walk(game, lp, 1);
+                assert_eq!(seen_rebuild_count(), rebuilds);
+                assert_eq!(seen_row_rebuild_count() - rows, 2);
+                assert!(lp.lv.seen.rows()[0].in_love);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_riding_change_refreshes_both_rider_and_vehicle() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let rider = put_as(game, lp, 1, Species::Cow, vt::COW);
+                let vehicle = put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                put_as(game, lp, 3, Species::Pig, vt::PIG);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                let rows = seen_row_rebuild_count();
+                game.edit_server(lp)
+                    .start_riding(
+                        ServerOccupant::Entity(rider),
+                        ServerOccupant::Entity(vehicle),
+                        true,
+                        &OpenRideRules,
+                    )
+                    .expect("riding succeeds");
+                next_walk(game, lp, 1);
+                assert_eq!(seen_rebuild_count(), rebuilds);
+                assert_eq!(seen_row_rebuild_count() - rows, 2);
+                assert_eq!(lp.lv.seen.rows()[0].vehicle, Some(2));
+                assert!(lp.lv.seen.rows()[1].carrying);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn section_compaction_refreshes_shifted_section_seats() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let gone = put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 2);
+                let gone_at = lp.lv.seen.rows()[0].section.at;
+                let sheep_at = lp.lv.seen.rows()[1].section.at;
+                assert_eq!(sheep_at, gone_at + 1);
+                game.remove_mob_row(lp, gone, RemovalReason::Discarded);
+                next_walk(game, lp, 2);
+                assert_eq!(lp.lv.seen.rows()[0].section.at, sheep_at);
+                let rebuilds = seen_rebuild_count();
+                let rows = seen_row_rebuild_count();
+                let _ = lp.common.lv.store.compact().expect("compacts at rest");
+                next_walk(game, lp, 2);
+                assert_eq!(seen_rebuild_count(), rebuilds);
+                assert_eq!(seen_row_rebuild_count() - rows, 1);
+                assert_eq!(lp.lv.seen.rows()[0].section.at, gone_at);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_domain_only_store_bump_forces_a_rebuild() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .record_domain(ChangeDomain::StoreSynced, ChangeReason::SyncedWrite);
+                next_walk(game, lp, 1);
+                assert_eq!(seen_rebuild_count() - rebuilds, 1);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_player_actor_revision_bump_forces_a_rebuild() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                game.server.players.stamp_actor();
+                next_walk(game, lp, 1);
+                assert_eq!(seen_rebuild_count() - rebuilds, 1);
+                game.assert_seen_matches_rebuild(lp);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn refresh_seen_slot_skips_an_unchanged_mob() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let cow = put_as(game, lp, 1, Species::Cow, vt::COW);
+                put_as(game, lp, 2, Species::Sheep, vt::SHEEP);
+                game.ensure_seen_cache(lp, 1);
+                let rebuilds = seen_rebuild_count();
+                let rows = seen_row_rebuild_count();
+                game.refresh_seen_slot(lp, cow, 1, true);
+                assert_eq!(seen_rebuild_count(), rebuilds);
+                assert_eq!(seen_row_rebuild_count(), rows);
                 game.assert_seen_matches_rebuild(lp);
             });
         });

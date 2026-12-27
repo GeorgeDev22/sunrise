@@ -411,6 +411,7 @@ impl ChangeSet {
 pub struct TurnChanges {
     level: Option<LevelInstance>,
     revisions: Revisions,
+    domain_only_at: [RevisionStamp; DOMAIN_COUNT],
     changes: ChangeSet,
     cursors: [ConsumerCursor; ConsumerId::COUNT],
     discontinuity_count: u64,
@@ -432,6 +433,7 @@ impl TurnChanges {
         Self {
             level,
             revisions: Revisions::new(),
+            domain_only_at: [RevisionStamp::ZERO; DOMAIN_COUNT],
             changes: ChangeSet::new(),
             cursors: [cursor; ConsumerId::COUNT],
             discontinuity_count: 0,
@@ -500,6 +502,11 @@ impl TurnChanges {
         let (stamp, rolled) = self.revisions.bump(domain);
         if rolled {
             self.discontinuity(ChangeReason::EpochReset);
+        } else {
+            match domain.slot() {
+                Some(slot) => self.domain_only_at[slot] = stamp,
+                None => self.domain_only_at = [stamp; DOMAIN_COUNT],
+            }
         }
         stamp
     }
@@ -559,6 +566,20 @@ impl TurnChanges {
     pub fn is_consumer_dirty(&self, consumer: ConsumerId, domain: ChangeDomain) -> bool {
         let cursor = self.cursors[consumer.index()];
         cursor.needs_full_rebuild || self.revisions.changed_at(domain) > cursor.stamp
+    }
+
+    /// Whether `domain` received a bump with no occupant event after `consumer` last caught up, or the consumer must rebuild.
+    pub fn is_consumer_domain_only_dirty(
+        &self,
+        consumer: ConsumerId,
+        domain: ChangeDomain,
+    ) -> bool {
+        let cursor = self.cursors[consumer.index()];
+        cursor.needs_full_rebuild
+            || match domain.slot() {
+                Some(slot) => self.domain_only_at[slot] > cursor.stamp,
+                None => self.domain_only_at.iter().any(|&at| at > cursor.stamp),
+            }
     }
 
     pub fn consumer_needs_rebuild(&self, consumer: ConsumerId) -> bool {
@@ -677,7 +698,19 @@ mod tests {
     #[test]
     fn a_domain_rollover_is_a_discontinuity_for_every_consumer() {
         let mut feed = caught_up(1);
-        feed.record_domain(ChangeDomain::World, ChangeReason::BaseWrite);
+        let stamp = feed.record_domain(ChangeDomain::World, ChangeReason::BaseWrite);
+        assert_eq!(stamp, feed.revisions().overall());
+        assert!(feed.is_consumer_domain_only_dirty(ConsumerId::Seen, ChangeDomain::World));
+        assert!(!feed.is_consumer_domain_only_dirty(ConsumerId::Seen, ChangeDomain::StoreBase));
+        feed.record_occupant(
+            entity(1),
+            ChangeDomain::StoreBase,
+            ChangeDomain::StoreBase,
+            ChangeReason::BaseWrite,
+        );
+        assert!(!feed.is_consumer_domain_only_dirty(ConsumerId::Seen, ChangeDomain::StoreBase));
+        feed.ack_consumer(ConsumerId::Seen);
+        assert!(!feed.is_consumer_domain_only_dirty(ConsumerId::Seen, ChangeDomain::World));
         for consumer in ALL_CONSUMERS {
             feed.ack_consumer(consumer);
         }

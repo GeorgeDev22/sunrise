@@ -390,6 +390,14 @@ impl<O: OccupantKey> SectionIndex<O> {
     }
 
     pub fn compact(&mut self, barrier: &StoreBarrier) -> Result<usize, BarrierActive> {
+        self.compact_tracking(barrier, |_| {})
+    }
+
+    pub fn compact_tracking(
+        &mut self,
+        barrier: &StoreBarrier,
+        mut on_move: impl FnMut(O),
+    ) -> Result<usize, BarrierActive> {
         barrier.check_compact()?;
         if !self.needs_compact() {
             return Ok(0);
@@ -436,6 +444,7 @@ impl<O: OccupantKey> SectionIndex<O> {
                                 at: new_at,
                             },
                         );
+                        on_move(occ);
                     }
                 }
             }

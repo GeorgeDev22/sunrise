@@ -4723,7 +4723,16 @@ impl<O: OccupantKey> EntityStore<O> {
         let cold_slots = self.cold.compact(&self.barrier)?;
         let bounds_slots = self.bounds.compact(&self.barrier)?;
         let body_slots = self.bodies.compact(&self.barrier)?;
-        let section_tombstones = self.sections.compact(&self.barrier)?;
+        let (sections, changes, barrier) = (&mut self.sections, &mut self.changes, &self.barrier);
+        let section_tombstones = sections.compact_tracking(barrier, |occ| {
+            if let Some(at) = occ.as_server_occupant() {
+                changes.note(
+                    Some(at),
+                    ChangeDomain::StoreBounds,
+                    ChangeReason::BoundsOrSection,
+                );
+            }
+        })?;
         let tick_entries = self.tick_list.compact(&self.barrier)?;
         Ok(CompactionReport {
             base_slots,

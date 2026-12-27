@@ -793,7 +793,7 @@ impl<T> SlotColumn<T> {
     }
 
     #[inline]
-    fn dense_index(&self, key: EntityKey) -> Option<usize> {
+    pub fn dense_index(&self, key: EntityKey) -> Option<usize> {
         let idx = key.slot() as usize;
         if self.sparse_gen.get(idx) != Some(&key.r#gen()) {
             return None;

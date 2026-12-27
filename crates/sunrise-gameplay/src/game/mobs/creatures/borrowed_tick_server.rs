@@ -20,18 +20,18 @@ use sunrise_sim::store::{
     occupant::ServerOccupant,
 };
 
-/// Drains all non-display server `EFFECT_LATCH_*` bits on `at` into their owning family effects.
+/// Drains all non-display server `EFFECT_LATCH_*` bits on `at` into their owning family effects; returns whether any ran.
 pub(crate) fn drain_effect_latches(
     edit: &mut ServerEdit<'_>,
     bodies: &mut LevelBodies,
     at: ServerOccupant,
-) {
+) -> bool {
     let ServerOccupant::Entity(_) = at else {
-        return;
+        return false;
     };
     let mask = edit.take_effect_latches(at);
     if mask == 0 {
-        return;
+        return false;
     }
     use sunrise_sim::store::synced::effects_server::{
         EFFECT_LATCH_ARMADILLO_STATE, EFFECT_LATCH_ARMOR_STAND_FLAGS, EFFECT_LATCH_ARROW_SHAKE,
@@ -95,6 +95,7 @@ pub(crate) fn drain_effect_latches(
     if mask & EFFECT_LATCH_MOB_DIMENSIONS != 0 {
         sunrise_sim::mobs::server_effects::refresh_dimensions(edit, &mut bodies.mobs, at);
     }
+    true
 }
 
 fn villager_data_slot(m: &Mob) -> sunrise_sim::store::synced::types::SlotVillagerData {
@@ -1342,6 +1343,8 @@ struct TurnState {
     pending_effects: Vec<MobEvent>,
     binding: Option<Option<u32>>,
     outcome: Option<Outcome>,
+    /// Whether the last `return_lent_mobs` settled the ticking mob with no follow-up work since.
+    settled: bool,
     grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
     /// The guests were projected again since `grid` last took them.
     grid_stale: bool,
@@ -1429,17 +1432,17 @@ impl crate::game::ServerGame<'_> {
         self.settle_mob_row(lp, key, None, work);
     }
 
-    /// Settles mob `key` in one pinned edit: a turn's `base` where it differs from the stored one, then the row's base fields, box, `work`'s slots, species mux and latches.
+    /// Settles mob `key` in one pinned edit: a turn's `base` where it differs from the stored one, then the row's base fields, box, `work`'s slots, species mux and latches; returns `true` when left settled with no effect latch having run.
     pub fn settle_mob_row(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
         base: Option<&EntityBase>,
         work: Option<&MobSyncedWork>,
-    ) {
+    ) -> bool {
         let lv = &lp.common.lv;
         let Some(stored) = lv.store.base(key) else {
-            return;
+            return false;
         };
         let commit = base.filter(|base| !base_bits_eq(base, stored));
         let plan = MobSyncPlan::of(
@@ -1451,7 +1454,7 @@ impl crate::game::ServerGame<'_> {
             work,
         );
         if plan.is_empty() {
-            return;
+            return true;
         }
         self.ensure_host_store_scope(lp);
         let pin = self
@@ -1477,10 +1480,10 @@ impl crate::game::ServerGame<'_> {
             }
             None => false,
         };
-        if resident {
-            drain_effect_latches(&mut edit, &mut lv.bodies, ServerOccupant::Entity(key));
-        }
+        let latched = resident
+            && drain_effect_latches(&mut edit, &mut lv.bodies, ServerOccupant::Entity(key));
         edit.commit();
+        !latched
     }
 
     /// Runs `f` on mob `key` out of any turn: its row, its stored base and its lent synced slots; then settles a changed base and the slots with the latches drained, so the wire sees them this tick.
@@ -1568,14 +1571,14 @@ impl crate::game::ServerGame<'_> {
         self.with_mob_turn(lp, key, |t| f(t.synced))
     }
 
-    /// Writes back the rows lent out of the level's mob column and the bases and synced slots their turn changed, re-reading the others' view of each written row but `ticking`'s.
+    /// Writes back the rows lent out of the level's mob column and the bases and synced slots their turn changed, re-reading the others' view of each written row but `ticking`'s; returns whether `ticking` is left settled.
     fn return_lent_mobs(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         mobs: SlotColumn<Mob>,
         working: Working,
         ticking: Option<EntityKey>,
-    ) {
+    ) -> bool {
         let mut spawned = std::mem::replace(&mut lp.common.lv.bodies.mobs, mobs);
         let mut spawned_keys = Vec::new();
         if !spawned.is_empty() {
@@ -1586,6 +1589,7 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
+        let mut ticking_settled = false;
         let mut marked: SmallVec<[(EntityKey, RemovalReason); 2]> = SmallVec::new();
         for Held {
             key,
@@ -1597,10 +1601,10 @@ impl crate::game::ServerGame<'_> {
             if !written {
                 continue;
             }
-            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
-            if ticking != Some(key)
-                && let Some(reason) = synced.pending_removal()
-            {
+            let settled = self.settle_mob_row(lp, key, Some(&base), Some(&synced));
+            if ticking == Some(key) {
+                ticking_settled = settled;
+            } else if let Some(reason) = synced.pending_removal() {
                 marked.push((key, reason));
             }
             if ticking != Some(key)
@@ -1610,12 +1614,14 @@ impl crate::game::ServerGame<'_> {
                 self.refresh_seen_slot(lp, key, id, true);
             }
         }
+        let clean = ticking_settled && spawned_keys.is_empty() && marked.is_empty();
         for key in spawned_keys {
             self.sync_and_drain_mob(lp, key);
         }
         for (key, reason) in marked {
             self.retire_marked_mob(lp, key, reason);
         }
+        clean
     }
 
     /// Runs `f` with the level's mob rows lent out of their column, then returns them.
@@ -1878,6 +1884,7 @@ impl crate::game::ServerGame<'_> {
             pending_effects,
             binding: None,
             outcome: None,
+            settled: false,
             grid,
             grid_stale: refill,
         };
@@ -2194,9 +2201,18 @@ impl crate::game::ServerGame<'_> {
             self.server.ordered.world_inputs_dirty = true;
         }
         let (column, working) = parts;
-        self.return_lent_mobs(lp, column, working, Some(key));
+        let mut ticking_settled = self.return_lent_mobs(lp, column, working, Some(key));
         settled?;
         if !st.moves.is_empty() {
+            let scope_active = self.entity_section_scope(lp).is_some();
+            let stored_pos = lp.common.lv.store.base(key).map(EntityBase::position);
+            let moves_differ = st
+                .moves
+                .iter()
+                .any(|write| stored_pos.is_none_or(|p| !vec3_bits_eq(p, write.to)));
+            if scope_active || moves_differ {
+                ticking_settled = false;
+            }
             for write in &st.moves {
                 let _ = self
                     .edit_server(lp)
@@ -2204,6 +2220,7 @@ impl crate::game::ServerGame<'_> {
             }
             let _ = self.entity_sections_ticked_live(lp, &mut st.moves);
         }
+        st.settled = ticking_settled;
         Ok(run)
     }
 
@@ -2971,6 +2988,7 @@ impl crate::game::ServerGame<'_> {
         st: &mut TurnState,
     ) {
         let id = st.id;
+        let had_restocks = !st.restocks.is_empty();
         self.flush_restocks(lp, st);
         let Some(Outcome {
             kept,
@@ -3021,7 +3039,24 @@ impl crate::game::ServerGame<'_> {
         }
         let mut dead_synced = None;
         if kept {
-            self.sync_and_drain_mob(lp, key);
+            let needs_settle =
+                !st.settled || had_restocks || had_effects || had_lid_push || dead.is_some();
+            if needs_settle {
+                self.sync_and_drain_mob(lp, key);
+            } else {
+                #[cfg(debug_assertions)]
+                if let Some(stored) = lp.common.lv.store.base(key) {
+                    let plan = MobSyncPlan::of(
+                        &lp.common.lv.store,
+                        key,
+                        stored,
+                        None,
+                        lp.common.lv.bodies.mobs.get(key),
+                        None,
+                    );
+                    debug_assert!(plan.is_empty(), "skipped settle_mob_row was not empty");
+                }
+            }
             self.publish_happy_ghast_still_edge(lp, key);
         } else if converting {
             let _ = self
