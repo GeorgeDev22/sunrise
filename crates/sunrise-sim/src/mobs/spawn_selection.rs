@@ -424,6 +424,10 @@ pub trait NaturalLevel: SpawnLevel {
     fn heightmap(&self, kind: Heightmap, x: i32, z: i32) -> i32;
     /// `isPathfindable(PathComputationType.LAND)` of the block.
     fn pathfindable_land(&self, x: i32, y: i32, z: i32) -> bool;
+    /// Whether the block at `(x, y, z)` has `REDSTONE_CONDUCTOR` set in `mob_data()`.
+    fn is_redstone_conductor(&self, x: i32, y: i32, z: i32) -> bool {
+        self.mob_data().state(self.state(x, y, z)).flags & super::data::REDSTONE_CONDUCTOR != 0
+    }
 }
 
 /// The heightmap types `SpawnPlacements` registers.
@@ -1528,7 +1532,7 @@ impl SpawnCluster {
         start: [i32; 3],
     ) -> Option<Self> {
         let [x, y, z] = start;
-        if l.mob_data().state(l.state(x, y, z)).flags & super::data::REDSTONE_CONDUCTOR != 0 {
+        if l.is_redstone_conductor(x, y, z) {
             return None;
         }
         Some(Self {
