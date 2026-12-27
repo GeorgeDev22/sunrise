@@ -1,0 +1,105 @@
+name: deflate-speed
+'on':
+  push:
+    branches:
+    - deflate-speed
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: deflate-speed
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+        - 4
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-combo
+        path: combo
+        run-id: '52041974550'
+        github-token: ${{ github.token }}
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: Compress real chunks with each variant
+      run: 'mkdir -p out; lscpu | grep ''Model name'' | tee out/result.txt
+
+        cp before/sunrise-bots before/sunrise-prepare before/sunrise-server combo/; chmod +x combo/*
+
+        SUNRISE_BENCH_BIN="$PWD/combo" timeout 700 python3 tools/server_bench.py --servers sunrise --no-profile --out /tmp/gen.json --behaviour explore --bots 16 --warmup 40 --seconds 30 --explore-speed 5.6 | grep -E ''^sunrise +''
+
+        python3 dfl/corpus.py "$(ls -d .local/server-bench/sunrise-explore-16-*/ | head -1)" /tmp/corpus.bin
+
+        rustc --version
+
+        cp -r dfl "$RUNNER_TEMP/dfl"; cd "$RUNNER_TEMP/dfl/bench"; CARGO_TARGET_DIR=/tmp/dt cargo build --release 2>&1 | tail -30
+
+        /tmp/dt/release/bench /tmp/corpus.bin 2>&1 | tee -a "$GITHUB_WORKSPACE/out/result.txt"; test "${PIPESTATUS[0]}" = 0
+
+        '
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: deflate-speed-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
