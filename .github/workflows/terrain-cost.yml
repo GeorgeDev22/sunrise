@@ -1,0 +1,94 @@
+name: terrain-cost
+'on':
+  push:
+    branches:
+    - terrain-cost
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: terrain-cost
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-combo
+        path: combo
+        run-id: '52041974550'
+        github-token: ${{ github.token }}
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: New terrain, old terrain, old terrain beside a busy neighbour, one worker
+      run: "mkdir -p out; lscpu | tee out/machine.txt | grep 'Model name'\ncp before/sunrise-bots before/sunrise-prepare before/sunrise-server combo/; chmod +x combo/*\npython3 - <<'PY'\nfrom pathlib import Path\np = Path('tools/server_bench.py'); s = p.read_text()\nat = \"    (directory / 'eula.txt').write_text('eula=true\\\\n')\\n\"\nassert s.count(at) == 1\np.write_text(s.replace(at, at + \"    if os.environ.get('BENCH_WORLD'):\\n        shutil.copytree(os.environ['BENCH_WORLD'], directory / 'world')\\n\"))\nPY\ncat > burn.py <<'PY'\nimport multiprocessing as m\ndef go():\n    a, b = bytearray(64 << 20), bytearray(64 << 20)\n    while True: b[:] = a\nfor _ in range(2): m.Process(target=go).start()\nPY\nexport SUNRISE_BENCH_BIN=\"$PWD/combo\"\nbench() { timeout 700 python3 tools/server_bench.py --servers sunrise --no-profile --out \"$1\" --behaviour explore --bots 16 --warmup 90 --seconds \"$2\" --explore-speed 5.6 | grep -E '^sunrise +' || true; }\nbench /tmp/gen.json 90\ngen=$(ls -d\
+        \ .local/server-bench/sunrise-explore-16-*/ | head -1); du -sh \"$gen/world\"; cp -r \"$gen/world\" /tmp/world; ls /tmp/world\norder='new old burn one one burn old new'; case $((${{ matrix.round }} % 3)) in 1) order='old one new burn burn new one old';; 2) order='burn new one old old one new burn';; esac\nn=0; for arm in $order; do n=$((n+1)); unset BENCH_WORLD SUNRISE_WORKER_THREADS; pid=\n  case $arm in old|burn) export BENCH_WORLD=/tmp/world;; one) export SUNRISE_WORKER_THREADS=1;; esac\n  if [ $arm = burn ]; then setsid python3 burn.py & pid=$!; fi\n  bench \"out/$n-$arm.json\" 60\n  [ -z \"$pid\" ] || kill -- -$pid || true\n  rm -rf .local/server-bench/sunrise-explore-16-*\ndone\ntest \"$(ls out/*.json | wc -l)\" = 8\n"
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: terrain-cost-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
