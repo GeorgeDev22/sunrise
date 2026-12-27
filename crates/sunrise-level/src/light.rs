@@ -401,6 +401,21 @@ const OFFSETS: [(i32, i32, i32); 6] = [
     (1, 0, 0),
 ];
 
+/// How many steps each column of the region is from the centre chunk. Light loses at least one
+/// level per step, so a cell matters to the centre only while its level is above this.
+const STEPS_OUT: [u8; W * W] = {
+    let mut steps = [0; W * W];
+    let mut col = 0;
+    while col < W * W {
+        let (x, z) = (col % W, col / W);
+        let out_x = if x < 16 { 16 - x } else { x.saturating_sub(31) };
+        let out_z = if z < 16 { 16 - z } else { z.saturating_sub(31) };
+        steps[col] = (out_x + out_z) as u8;
+        col += 1;
+    }
+    steps
+};
+
 struct LightScratch {
     states: Vec<u16>,
     sky: Vec<u8>,
@@ -733,11 +748,13 @@ fn light_chunk_with_scratch(
         }
     }
 
-    // Columns of missing neighbour chunks neither hold nor pass light.
+    // Columns of missing neighbour chunks, and those too far out for full light to reach the
+    // centre, neither hold nor pass light.
     scratch.present.resize(W * W, false);
     for z in 0..W {
         for x in 0..W {
-            scratch.present[z * W + x] = region[z / 16][x / 16].is_some();
+            let col = z * W + x;
+            scratch.present[col] = STEPS_OUT[col] < 15 && region[z / 16][x / 16].is_some();
         }
     }
     let present = &scratch.present[..W * W];
@@ -813,12 +830,12 @@ fn light_chunk_with_scratch(
             let p = queue[head] as usize;
             head += 1;
             let level = light[p];
-            if level <= 1 {
+            let col = p % (W * W);
+            if level <= STEPS_OUT[col].max(1) {
                 continue;
             }
             let min_threshold = level - 1;
             let y = p / (W * W);
-            let col = p % (W * W);
             let z = col / W;
             let x = col % W;
             let from = states[p];
