@@ -1,0 +1,12 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+deflate-a = { path = "../a" }
+deflate-b = { path = "../b" }
+deflate-c = { path = "../c" }
+[profile.release]
+lto = "thin"
+codegen-units = 1
