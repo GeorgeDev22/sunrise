@@ -1,0 +1,211 @@
+# Fork only: one change, checked and measured.
+name: tick-core-full
+'on':
+  push:
+    branches:
+    - tick-core-full
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tick-core-full
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: tests
+          key: tick-core-full-tests
+          data: false
+          run: cargo test --no-fail-fast --locked -p sunrise-threads --lib
+        - name: lint
+          key: tick-core-full-lint
+          data: false
+          run: cargo clippy --locked -p sunrise-threads -p sunrise-core -p sunrise-level -p sunrise-world -p sunrise-sim -p sunrise-gameplay-common -p sunrise-gameplay --all-targets -- -D warnings
+        - name: server lint
+          key: tick-core-full-slint
+          data: false
+          run: cargo clippy --locked -p sunrise-client -p sunrise-game -p sunrise-mod-host --no-default-features -- -D warnings
+    name: ${{ matrix.name }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_TEST_RESOURCES: ${{ github.workspace }}/.local/sunrise-client/26.3
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: The game's files from Mojang (they stay in this job)
+      if: matrix.data
+      run: cp tools/ci/wire_grim_fetch.py "$RUNNER_TEMP/"
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        ref: 190969ffd4a2db7df8f4fe93ed285bbc15d0b7c4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - id: rust
+      run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.rust.outputs.version }}
+        components: clippy, rustfmt
+        targets: wasm32-unknown-unknown
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ matrix.key }}
+        cache-on-failure: true
+    - if: matrix.data
+      uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - if: matrix.data
+      uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - name: The game's files from Mojang (they stay in this job, fetched)
+      if: matrix.data
+      run: 'cp "$RUNNER_TEMP/wire_grim_fetch.py" tools/ci/
+
+        python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      if: matrix.data
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - run: ${{ matrix.run }}
+    - if: ${{ !cancelled() && matrix.data }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ matrix.name }}-output
+        path: .local/parity*
+        include-hidden-files: true
+        if-no-files-found: ignore
+        retention-days: 7
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-rescans
+        run-id: '51666025662'
+        github-token: ${{ github.token }}
+        path: base
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: new
+        run-id: '52031466205'
+        github-token: ${{ github.token }}
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: Each build in turn, there and back
+      run: "mkdir -p out; lscpu | grep 'Model name' | tee out/machine.txt\nfor d in base new; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done\norder='base new new base'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='new base base new'\nn=0; for run in $order; do n=$((n+1))\n  SUNRISE_BENCH_BIN=\"$PWD/$run\" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out \"out/$run-$n.json\" \\\n    --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed 0 | grep -E '^sunrise +' || true\ndone\ntest \"$(ls out/*.json | wc -l)\" = 4\n"
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: tick-core-full-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
