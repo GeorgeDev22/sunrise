@@ -1,0 +1,48 @@
+name: pgo-crossgen
+'on':
+  push:
+    branches:
+    - pgo-crossgen
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pgo-crossgen
+  cancel-in-progress: true
+jobs:
+  cross:
+    name: server with the cross tools
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      BIN: target/x86_64-unknown-linux-gnu/release
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        ref: 281da2dce458492481a499fb7352a9622ab962b0
+    - run: DYNA_CI_KEEP="$RUNNER_TEMP/keep" tools/ci/cross/setup.sh "$TARGET"
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: pgo-cross-gen
+        cache-on-failure: true
+    - run: 'mkdir /tmp/raw
+
+        CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=/tmp/raw" cargo build --release --locked --target "$TARGET" -p sunrise-game --no-default-features --features sunrise-extras --bin sunrise-client'
+    - uses: actions/upload-artifact@v7
+      with:
+        name: cross-gen
+        path: ${{ env.BIN }}/sunrise-client
+        retention-days: 3
+    - run: 'set +e
+
+        "$BIN/sunrise-client" --help | head -3; echo "exit ${PIPESTATUS[0]}"
+
+        LD_DEBUG=libs,bindings "$BIN/sunrise-client" --help 2>&1 | grep -i ''error\|fatal'' | head
+
+        readelf -dW "$BIN/sunrise-client" | head -40; readelf -SW "$BIN/sunrise-client" | grep -i ''prf\|bss\|tdata''
+
+        nm -D --undefined-only "$BIN/sunrise-client" | grep -v GLIBC | head -20
+
+        ls -la /tmp/raw'
