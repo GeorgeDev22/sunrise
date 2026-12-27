@@ -94,6 +94,9 @@ pub(crate) mod item_drop_state_tests;
 #[path = "items/item_pickup_shape_tests.rs"]
 pub(crate) mod item_pickup_shape_tests;
 #[cfg(test)]
+#[path = "entities/item_rest_tests.rs"]
+pub(crate) mod item_rest_tests;
+#[cfg(test)]
 #[path = "entities/item_void_tests.rs"]
 pub(crate) mod item_void_tests;
 #[cfg(any(test, feature = "parity-fixtures"))]

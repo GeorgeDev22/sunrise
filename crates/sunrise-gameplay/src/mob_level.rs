@@ -222,6 +222,7 @@ pub(crate) mod test_store {
             no_gravity: false,
             vertical_collision: false,
             size_answer: None,
+            rest: None,
         }
     }
 }

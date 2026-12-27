@@ -41,6 +41,7 @@ mod item_fall;
 mod item_merge;
 mod item_move;
 mod item_no_physics;
+mod item_rest;
 pub mod nameplate;
 mod obstacles;
 pub use fluids::{
@@ -48,6 +49,7 @@ pub use fluids::{
     water_clip,
 };
 pub use item_merge::{ItemCells, merge_with_neighbours, merge_with_neighbours_recording};
+pub use item_rest::{ItemRest, RestBase, RestEnv, RestStep, item_reach};
 pub use obstacles::ObstacleGrid;
 
 #[cfg(test)]
@@ -216,6 +218,8 @@ pub struct ItemEntity {
     /// What `entity_size` answered at its last size refresh (`EntityEvent.Size`): its box takes
     /// the answer while it holds for its vanilla size.
     pub size_answer: Option<crate::pose::SizeAnswer>,
+    /// Memoized resting certificate from a completed four-tick cycle; never saved or digested.
+    pub rest: Option<Box<ItemRest>>,
 }
 /// What `Entity.doWaterSplashEffect` asks the level to do for a dropped item.
 /// Particles are drawn on the client (`Level.addParticle` is empty on the
@@ -3150,6 +3154,7 @@ mod fire_environment_tests {
                     sync_delta: SyncBits::EMPTY,
                     stuck: Vec3::ZERO,
                     was_touching_water: false,
+                    rest: None,
                 },
                 1,
                 at,
@@ -3347,6 +3352,7 @@ mod destroyed_bundle_environment_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             at,
@@ -3401,6 +3407,7 @@ mod destroyed_bundle_environment_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             at,
@@ -3731,6 +3738,7 @@ mod merge_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             0,
             at,
@@ -4267,6 +4275,7 @@ mod honey_slide_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             at,
@@ -4372,6 +4381,7 @@ mod slime_bounce_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             at,
@@ -5289,6 +5299,7 @@ mod item_destroyed_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             Vec3::new(8.5, 64.0, 8.5),
@@ -5569,6 +5580,7 @@ mod dropped_item_light_tests {
                 sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
+                rest: None,
             },
             1,
             Vec3::new(0.5, y, 0.5),

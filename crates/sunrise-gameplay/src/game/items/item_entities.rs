@@ -3,17 +3,81 @@ use super::*;
 use crate::game::deflect::with_flag;
 use crate::game::server_side::lan_entities::advance_entity_id_counter;
 use sunrise_gameplay_common::game::creatures;
+use sunrise_sim::entities::{ItemRest, RestBase, RestEnv, item_reach};
 use sunrise_sim::store::{
     base::{BaseFlags, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
     classes_generated::{EntityC, ExperienceOrbC, ItemEntityC},
     cold::ColdBase,
-    entity_store::{ExperienceOrbBody, FamilyBody},
+    entity_store::{ExperienceOrbBody, FamilyBody, SyncBits},
     family::Family,
     key::EntityKey,
     occupant::ServerOccupant,
     query::{FamilyTest, QueryControl, QueryHit, QueryRoute},
     synced::family_slots::FamilySynced,
 };
+
+fn any_item_rest_hook() -> bool {
+    use mod_api::HookId;
+    mod_api::__private::listened(HookId::EntityMove)
+        || mod_api::__private::has_part_hook(HookId::OnEntityItemUpdate)
+        || mod_api::__private::has_part_hook(HookId::EntityInside)
+        || mod_api::__private::has_part_hook(HookId::StepOn)
+        || mod_api::__private::has_part_hook(HookId::FallOn)
+        || mod_api::__private::has_part_hook(HookId::BounceOn)
+        || mod_api::__private::has_part_hook(HookId::BounceRestitution)
+        || mod_api::__private::has_part_hook(HookId::ItemAfterVerticalCollision)
+        || mod_api::__private::has_part_hook(HookId::BlockSpeedFactor)
+        || mod_api::__private::has_part_hook(HookId::Friction)
+}
+
+fn rest_env<'a>(
+    common: &'a sunrise_gameplay_common::game::CommonGame<'_>,
+    world: &'a sunrise_level::world::World,
+    border: &'a sunrise_core::geometry::border::BorderGeometry,
+    in_falling_items: bool,
+) -> RestEnv<'a> {
+    let facts = common.res.facts();
+    RestEnv {
+        world,
+        facts,
+        fluids: &common.res.motion().fluids,
+        blocks: &common.res.motion().blocks,
+        context: &common.loop_context,
+        border,
+        facts_ptr: facts as *const _ as usize,
+        collision_ptr: common.collision as *const _ as usize,
+        in_falling_items,
+    }
+}
+
+fn rest_base_of(
+    lp: &crate::game::server_side::ServerTurn,
+    key: EntityKey,
+    base: &EntityBase,
+) -> RestBase {
+    let synced = base.synced();
+    RestBase {
+        id: base.id.get(),
+        pos: base.position(),
+        vel: base.velocity,
+        fall: base.fall_distance,
+        fire: base.fire_ticks,
+        ticks: base.tick_count,
+        portal_cooldown: base.portal_cooldown,
+        on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+        has_visual_fire: base.flags.contains(BaseFlags::HAS_VISUAL_FIRE),
+        synced_fire: synced.shared_flag(SHARED_FLAG_ON_FIRE),
+        synced_no_gravity: synced.no_gravity(),
+        has_raw: lp.common.lv.store.raw(key).is_some(),
+        riding: lp
+            .common
+            .lv
+            .store
+            .riding()
+            .vehicle_of(ServerOccupant::Entity(key))
+            .is_some(),
+    }
+}
 
 /// The base row fields a dropped body's turn reads and writes back once.
 struct BodyState {
@@ -105,6 +169,9 @@ impl crate::game::ServerGame<'_> {
         let update_hook =
             merging && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
         if update_hook && self.item_update_halts(lp, key) {
+            return Ok(());
+        }
+        if self.try_tick_resting_item(lp, key, id, merging) {
             return Ok(());
         }
         let Some(item) = lp
@@ -299,8 +366,229 @@ impl crate::game::ServerGame<'_> {
         );
         if !live {
             self.discard_item_body(lp, key, "discarded");
+            return Ok(());
+        }
+        if merging {
+            let blocked = no_physics || any_item_rest_hook() || !nearby.is_empty();
+            let rest_base = lp
+                .common
+                .lv
+                .store
+                .base(key)
+                .map(|base| rest_base_of(lp, key, base));
+            let in_falling_items =
+                !lp.lv.sculk.falling_items.is_empty() && lp.lv.sculk.falling_items.contains(&id);
+            if let (Some(rest_base), Some(item)) =
+                (rest_base, lp.common.lv.bodies.items.get_mut(key))
+            {
+                let env = rest_env(
+                    &self.common,
+                    &lp.common.lv.world,
+                    lp.common.lv.border.geometry(),
+                    in_falling_items,
+                );
+                ItemRest::record_after_full_tick(item, &rest_base, &env, blocked);
+            }
         }
         Ok(())
+    }
+
+    /// Runs the short path for a certified resting item; returns `false` when the full tick must run.
+    fn try_tick_resting_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        id: u32,
+        merging: bool,
+    ) -> bool {
+        if !merging
+            || !matches!(
+                lp.common
+                    .lv
+                    .bodies
+                    .items
+                    .get(key)
+                    .and_then(|item| item.rest.as_deref()),
+                Some(ItemRest::Certified(_))
+            )
+        {
+            return false;
+        }
+        let Some(mut rest) = lp
+            .common
+            .lv
+            .bodies
+            .items
+            .get_mut(key)
+            .and_then(|item| item.rest.take())
+        else {
+            return false;
+        };
+        if any_item_rest_hook() {
+            return false;
+        }
+        let Some(reach) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| item_reach(base.position(), base.velocity))
+        else {
+            return false;
+        };
+        if !self.passive_solids_clear(lp, reach)
+            || (self.entity_section_scope(lp).is_some()
+                && !self
+                    .native_lifecycle
+                    .entity_sections
+                    .filed
+                    .contains_key(&id))
+        {
+            return false;
+        }
+        let step = {
+            let ItemRest::Certified(cert) = rest.as_mut() else {
+                return false;
+            };
+            let (Some(base), Some(item)) = (
+                lp.common.lv.store.base(key),
+                lp.common.lv.bodies.items.get(key),
+            ) else {
+                return false;
+            };
+            let rest_base = rest_base_of(lp, key, base);
+            let in_falling_items =
+                !lp.lv.sculk.falling_items.is_empty() && lp.lv.sculk.falling_items.contains(&id);
+            let env = rest_env(
+                &self.common,
+                &lp.common.lv.world,
+                lp.common.lv.border.geometry(),
+                in_falling_items,
+            );
+            cert.try_step(item, &rest_base, &env)
+        };
+        let Some(step) = step else {
+            return false;
+        };
+        let pre_merge = {
+            let Some(item) = lp.common.lv.bodies.items.get_mut(key) else {
+                return false;
+            };
+            item.age = step.next_age;
+            item.pickup_delay = step.next_pickup_delay;
+            if step.needs_sync {
+                item.sync_delta.insert(SyncBits::NEEDS);
+            }
+            let pre_merge = step.run_merge.then(|| {
+                (
+                    item.stack.count,
+                    std::sync::Arc::clone(&item.stack.item),
+                    item.stack_revision,
+                )
+            });
+            item.rest = Some(rest);
+            pre_merge
+        };
+        {
+            let mut edit = self.edit_server(lp);
+            if let Some((mut actor, _)) = edit.turn_view(key) {
+                *actor.tick_count_mut() = step.next_tick;
+                actor.set_velocity(step.next_vel);
+            }
+        }
+        if let Some((count, stack_item, stack_revision)) = pre_merge {
+            self.merge_item_neighbours(lp, key, true);
+            if !body_live(lp, key) {
+                return true;
+            }
+            if let Some(item) = lp.common.lv.bodies.items.get_mut(key)
+                && (item.stack.count != count
+                    || !std::sync::Arc::ptr_eq(&item.stack.item, &stack_item)
+                    || item.stack_revision != stack_revision
+                    || item.age != step.next_age
+                    || item.pickup_delay != step.next_pickup_delay)
+            {
+                item.rest = None;
+            }
+        }
+        true
+    }
+
+    fn passive_solids_clear(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        reach: Aabb,
+    ) -> bool {
+        if !self.server.ordered.passive_solids.walk_active {
+            let mut buf = Vec::new();
+            self.passive_entity_collisions_in(lp, reach, &mut buf);
+            return buf.is_empty();
+        }
+        let store = &lp.common.lv.store;
+        let revisions = store.revisions();
+        let membership = revisions.stamp(sunrise_sim::turn_changes::ChangeDomain::StoreMembership);
+        let boat_rev = revisions.stamp(sunrise_sim::turn_changes::ChangeDomain::Boat);
+        let still_valid = self.server.ordered.passive_solids.valid
+            && self.server.ordered.passive_solids.membership_stamp == membership
+            && self.server.ordered.passive_solids.boat_stamp == boat_rev
+            && self
+                .server
+                .ordered
+                .passive_solids
+                .entries
+                .iter()
+                .all(|entry| {
+                    entry.store_bounds.is_some() && store.bounds(entry.key) == entry.store_bounds
+                });
+        if !still_valid {
+            let mut entries = std::mem::take(&mut self.server.ordered.passive_solids.entries);
+            entries.clear();
+            for (key, m) in lp.common.lv.bodies.mobs.iter() {
+                if !matches!(
+                    m.solid_kind(),
+                    sunrise_sim::entity_solids::SolidKind::Shulker
+                        | sunrise_sim::entity_solids::SolidKind::HappyGhast
+                ) {
+                    continue;
+                }
+                let Some(base) = store.base(key).filter(|b| !b.is_removed()) else {
+                    continue;
+                };
+                entries.push(crate::game::ordered_tick::SolidEntry {
+                    key,
+                    store_bounds: store.bounds(key),
+                    box_bounds: m.bounds(base),
+                });
+            }
+            for (key, b) in lp.common.lv.bodies.boats.iter() {
+                let Some(base) = store.base(key).filter(|b| !b.is_removed()) else {
+                    continue;
+                };
+                let box_bounds = self.client_copy_box(
+                    lp,
+                    base.id.get(),
+                    base.position(),
+                    b.bounds_at(base.position()),
+                );
+                entries.push(crate::game::ordered_tick::SolidEntry {
+                    key,
+                    store_bounds: store.bounds(key),
+                    box_bounds,
+                });
+            }
+            let solids = &mut self.server.ordered.passive_solids;
+            solids.entries = entries;
+            solids.membership_stamp = membership;
+            solids.boat_stamp = boat_rev;
+            solids.valid = true;
+        }
+        !self
+            .server
+            .ordered
+            .passive_solids
+            .entries
+            .iter()
+            .any(|entry| entry.box_bounds.intersects(reach))
     }
 
     /// Mirrors a dropped item's fire flag and gravity into its synced slots, and its stack (`DATA_ITEM`) when `stack_changed`.
@@ -1853,5 +2141,7 @@ use sunrise_gameplay_common::game::entity_common::EntityCommonGameExt1 as _;
 use sunrise_gameplay_common::game::entity_sections::EntitySectionsGameExt1 as _;
 
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
+
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_hooks::ModGameExt1 as _;

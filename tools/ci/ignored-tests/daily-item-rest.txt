@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client cut_layout::game::server_side::item_rest_tests::disturbances_void_rest_certificate_and_match_full_tick lib daily resources
+sunrise-client cut_layout::game::server_side::item_rest_tests::resting_item_short_path_matches_full_tick_bit_for_bit lib daily resources

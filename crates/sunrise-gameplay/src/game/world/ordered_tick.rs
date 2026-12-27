@@ -49,6 +49,22 @@ pub(in crate::game) struct WalkMobWorldInputs {
     pub dragon: Option<(u32, sunrise_sim::mobs::TargetInfo)>,
 }
 
+/// Conservative obstacle boxes for every live boat, shulker and happy ghast during one entity walk.
+#[derive(Default)]
+pub(in crate::game) struct PassiveSolids {
+    pub(in crate::game) walk_active: bool,
+    pub(in crate::game) valid: bool,
+    pub(in crate::game) membership_stamp: sunrise_sim::turn_changes::RevisionStamp,
+    pub(in crate::game) boat_stamp: sunrise_sim::turn_changes::RevisionStamp,
+    pub(in crate::game) entries: Vec<SolidEntry>,
+}
+
+pub(in crate::game) struct SolidEntry {
+    pub(in crate::game) key: EntityKey,
+    pub(in crate::game) store_bounds: Option<sunrise_core::geometry::Aabb>,
+    pub(in crate::game) box_bounds: sunrise_core::geometry::Aabb,
+}
+
 /// What a level's entity walk keeps between its turns: the heard hooks, the round and the walk's hoisted buffers and caches.
 #[derive(Default)]
 pub struct TickWalkState {
@@ -61,6 +77,7 @@ pub struct TickWalkState {
     pub(in crate::game) guests_dirty: bool,
     pub(in crate::game) world_inputs_dirty: bool,
     pub(in crate::game) leash_boats_dirty: bool,
+    pub(in crate::game) passive_solids: PassiveSolids,
     pub(in crate::game) guests: sunrise_gameplay_common::lan::mob_players::GuestViews,
     pub(in crate::game) grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
     pub(in crate::game) guest_conns_scratch: Vec<(u32, u128, [f64; 3])>,
@@ -81,6 +98,8 @@ impl TickWalkState {
     fn begin(&mut self, round: TickRound, told: super::native_ticks::Told) {
         self.round = round;
         self.told = told;
+        self.passive_solids.walk_active = true;
+        self.passive_solids.valid = false;
         self.begin_creature_pass();
     }
 
@@ -101,6 +120,8 @@ impl TickWalkState {
     /// Drops the walk's world inputs so the clocks' shared totals are unshared before the next tick advances them.
     pub(in crate::game) fn end_walk(&mut self) {
         self.world_inputs = None;
+        self.passive_solids.walk_active = false;
+        self.passive_solids.valid = false;
     }
 
     pub(in crate::game) fn invalidate_guests(&mut self) {
@@ -116,10 +137,14 @@ impl TickWalkState {
         self.guests_dirty = true;
         self.world_inputs_dirty = true;
         self.leash_boats_dirty = true;
+        self.passive_solids.valid = false;
     }
 
     /// Marks the caches a non-mob family's body can change; mobs invalidate at their own writes, and an item's update listeners hold a `ServerHost`.
-    fn invalidate_after_body(&mut self, family: Family, item_update_heard: bool) {
+    fn invalidate_after_body(&mut self, family: Family, item_update_heard: bool, solid_mob: bool) {
+        if solid_mob {
+            self.passive_solids.valid = false;
+        }
         match family {
             Family::Item if item_update_heard => self.invalidate_all(),
             Family::Mob
@@ -133,6 +158,7 @@ impl TickWalkState {
             Family::Boat => {
                 self.leash_boats_dirty = true;
                 self.guests_dirty = true;
+                self.passive_solids.valid = false;
             }
             Family::Orb
             | Family::Projectile
@@ -517,12 +543,20 @@ impl crate::game::ServerGame<'_> {
 
     /// Each of the 25 families' own tick, run inside a turn after `baseTick`.
     fn tick_entity_body(&mut self, lp: Lp<'_>, key: EntityKey, family: Family) -> Result<()> {
+        let solid_mob = family == Family::Mob
+            && lp.common.lv.bodies.mobs.get(key).is_some_and(|m| {
+                matches!(
+                    m.solid_kind(),
+                    sunrise_sim::entity_solids::SolidKind::Shulker
+                        | sunrise_sim::entity_solids::SolidKind::HappyGhast
+                )
+            });
         let result = self.run_entity_body(lp, key, family);
         let item_update_heard = family == Family::Item
             && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
         self.server
             .ordered
-            .invalidate_after_body(family, item_update_heard);
+            .invalidate_after_body(family, item_update_heard, solid_mob);
         result
     }
 

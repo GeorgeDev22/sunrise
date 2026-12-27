@@ -27,6 +27,7 @@ impl ItemEntity {
             sync_delta: SyncBits::EMPTY,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            rest: None,
         }
     }
     /// `Entity.move`'s fall bookkeeping after the item's move: `reset_clip`

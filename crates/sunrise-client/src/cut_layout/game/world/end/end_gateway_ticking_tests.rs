@@ -41,6 +41,7 @@ fn item(at: Vec3) -> ItemEntity {
         sync_delta: Default::default(),
         stuck: Vec3::ZERO,
         was_touching_water: false,
+        rest: None,
     }
 }
 

@@ -93,6 +93,7 @@ pub fn item_entity_from_nbt(tag: &Tag, position: Vec3, bob_offset: f32) -> Optio
         sync_delta: SyncBits::EMPTY,
         stuck: Vec3::ZERO,
         was_touching_water: false,
+        rest: None,
     })
 }
 

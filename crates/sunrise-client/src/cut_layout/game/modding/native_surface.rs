@@ -80,6 +80,7 @@ mod tests {
             was_touching_water: false,
             no_gravity: false,
             vertical_collision: false,
+            rest: None,
         };
         let (mut item_pos, mut item_vel) = (at, Vec3::new(0.2, -0.04, 0.0));
         let (mut item_fall, mut item_ticks) = (0.0, 0);
