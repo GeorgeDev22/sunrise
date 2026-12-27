@@ -1,0 +1,93 @@
+name: saved-terrain
+'on':
+  push:
+    branches:
+    - saved-terrain
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: saved-terrain
+  cancel-in-progress: true
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        round:
+        - 1
+        - 2
+        - 3
+        - 4
+    env:
+      SUNRISE_NO_AUDIO: '1'
+      SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: actions/download-artifact@v4
+      with:
+        name: bench-before
+        run-id: '51569106698'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: sunrise-dedicated-server-fast
+        run-id: '51322896147'
+        github-token: ${{ github.token }}
+        path: before
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-combo
+        path: combo
+        run-id: '52041974550'
+        github-token: ${{ github.token }}
+    - name: The game's files from Mojang (they stay in this job)
+      run: 'python3 - <<''PY''
+
+        import os, sys
+
+        from pathlib import Path
+
+        sys.path.insert(0, ''tools/ci'')
+
+        import wire_grim_fetch
+
+        temp = Path(os.environ[''RUNNER_TEMP''])
+
+        (temp / ''servers'').mkdir()
+
+        wire_grim_fetch.minecraft(temp / ''mc'', temp / ''servers'')
+
+        PY
+
+        '
+    - name: Import vanilla and prepare Sunrise's resources
+      run: 'chmod +x before/*
+
+        python3 tools/lab.py prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar"
+
+        before/sunrise-prepare --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/servers/server.jar" --root "$PWD"
+
+        '
+    - name: New terrain against the same flight over saved terrain
+      run: "mkdir -p out; lscpu | tee out/machine.txt | grep 'Model name'\ncp before/sunrise-bots before/sunrise-prepare before/sunrise-server combo/; chmod +x combo/*\npython3 - <<'PY'\nfrom pathlib import Path\np = Path('tools/server_bench.py'); s = p.read_text()\nat = \"    (directory / 'eula.txt').write_text('eula=true\\\\n')\\n\"\nassert s.count(at) == 1\np.write_text(s.replace(at, at + \"    if os.environ.get('BENCH_WORLD'):\\n        shutil.copytree(os.environ['BENCH_WORLD'], directory / 'world')\\n\"))\nPY\nexport SUNRISE_BENCH_BIN=\"$PWD/combo\"\nbench() { timeout 700 python3 tools/server_bench.py --servers sunrise --no-profile --out \"$1\" --behaviour explore --bots 16 --warmup 90 --seconds \"$2\" --explore-speed 5.6 | grep -E '^sunrise +' || true; }\nbench /tmp/gen.json 120\ngen=$(ls -d .local/server-bench/sunrise-explore-16-*/ | head -1); cp -r \"$gen/world\" /tmp/world\nfind /tmp/world -maxdepth 3 | sort | head -60\nfind /tmp/world \\( -name playerdata -o -name players -o -name\
+        \ stats -o -name advancements \\) -prune -exec rm -rf {} +\nregions() { find \"$1\" -name 'r.*.mca' -path '*region*' -printf '%s\\n' | awk '{n++; s+=$1} END {print n \" files \" s/1048576 \" MB\"}'; }\necho \"world: $(regions /tmp/world)\"\norder='new old old new old new new old'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='old new new old new old old new'\nn=0; for arm in $order; do n=$((n+1)); unset BENCH_WORLD; [ $arm = old ] && export BENCH_WORLD=/tmp/world\n  bench \"out/$n-$arm.json\" 60\n  echo \"$arm after: $(regions .local/server-bench/sunrise-explore-16-*/world)\" | tee -a out/regions.txt\n  rm -rf .local/server-bench/sunrise-explore-16-*\ndone\ntest \"$(ls out/*.json | wc -l)\" = 8\nsudo apt-get update > /dev/null; sudo apt-get install -y --no-install-recommends linux-tools-common \"linux-tools-$(uname -r)\" > /dev/null || true\nsudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0\nfor arm in new old; do unset BENCH_WORLD; [ $arm = old ] && export BENCH_WORLD=/tmp/world\n\
+        \  (sleep 115; perf record -e cpu-clock -F 499 -o perf.data -p \"$(pgrep -nx sunrise-client)\" -- sleep 40) &\n  bench /tmp/x.json 60; wait\n  perf report -i perf.data --no-children --sort comm --stdio > out/$arm-threads.txt || true\n  perf report -i perf.data --no-children --sort comm,dso,symbol --stdio 2>/dev/null | head -300 > out/$arm-self.txt || true\n  rm -rf .local/server-bench/sunrise-explore-16-*\ndone\n"
+    - uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: saved-terrain-${{ matrix.round }}
+        path: out/*
+        retention-days: 30
