@@ -606,6 +606,13 @@ impl LivingAttributes {
         Some(out)
     }
 
+    /// Whether a transient modifier with `id` is currently kept on `name`.
+    pub fn has_transient(&self, name: &str, id: &str) -> bool {
+        self.transient
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|(n, m)| &**n == name && m.id() == id))
+    }
+
     /// Keeps a mod's transient modifier on `name` for the next build, or
     /// with `None` forgets the one with id `id`.
     pub fn keep_transient(&mut self, name: &str, id: &str, modifier: Option<Modifier>) {

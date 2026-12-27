@@ -87,7 +87,10 @@ pub fn tick_allays(level: &mut impl AllayLevel) {
         };
         // The dance follows the jukebox events the allay hears (`mob_listen`), `Allay.tick` and `aiStep`.
         let Some(held) = held else {
-            if let Some(m) = level.parts().mobs.get_mut(key) {
+            let p = level.parts();
+            if p.mobs.get(key).is_some_and(|m| m.extra.point.is_some())
+                && let Some(m) = p.mobs.get_mut(key)
+            {
                 m.extra.point = None;
             }
             continue;
@@ -141,7 +144,10 @@ pub fn tick_allays(level: &mut impl AllayLevel) {
             })
         };
         let Some(item_key) = wanted else {
-            if let Some(m) = level.parts().mobs.get_mut(key) {
+            let p = level.parts();
+            if p.mobs.get(key).is_some_and(|m| m.extra.point.is_some())
+                && let Some(m) = p.mobs.get_mut(key)
+            {
                 m.extra.point = None;
             }
             // `GiveInventoryToLookTargetPlayer` is the brain's too.
@@ -173,11 +179,19 @@ pub fn tick_allays(level: &mut impl AllayLevel) {
             } else if take > 0 {
                 level.sync_item_stack(item_key);
             }
-            if let Some(m) = level.parts().mobs.get_mut(key) {
+            let p = level.parts();
+            if p.mobs.get(key).is_some_and(|m| m.extra.point.is_some())
+                && let Some(m) = p.mobs.get_mut(key)
+            {
                 m.extra.point = None;
             }
-        } else if let Some(m) = p.mobs.get_mut(key) {
-            m.extra.point = Some([item_at.x, item_at.y, item_at.z]);
+        } else {
+            let point = Some([item_at.x, item_at.y, item_at.z]);
+            if p.mobs.get(key).is_some_and(|m| m.extra.point != point)
+                && let Some(m) = p.mobs.get_mut(key)
+            {
+                m.extra.point = point;
+            }
         }
     }
 }

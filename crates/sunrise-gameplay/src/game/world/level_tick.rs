@@ -304,9 +304,10 @@ impl crate::game::ServerGame<'_> {
         self.sulfur_cube_pickups(lp);
         self.sulfur_cube_power_priming(lp, primable);
         let mut queued = Vec::new();
-        for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
-            queued.append(&mut m.outbox);
-        }
+        lp.common.lv.bodies.mobs.for_each_selected_mut(
+            |_, m| !m.outbox.is_empty(),
+            |_, m| queued.append(&mut m.outbox),
+        );
         if !queued.is_empty() {
             self.handle_mob_events(lp, queued)?;
         }

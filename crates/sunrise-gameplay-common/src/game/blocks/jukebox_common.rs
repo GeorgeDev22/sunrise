@@ -107,16 +107,20 @@ impl crate::game::CommonGame<'_> {
         let min = Vec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
         let area = Aabb::new(min, min.add_vector(Vec3::new(1.0, 1.0, 1.0)))
             .inflate(Vec3::new(3.0, 3.0, 3.0));
+        let target = playing.then_some(pos);
         let lv = &mut *lp.lv;
-        for (key, m) in lv.bodies.mobs.iter_mut() {
-            if m.species() == Species::Parrot
-                && lv
-                    .store
-                    .base(key)
-                    .is_some_and(|base| m.bounds(base).intersects(area))
-            {
-                m.extra.party_jukebox = playing.then_some(pos);
-            }
-        }
+        let store = &lv.store;
+        lv.bodies.mobs.for_each_selected_mut(
+            |key, m| {
+                m.species() == Species::Parrot
+                    && m.extra.party_jukebox != target
+                    && store
+                        .base(key)
+                        .is_some_and(|base| m.bounds(base).intersects(area))
+            },
+            |_, m| {
+                m.extra.party_jukebox = target;
+            },
+        );
     }
 }

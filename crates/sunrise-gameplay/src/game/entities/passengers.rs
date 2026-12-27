@@ -304,24 +304,27 @@ impl ServerGame<'_> {
         players.retain(|p| p.alive && !p.spectator);
         let mut sprung = Vec::new();
         let mut expired = Vec::new();
+        let mut tick_traps = smallvec::SmallVec::<[EntityKey; 8]>::new();
         let lv = &mut lp.common.lv;
         let store = &lv.store;
-        lv.bodies
-            .mobs
-            .for_each_species_mut(Species::SkeletonHorse, |key, m| {
-                let Some(base) = store.base(key) else {
-                    return;
+        lv.bodies.mobs.ensure_species_index();
+        if let Some(slots) = lv.bodies.mobs.species_slots(Species::SkeletonHorse) {
+            let keys = lv.bodies.mobs.dense_keys();
+            for &slot in slots {
+                let key = keys[slot as usize];
+                let (Some(m), Some(base)) = (lv.bodies.mobs.get(key), store.base(key)) else {
+                    continue;
                 };
                 let alive =
                     sunrise_sim::mobs::mob_synced_ref(store, key).is_some_and(|s| s.alive());
                 if !m.extra.trap || !alive {
-                    return;
+                    continue;
                 }
                 if !m.persistent {
-                    m.extra.trap_time += 1;
-                    if m.extra.trap_time > TRAP_LIFETIME {
+                    tick_traps.push(key);
+                    if m.extra.trap_time >= TRAP_LIFETIME {
                         expired.push(key);
-                        return;
+                        continue;
                     }
                 }
                 if players
@@ -330,7 +333,13 @@ impl ServerGame<'_> {
                 {
                     sprung.push(base.id.get());
                 }
-            });
+            }
+        }
+        for key in tick_traps {
+            if let Some(m) = lv.bodies.mobs.get_mut(key) {
+                m.extra.trap_time += 1;
+            }
+        }
         players.clear();
         self.server.level_players_scratch.set(players);
         for key in expired {

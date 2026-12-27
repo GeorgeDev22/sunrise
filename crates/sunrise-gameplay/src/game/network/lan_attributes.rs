@@ -254,6 +254,71 @@ pub(in crate::game) fn stand_attributes(
     }
 }
 
+/// Whether a mob's cached gear knockback modifiers differ from what it wears now.
+fn gear_knockback_needs_refresh(m: &Mob) -> bool {
+    let worn = GEAR.map(|(slot, _)| m.extra.slot_stack(slot));
+    if worn.iter().all(Option::is_none) {
+        return m.extra.gear_knockback.is_some();
+    }
+    !m.extra.gear_knockback.as_ref().is_some_and(|g| {
+        g.worn.iter().zip(&worn).all(|pair| match pair {
+            (Some(was), Some(now)) => now.matches(was),
+            (was, now) => was.is_none() && now.is_none(),
+        })
+    })
+}
+
+/// Whether [`ServerGame::sync_mob_transient_attributes`] would mutate `m`.
+fn mob_transient_attributes_need_sync(m: &Mob, mob_synced: MobSyncedRef<'_>) -> bool {
+    let wanted = speed_transients(m, mob_synced);
+    let jump = rolled_jump_base(m);
+    let speed = Attr::MovementSpeed.id();
+    if m.extra.live.built().is_none()
+        && SPEED_TRANSIENTS
+            .into_iter()
+            .zip(wanted)
+            .any(|(id, want)| want.is_none() && m.extra.live.has_transient(speed, id))
+    {
+        return true;
+    }
+    let settled = wanted.iter().all(Option::is_none)
+        && jump.is_none()
+        && m.extra.live.built().is_none_or(|map| {
+            map.modifiers(speed)
+                .is_none_or(|all| !all.iter().any(|x| SPEED_TRANSIENTS.contains(&x.id())))
+        });
+    if settled {
+        return false;
+    }
+    let held = |id: &str| {
+        m.extra
+            .live
+            .built()
+            .and_then(|map| map.modifiers(speed))
+            .and_then(|modifiers| modifiers.iter().find(|x| x.id() == id))
+            .map(|x| (x.amount(), Op::from(x.operation())))
+    };
+    if SPEED_TRANSIENTS
+        .into_iter()
+        .zip(wanted)
+        .any(|(id, want)| !same_modifier(held(id), want))
+    {
+        return true;
+    }
+    if let Some(jump) = jump {
+        let name = Attr::JumpStrength.id();
+        let base = m
+            .extra
+            .live
+            .built()
+            .and_then(|map| map.value(map.key(name), ValueKind::Base).ok());
+        if base != Some(jump) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ServerGame<'_> {
     /// Each mob's gear knockback modifiers, which `Mob::knockback_resistance` adds to the
     /// mob's attribute at each push. A worn or held stack is read again only when it changed
@@ -264,26 +329,21 @@ impl ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
         let items = self.common.res.items();
-        for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
-            let worn = GEAR.map(|(slot, _)| m.extra.slot_stack(slot));
-            if worn.iter().all(Option::is_none) {
-                m.extra.gear_knockback = None;
-                continue;
-            }
-            let same = m.extra.gear_knockback.as_ref().is_some_and(|g| {
-                g.worn.iter().zip(&worn).all(|pair| match pair {
-                    (Some(was), Some(now)) => now.matches(was),
-                    (was, now) => was.is_none() && now.is_none(),
-                })
-            });
-            if !same {
+        lp.common.lv.bodies.mobs.for_each_selected_mut(
+            |_, m| gear_knockback_needs_refresh(m),
+            |_, m| {
+                let worn = GEAR.map(|(slot, _)| m.extra.slot_stack(slot));
+                if worn.iter().all(Option::is_none) {
+                    m.extra.gear_knockback = None;
+                    return;
+                }
                 let gear = GearKnockback {
                     modifiers: gear_knockback(items, &worn),
                     worn: worn.map(|stack| stack.cloned()),
                 };
                 m.extra.gear_knockback = Some(Box::new(gear));
-            }
-        }
+            },
+        );
     }
 
     /// [`mob_attributes`] over this game's attribute catalog.
@@ -394,15 +454,21 @@ impl ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
         let lv = &mut lp.common.lv;
-        for (key, m) in lv.bodies.mobs.iter_mut() {
-            if lv.store.base(key).is_none_or(|base| base.is_removed()) {
-                continue;
-            }
-            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lv.store, key) else {
-                continue;
-            };
-            self.sync_mob_transient_attributes(m, synced);
-        }
+        let store = &lv.store;
+        lv.bodies.mobs.for_each_selected_mut(
+            |key, m| {
+                if store.base(key).is_none_or(|base| base.is_removed()) {
+                    return false;
+                }
+                sunrise_sim::mobs::mob_synced_ref(store, key)
+                    .is_some_and(|synced| mob_transient_attributes_need_sync(m, synced))
+            },
+            |key, m| {
+                if let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) {
+                    self.sync_mob_transient_attributes(m, synced);
+                }
+            },
+        );
     }
 
     /// The instances a server player's tick creates, and

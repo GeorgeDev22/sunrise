@@ -7403,9 +7403,10 @@ impl crate::game::ServerGame<'_> {
         laps.lap("creature_systems");
         // Hurt and death sounds of damage dealt outside the mob ticks.
         let mut queued = Vec::new();
-        for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
-            queued.append(&mut m.outbox);
-        }
+        lp.common.lv.bodies.mobs.for_each_selected_mut(
+            |_, m| !m.outbox.is_empty(),
+            |_, m| queued.append(&mut m.outbox),
+        );
         self.handle_mob_events(lp, queued)?;
         // The enderman teleports those hurts asked for (`Enderman.hurtServer`).
         self.settle_hurt_teleports(lp)?;

@@ -88,7 +88,9 @@ impl ServerGame<'_> {
                 food_at.get_or_insert(at.components());
                 food_near |= near.intersects(e.bounds_at(at));
             }
-            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+            if panda::get(m).is_none_or(|s| s.food_near != food_near || s.food_at != food_at)
+                && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
+            {
                 panda::set_food(m, food_near, food_at);
             }
         }

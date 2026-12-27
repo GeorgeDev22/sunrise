@@ -416,14 +416,13 @@ impl ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         by_player: bool,
     ) {
-        let absorbed: i32 = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter_mut()
-            .map(|(_, m)| std::mem::take(&mut m.dealt_absorbed))
-            .fold(0, i32::saturating_add);
+        let mut absorbed: i32 = 0;
+        lp.common.lv.bodies.mobs.for_each_selected_mut(
+            |_, m| m.dealt_absorbed != 0,
+            |_, m| {
+                absorbed = absorbed.saturating_add(std::mem::take(&mut m.dealt_absorbed));
+            },
+        );
         if by_player && absorbed > 0 {
             self.award_custom_stat(lp, "damage_dealt_absorbed", absorbed);
         }

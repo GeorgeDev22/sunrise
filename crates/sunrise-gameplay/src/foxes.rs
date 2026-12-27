@@ -76,7 +76,9 @@ pub fn tick_foxes(level: &mut impl MobLevel) {
             let at = p.store.base(near)?.position();
             (e.pickup_delay == 0 && e.health > 0).then_some([at.x, at.y, at.z])
         });
-        if let Some(m) = p.mobs.get_mut(key) {
+        if p.mobs.get(key).is_some_and(|m| m.extra.point != at)
+            && let Some(m) = p.mobs.get_mut(key)
+        {
             fox::set_item_at(m, at);
         }
     }
@@ -133,7 +135,9 @@ pub fn tick_dolphins(level: &mut impl MobLevel) {
             (p.facts.get(cell).fluid == sunrise_items::blocks::Fluid::Water)
                 .then_some([at.x, at.y, at.z])
         });
-        if let Some(m) = p.mobs.get_mut(key) {
+        if p.mobs.get(key).is_some_and(|m| m.extra.point != at)
+            && let Some(m) = p.mobs.get_mut(key)
+        {
             dolphin::set_item_at(m, at);
         }
     }

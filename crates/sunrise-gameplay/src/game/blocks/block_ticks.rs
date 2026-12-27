@@ -204,12 +204,19 @@ impl crate::game::ServerGame<'_> {
                 }
             };
             let (store, bodies) = (level.store, &mut *level.bodies);
-            for (key, mob) in bodies.mobs.iter_mut() {
-                let Some(synced) = store.mob_synced(key) else {
+            for (key, mob) in bodies.mobs.iter() {
+                if store.mob_synced(key).is_none() {
+                    continue;
+                }
+                let Some(base) = store.base(key) else {
                     continue;
                 };
-                let entity = sunrise_sim::mobs::MobEntityMut { mob, synced };
-                touch_entity(store, key, &entity, &entity_ticking, &mut touch);
+                if !base.is_removed() && mob.species() != sunrise_sim::mobs::Species::Bat {
+                    let at = base.position();
+                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                        touch(mob.bounds(base));
+                    }
+                }
             }
             touch_triggering(store, &bodies.items, &entity_ticking, &mut touch);
             touch_triggering(store, &bodies.boats, &entity_ticking, &mut touch);

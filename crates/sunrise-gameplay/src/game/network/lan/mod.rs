@@ -2850,22 +2850,24 @@ impl crate::game::ServerGame<'_> {
         let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
         let store = &lp.common.lv.store;
         let graph = store.riding();
-        for (key, m) in lp.common.lv.bodies.mobs.iter_mut() {
-            let Some(id) = store.base(key).map(|base| base.id.get()) else {
-                continue;
-            };
-            let vehicle = ServerOccupant::Entity(key);
-            if m.rider.is_some()
-                && acting_vehicle != Some(id)
-                && !host.hub.guests.iter().any(|g| {
-                    players.current_player_body(g.player).is_some_and(|body| {
-                        graph.vehicle_of(ServerOccupant::Player(body)) == Some(vehicle)
+        lp.common.lv.bodies.mobs.for_each_selected_mut(
+            |key, m| {
+                let Some(id) = store.base(key).map(|base| base.id.get()) else {
+                    return false;
+                };
+                let vehicle = ServerOccupant::Entity(key);
+                m.rider.is_some()
+                    && acting_vehicle != Some(id)
+                    && !host.hub.guests.iter().any(|g| {
+                        players.current_player_body(g.player).is_some_and(|body| {
+                            graph.vehicle_of(ServerOccupant::Player(body)) == Some(vehicle)
+                        })
                     })
-                })
-            {
+            },
+            |_, m| {
                 m.rider = None;
-            }
-        }
+            },
+        );
         // A guest whose file names the vehicle it rode rides it again.
         self.restore_guest_vehicles(lp);
         // Keep chunk and entity publication in the level pass. A real server

@@ -364,23 +364,38 @@ impl ServerGame<'_> {
     ) {
         let no_items = lp.common.lv.bodies.items.is_empty();
         let mut due = Vec::new();
+        let mut scan = smallvec::SmallVec::<[EntityKey; 8]>::new();
         {
             let tick_pass = lp.lv.tick_pass;
             let lv = &mut lp.common.lv;
             let living = &lv.bodies.living;
-            lv.bodies
-                .mobs
-                .for_each_species_mut(Species::Villager, |key, m| {
+            lv.bodies.mobs.ensure_species_index();
+            if let Some(slots) = lv.bodies.mobs.species_slots(Species::Villager) {
+                let keys = lv.bodies.mobs.dense_keys();
+                for &slot in slots {
+                    let key = keys[slot as usize];
                     if living.get(key).is_some_and(|c| c.ticked_pass == tick_pass)
-                        && villager_brain::take_item_scan(m)
+                        && lv
+                            .bodies
+                            .mobs
+                            .get(key)
+                            .is_some_and(villager_brain::item_scan_due)
                     {
-                        if no_items {
-                            villager_brain::set_wanted_item(m, None);
-                        } else {
-                            due.push(key);
-                        }
+                        scan.push(key);
                     }
-                });
+                }
+            }
+            for key in scan {
+                if let Some(m) = lv.bodies.mobs.get_mut(key)
+                    && villager_brain::take_item_scan(m)
+                {
+                    if no_items {
+                        villager_brain::set_wanted_item(m, None);
+                    } else {
+                        due.push(key);
+                    }
+                }
+            }
         }
         if due.is_empty() {
             return;

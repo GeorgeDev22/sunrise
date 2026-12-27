@@ -748,15 +748,20 @@ impl TrackSource for LiveWorld<'_> {
     /// `Entity.updateDataBeforeSync`: a mob's `updateDirtyEffects` (see `turn.rs`).
     fn before_sync(&mut self, k: RowKey) -> RowDirt {
         let (key, _) = self.live(k);
-        let attributes = match self.bodies.mobs.get_mut(key) {
+        let attributes = match self.bodies.mobs.get(key) {
             Some(m) => {
-                if !self.scoped
-                    && m.effects_dirty
+                let needs_effects = !self.scoped && m.effects_dirty;
+                if needs_effects
+                    && let Some(m) = self.bodies.mobs.get_mut(key)
                     && let Some(mut synced) = self.io.synced(ServerOccupant::Entity(key))
                 {
                     sunrise_sim::mobs::turn::project_dirty_effects(m, &mut synced);
                 }
-                m.extra.live.built().is_some_and(|l| !l.sync().is_empty())
+                self.bodies
+                    .mobs
+                    .get(key)
+                    .and_then(|m| m.extra.live.built())
+                    .is_some_and(|l| !l.sync().is_empty())
             }
             None => self
                 .bodies
@@ -850,17 +855,19 @@ impl TrackSource for LiveWorld<'_> {
         let mut batch = DirtyBatch::default();
         self.io
             .drain_dirty_data(ServerOccupant::Entity(key), &mut batch.data);
-        let bodies = &mut *self.bodies;
-        let live = match bodies.mobs.get_mut(key) {
-            Some(m) => m.extra.live.built_mut(),
-            None => bodies
-                .armor_stands
-                .get_mut(key)
-                .and_then(|a| a.live.built_mut()),
-        };
-        if let Some(live) = live {
-            batch.attributes = super::lan_attributes::snapshot_dirty_attributes(live);
-            super::lan_attributes::clear_dirty_attributes(live);
+        if dirt.attributes {
+            let bodies = &mut *self.bodies;
+            let live = match bodies.mobs.get_mut(key) {
+                Some(m) => m.extra.live.built_mut(),
+                None => bodies
+                    .armor_stands
+                    .get_mut(key)
+                    .and_then(|a| a.live.built_mut()),
+            };
+            if let Some(live) = live {
+                batch.attributes = super::lan_attributes::snapshot_dirty_attributes(live);
+                super::lan_attributes::clear_dirty_attributes(live);
+            }
         }
         batch
     }

@@ -1795,6 +1795,10 @@ pub fn heard_bell(m: &mut Mob, now: i64) {
         mem(m).heard_bell_time.set(now);
     }
 }
+/// Whether `NearestItemSensor` is due for this villager.
+pub fn item_scan_due(m: &Mob) -> bool {
+    brain(m).is_some_and(|b| b.scan_items)
+}
 /// Whether `NearestItemSensor` is due for this villager (it is then reset).
 pub fn take_item_scan(m: &mut Mob) -> bool {
     brain(m).is_some() && std::mem::take(&mut brain_mut(m).scan_items)

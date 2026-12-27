@@ -777,11 +777,16 @@ pub enum OrbOrder {
 impl crate::game::CommonGame<'_> {
     /// Initializes sulfur cubes' missing attribute maps from defaults and saved attributes before applying body modifiers.
     pub fn init_sulfur_attribute_maps(&mut self, lp: &mut crate::game::CommonTurn) {
-        for (_, m) in lp.lv.bodies.mobs.iter_mut() {
-            if m.species() == sunrise_sim::mobs::Species::SulfurCube {
-                sunrise_sim::mobs::finalize::attribute_map(m, self.motion.attributes());
-            }
-        }
+        let attributes = self.motion.attributes();
+        lp.lv.bodies.mobs.for_each_selected_mut(
+            |_, m| {
+                m.species() == sunrise_sim::mobs::Species::SulfurCube
+                    && m.extra.generic_attributes.is_none()
+            },
+            |_, m| {
+                sunrise_sim::mobs::finalize::attribute_map(m, attributes);
+            },
+        );
     }
     /// Biome facts at a position for finalizeSpawn and variant rules.
     pub fn biome_facts(

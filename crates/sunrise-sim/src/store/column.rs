@@ -1016,6 +1016,23 @@ impl<T> SlotColumn<T> {
         }
         self.dense_keys.iter().copied().zip(self.values.iter_mut())
     }
+
+    /// Visits every row read-only in dense order and grants `&mut T` only to rows `select` accepts, marking only those dirty.
+    pub fn for_each_selected_mut(
+        &mut self,
+        mut select: impl FnMut(EntityKey, &T) -> bool,
+        mut visit: impl FnMut(EntityKey, &mut T),
+    ) {
+        for idx in 0..self.values.len() {
+            let key = self.dense_keys[idx];
+            if !select(key, &self.values[idx]) {
+                continue;
+            }
+            self.settle_observer();
+            self.grant(idx);
+            visit(key, &mut self.values[idx]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1507,5 +1524,28 @@ mod tests {
         assert_ne!(first.column_id(), second.column_id());
         assert_ne!(first.column_id(), copy.column_id());
         assert_ne!(second.column_id(), copy.column_id());
+    }
+
+    #[test]
+    fn for_each_selected_mut_grants_only_selected_rows_in_dense_order() {
+        let mut col = observed(4);
+        col.changes_mut().set_recording(true);
+        col.changes_mut().clear_dirty();
+        let mut visited = Vec::new();
+        col.for_each_selected_mut(
+            |_, value| *value % 20 == 0,
+            |k, value| {
+                visited.push(k);
+                *value += 1;
+            },
+        );
+        assert_eq!(visited, vec![key(0), key(2)]);
+        assert_eq!(col.dense_values(), &[1, 10, 21, 30]);
+        assert!(!col.changes().dirty_all());
+        assert_eq!(col.changes().dirty_keys(), &[key(0), key(2)]);
+        assert_eq!(
+            take_log(&mut col),
+            vec![Heard::Grant(0, key(0)), Heard::Grant(2, key(2))]
+        );
     }
 }

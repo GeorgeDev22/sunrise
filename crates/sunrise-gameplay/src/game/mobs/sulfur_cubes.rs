@@ -366,7 +366,15 @@ fn set_point(
     key: EntityKey,
     point: Option<[f64; 3]>,
 ) {
-    if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+    if lp
+        .common
+        .lv
+        .bodies
+        .mobs
+        .get(key)
+        .is_some_and(|m| m.extra.point != point)
+        && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
+    {
         m.extra.point = point;
     }
 }
