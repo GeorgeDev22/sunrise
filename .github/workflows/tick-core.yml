@@ -19,6 +19,8 @@ jobs:
         include:
         - name: base
           ref: 4462ae43373ca0c797c1532cb01be49703a1edf2
+        - name: reviewed
+          ref: 78e1d4ddbffb261b37f6929755e6f5c329edd3b3
         - name: new
           ref: 707af8eadf3e2d02dd676858b5b11f9739f17414
     steps:
@@ -167,7 +169,6 @@ jobs:
         - 5
         speed:
         - '5.6'
-        - '22'
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -202,6 +203,10 @@ jobs:
       with:
         name: server-new
         path: new
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-reviewed
+        path: reviewed
     - name: The game's files from Mojang (they stay in this job)
       run: 'python3 - <<''PY''
 
@@ -231,7 +236,20 @@ jobs:
 
         '
     - name: Each build in turn, there and back
-      run: "mkdir -p out; lscpu | grep 'Model name' | tee out/machine.txt\nfor d in base new; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done\norder='base new new base'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='new base base new'\nn=0; for run in $order; do n=$((n+1))\n  SUNRISE_BENCH_BIN=\"$PWD/$run\" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out \"out/$run-$n.json\" \\\n    --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed ${{ matrix.speed }} | grep -E '^sunrise +' || true\ndone\ntest \"$(ls out/*.json | wc -l)\" = 4\n"
+      run: |
+        mkdir -p out; lscpu | tee out/machine.txt
+        for d in base new reviewed; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done
+        # A different build goes first on each machine, and every machine runs its order back again.
+        case ${{ matrix.round }} in
+          1) o='base reviewed new shared' ;; 2) o='shared new reviewed base' ;; 3) o='new base shared reviewed' ;;
+          4) o='reviewed shared base new' ;; 5) o='base new shared reviewed' ;;
+        esac
+        n=0; for run in $o $(echo $o | tr ' ' '\n' | tac); do n=$((n+1))
+          dir=$run; unset SUNRISE_TICK_CORE; if [ $run = shared ]; then dir=new; export SUNRISE_TICK_CORE=shared; fi
+          SUNRISE_BENCH_BIN="$PWD/$dir" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out "out/$run-$n.json" \
+            --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed ${{ matrix.speed }} | grep -E '^sunrise +' || true
+        done
+        test "$(ls out/*.json | wc -l)" = 8
     - uses: actions/upload-artifact@v7
       if: ${{ !cancelled() }}
       with:
