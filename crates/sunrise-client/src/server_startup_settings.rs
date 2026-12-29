@@ -15,7 +15,7 @@ impl Workers {
         if self.configured > 0 {
             return self.configured as usize;
         }
-        let auto = sunrise_threads::jobs::default_threads();
+        let auto = sunrise_threads::default_server_workers();
         if self.battery { auto.div_ceil(2) } else { auto }
     }
 }
@@ -252,7 +252,7 @@ mod tests {
         )
         .unwrap();
         let (_, workers) = load(&dir.path().join("options.txt"));
-        let auto = sunrise_threads::jobs::default_threads();
+        let auto = sunrise_threads::default_server_workers();
         assert_eq!(workers.count(), auto.div_ceil(2));
     }
 

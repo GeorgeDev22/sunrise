@@ -1,9 +1,12 @@
 //! Keep pool workers off the dedicated server tick thread's physical core on Linux.
+//!
+//! `SUNRISE_TICK_CORE=shared` turns it off. It is also off on a CPU with fast and slow cores, where a
+//! worker sent away from the tick's core may land on a slow one: that has not been measured.
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::avoid_tick_core;
-#[cfg(target_os = "linux")]
 pub use linux::mark_tick_core;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{avoid_tick_core, cpus_beside_tick};
 
 /// Records the calling tick thread's current CPU so pool workers avoid its physical core.
 #[cfg(not(target_os = "linux"))]
@@ -12,32 +15,68 @@ pub fn mark_tick_core() {}
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn avoid_tick_core() {}
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn cpus_beside_tick() -> Option<usize> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::cell::Cell;
-    use std::sync::OnceLock;
+    use std::io::Error;
     use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Once, OnceLock};
     use std::time::{Duration, Instant};
 
     const UNSET: i32 = -1;
     const REPUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+    /// How long a worker waits after a refused move before it tries again.
+    const RETRY_INTERVAL: Duration = Duration::from_secs(1);
     // `cpu_set_t` holds 1024 bits on Linux; using its size avoids musl's older `CPU_SETSIZE` of 128.
     const CPU_SET_BITS: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
 
     static TICK_CPU: AtomicI32 = AtomicI32::new(UNSET);
-    static ALLOWED: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
+
+    /// The CPUs a worker may use without this module, and those this module last left it.
+    #[derive(Clone, Copy)]
+    struct Masks {
+        own: libc::cpu_set_t,
+        applied: libc::cpu_set_t,
+    }
 
     thread_local! {
         static LAST_PUBLISHED: Cell<Option<(i32, Instant)>> = const { Cell::new(None) };
-        static LAST_APPLIED: Cell<i32> = const { Cell::new(UNSET) };
+        /// The tick CPU this worker has moved away from.
+        static SETTLED: Cell<i32> = const { Cell::new(UNSET) };
+        static RETRY_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+        static MASKS: Cell<Option<Masks>> = const { Cell::new(None) };
+    }
+
+    fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let shared = std::env::var("SUNRISE_TICK_CORE")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("shared"));
+            !shared && crate::performance_cores().is_none()
+        })
     }
 
     /// Records the calling tick thread's current CPU without changing its affinity.
     /// A changed CPU is published at most once per [`REPUBLISH_INTERVAL`].
     pub fn mark_tick_core() {
+        if !enabled() {
+            return;
+        }
         // SAFETY: `sched_getcpu` takes no arguments and reads the calling thread's current CPU.
         let cpu = unsafe { libc::sched_getcpu() };
         if cpu < 0 || cpu as usize >= CPU_SET_BITS {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "Sunrise: the tick thread's CPU is unknown ({cpu}: {}), so the workers may share its core",
+                    Error::last_os_error()
+                );
+            });
             return;
         }
         let publish = LAST_PUBLISHED.with(|cell| {
@@ -56,8 +95,6 @@ mod linux {
             true
         });
         if publish {
-            // Snapshot before publishing so workers subtract from the process's original allowed set.
-            allowed_cpus();
             TICK_CPU.store(cpu, Ordering::Relaxed);
         }
     }
@@ -65,22 +102,98 @@ mod linux {
     /// Moves the calling pool worker off the published tick core (scheduling hint).
     pub(crate) fn avoid_tick_core() {
         let cpu = TICK_CPU.load(Ordering::Relaxed);
-        if cpu < 0 || cpu as usize >= CPU_SET_BITS || LAST_APPLIED.get() == cpu {
-            return;
-        }
-        LAST_APPLIED.set(cpu);
-        let Some(allowed) = allowed_cpus() else {
-            return;
-        };
-        let mask = mask_without_core(allowed, &read_thread_siblings(cpu as usize));
-        // SAFETY: pid 0 sets only the calling thread's own affinity from a live `cpu_set_t`.
-        unsafe {
-            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mask);
+        if cpu != UNSET && SETTLED.get() != cpu {
+            settle(cpu, Instant::now(), leave_core);
         }
     }
 
-    fn allowed_cpus() -> Option<&'static libc::cpu_set_t> {
-        ALLOWED.get_or_init(current_affinity).as_ref()
+    /// Runs `leave` for the tick CPU `cpu`, again after [`RETRY_INTERVAL`] when it fails.
+    fn settle(cpu: i32, now: Instant, leave: impl FnOnce(usize) -> bool) {
+        if RETRY_AT.get().is_some_and(|at| now < at) {
+            return;
+        }
+        if leave(cpu as usize) {
+            SETTLED.set(cpu);
+            RETRY_AT.set(None);
+        } else {
+            RETRY_AT.set(Some(now + RETRY_INTERVAL));
+        }
+    }
+
+    /// Limits the calling thread to its own CPUs without `cpu`'s core. Whether the OS took it.
+    fn leave_core(cpu: usize) -> bool {
+        let Some(live) = current_affinity() else {
+            return false;
+        };
+        let masks = masks_without_core(MASKS.get(), live, &thread_siblings(cpu));
+        if !same_cpus(&masks.applied, &live) {
+            // SAFETY: pid 0 sets only the calling thread's own affinity from a live `cpu_set_t`.
+            let rc = unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &masks.applied)
+            };
+            if rc != 0 {
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| {
+                    log::warn!(
+                        "Sunrise: a worker could not leave the tick thread's core, and will try again: {}",
+                        Error::last_os_error()
+                    );
+                });
+                return false;
+            }
+        }
+        MASKS.set(Some(masks));
+        true
+    }
+
+    /// The masks for a worker now limited to `live`. When `live` is not what this module last applied,
+    /// someone else set it (`taskset`, a container's cpuset), and it is the worker's own from now on.
+    fn masks_without_core(
+        before: Option<Masks>,
+        live: libc::cpu_set_t,
+        siblings: &[usize],
+    ) -> Masks {
+        let own = before
+            .filter(|masks| same_cpus(&masks.applied, &live))
+            .map_or(live, |masks| masks.own);
+        Masks {
+            own,
+            applied: mask_without_core(&own, siblings),
+        }
+    }
+
+    /// How many of the process's CPUs are left beside the tick thread's core, whichever core that is;
+    /// `None` while the workers share it.
+    pub(crate) fn cpus_beside_tick() -> Option<usize> {
+        if !enabled() {
+            return None;
+        }
+        Some(cpus_beside_largest_core(
+            &current_affinity()?,
+            thread_siblings,
+        ))
+    }
+
+    fn cpus_beside_largest_core(
+        allowed: &libc::cpu_set_t,
+        siblings: impl Fn(usize) -> Vec<usize>,
+    ) -> usize {
+        (0..CPU_SET_BITS)
+            // SAFETY: `cpu < CPU_SET_BITS` keeps the bit index within `allowed`.
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, allowed) })
+            .map(|cpu| cpu_count(&mask_without_core(allowed, &siblings(cpu))))
+            .min()
+            .unwrap_or(1)
+    }
+
+    fn same_cpus(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
+        // SAFETY: compares two initialized `cpu_set_t` values.
+        unsafe { libc::CPU_EQUAL(a, b) }
+    }
+
+    fn cpu_count(set: &libc::cpu_set_t) -> usize {
+        // SAFETY: reads bit counts from an initialized `cpu_set_t`.
+        unsafe { libc::CPU_COUNT(set) as usize }
     }
 
     fn current_affinity() -> Option<libc::cpu_set_t> {
@@ -89,19 +202,34 @@ mod linux {
         // SAFETY: pid 0 reads the calling thread's own affinity into `set` of matching size.
         let rc =
             unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
-        (rc == 0).then_some(set)
+        if rc != 0 {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "Sunrise: a thread's CPUs could not be read, so the workers may share the tick thread's core: {}",
+                    Error::last_os_error()
+                );
+            });
+            return None;
+        }
+        Some(set)
     }
 
-    fn read_thread_siblings(cpu: usize) -> Vec<usize> {
+    /// The CPUs that share `cpu`'s physical core, itself included.
+    fn thread_siblings(cpu: usize) -> Vec<usize> {
         let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        // Missing or unreadable sysfs topology (e.g. restricted containers) treats `cpu` as alone.
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let parsed = parse_cpu_list(&text);
-                if parsed.is_empty() { vec![cpu] } else { parsed }
-            }
-            Err(_) => vec![cpu],
+        let read = std::fs::read_to_string(&path);
+        let siblings = read.as_deref().map(parse_cpu_list).unwrap_or_default();
+        if !siblings.is_empty() {
+            return siblings;
         }
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "Sunrise: {path} does not name a core's threads ({read:?}), so the workers only leave the tick thread's own CPU"
+            );
+        });
+        vec![cpu]
     }
 
     fn parse_cpu_list(text: &str) -> Vec<usize> {
@@ -133,8 +261,7 @@ mod linux {
                 unsafe { libc::CPU_CLR(cpu, &mut mask) };
             }
         }
-        // SAFETY: reads bit counts from an initialized `cpu_set_t`.
-        if unsafe { libc::CPU_COUNT(&mask) } == 0 {
+        if cpu_count(&mask) == 0 {
             *allowed
         } else {
             mask
@@ -154,11 +281,6 @@ mod linux {
                 unsafe { libc::CPU_SET(cpu, &mut set) };
             }
             set
-        }
-
-        fn cpu_equal(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
-            // SAFETY: compares two initialized `cpu_set_t` values.
-            unsafe { libc::CPU_EQUAL(a, b) }
         }
 
         struct ResetTickCpu(i32);
@@ -188,38 +310,99 @@ mod linux {
         #[test]
         fn mask_excludes_core_siblings_respecting_allowed_set() {
             let allowed = cpu_set(&[0, 1, 2, 3]);
-            assert!(cpu_equal(
+            assert!(same_cpus(
                 &mask_without_core(&allowed, &[0, 2]),
                 &cpu_set(&[1, 3])
             ));
 
             let single_core = cpu_set(&[0, 1]);
-            assert!(cpu_equal(
+            assert!(same_cpus(
                 &mask_without_core(&single_core, &[0, 1]),
                 &single_core
             ));
 
             let restricted = cpu_set(&[2, 3, 5]);
-            assert!(cpu_equal(
+            assert!(same_cpus(
                 &mask_without_core(&restricted, &[0, 2]),
                 &cpu_set(&[3, 5])
             ));
 
-            assert!(cpu_equal(
+            assert!(same_cpus(
                 &mask_without_core(&single_core, &[CPU_SET_BITS, 0]),
                 &cpu_set(&[1])
             ));
         }
 
+        /// Two threads a core: CPU n and n + 4.
+        fn paired(cpu: usize) -> Vec<usize> {
+            vec![cpu % 4, cpu % 4 + 4]
+        }
+
+        #[test]
+        fn a_worker_returns_to_its_own_cpus_when_the_tick_moves() {
+            let all = cpu_set(&[0, 1, 2, 3, 4, 5, 6, 7]);
+            let first = masks_without_core(None, all, &paired(0));
+            assert!(same_cpus(&first.applied, &cpu_set(&[1, 2, 3, 5, 6, 7])));
+            let second = masks_without_core(Some(first), first.applied, &paired(1));
+            assert!(same_cpus(&second.applied, &cpu_set(&[0, 2, 3, 4, 6, 7])));
+        }
+
+        #[test]
+        fn a_mask_set_from_outside_becomes_the_workers_own() {
+            let all = cpu_set(&[0, 1, 2, 3, 4, 5, 6, 7]);
+            let first = masks_without_core(None, all, &paired(0));
+            // `taskset` narrows the worker while it runs: the next moves stay inside.
+            let taskset = cpu_set(&[1, 2, 5]);
+            let second = masks_without_core(Some(first), taskset, &paired(1));
+            assert!(same_cpus(&second.applied, &cpu_set(&[2])));
+            let third = masks_without_core(Some(second), second.applied, &paired(3));
+            assert!(same_cpus(&third.applied, &taskset));
+        }
+
+        #[test]
+        fn the_pool_counts_the_cpus_beside_the_tick_core() {
+            let count = |cpus: &[usize]| cpus_beside_largest_core(&cpu_set(cpus), paired);
+            assert_eq!(count(&[0, 1, 2, 3, 4, 5, 6, 7]), 6);
+            // Two cores of two threads, then one whole core and half of another.
+            assert_eq!(count(&[0, 1, 4, 5]), 2);
+            assert_eq!(count(&[0, 1, 4]), 1);
+            // One core, which the workers share.
+            assert_eq!(count(&[0, 4]), 2);
+            // One thread a core: all but one, as `default_workers`.
+            assert_eq!(
+                cpus_beside_largest_core(&cpu_set(&[0, 1, 2, 3]), |cpu| vec![cpu]),
+                3
+            );
+        }
+
+        #[test]
+        fn a_refused_move_is_tried_again() {
+            std::thread::spawn(|| {
+                let start = Instant::now();
+                settle(2, start, |_| false);
+                assert_eq!(SETTLED.get(), UNSET);
+                settle(2, start + RETRY_INTERVAL / 2, |_| {
+                    panic!("tried again too soon")
+                });
+                settle(2, start + RETRY_INTERVAL, |cpu| cpu == 2);
+                assert_eq!(SETTLED.get(), 2);
+            })
+            .join()
+            .unwrap();
+        }
+
         #[test]
         fn spawned_thread_avoids_published_tick_core() {
+            if !enabled() {
+                return;
+            }
             let before = current_affinity().expect("sched_getaffinity");
             let _reset = ResetTickCpu(TICK_CPU.load(Ordering::Relaxed));
             mark_tick_core();
             let published = TICK_CPU.load(Ordering::Relaxed);
             assert!(published >= 0 && (published as usize) < CPU_SET_BITS);
             let after = current_affinity().expect("sched_getaffinity");
-            assert!(cpu_equal(&before, &after));
+            assert!(same_cpus(&before, &after));
 
             let worker = std::thread::spawn(|| {
                 avoid_tick_core();
@@ -228,12 +411,8 @@ mod linux {
             .join()
             .unwrap();
 
-            let expected = mask_without_core(&before, &read_thread_siblings(published as usize));
-            assert!(cpu_equal(&worker, &expected));
-            if !cpu_equal(&before, &expected) {
-                // SAFETY: `published` was bounds-checked above against `CPU_SET_BITS`.
-                assert!(!unsafe { libc::CPU_ISSET(published as usize, &worker) });
-            }
+            let expected = mask_without_core(&before, &thread_siblings(published as usize));
+            assert!(same_cpus(&worker, &expected));
         }
     }
 }

@@ -772,6 +772,14 @@ environment variable `SUNRISE_PARALLEL_TICK=1`, for a host that gives you no way
 with a fixed startup command). With the setting off, a `SUNRISE_PARALLEL_TICK` already in the server's
 environment still applies.
 
+### The tick's own core: `SUNRISE_TICK_CORE`
+
+On Linux, the threads that generate and light terrain stay off the processor core that runs the server tick, so
+the tick doesn't share its caches with them. The limit follows the tick when the system moves it, and stays inside
+the CPUs that `taskset` or a container gives the server. With a single core, or a processor with fast and slow
+cores, nothing changes. `SUNRISE_TICK_CORE=shared` in the server's environment turns it off: the threads then use
+every core.
+
 ### Droppable mod payloads: `droppable_clientbound` and `droppable_serverbound`
 
 A mod can declare a payload channel as droppable (voice chat, live data): under congestion the game drops

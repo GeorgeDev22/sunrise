@@ -173,6 +173,13 @@ pub fn default_workers() -> usize {
     workers_for(worker_count(), performance_cores)
 }
 
+/// [`default_workers`] for a dedicated server, whose workers stay off the tick thread's core
+/// (`tick_core`): no more than the CPUs left to them.
+pub fn default_server_workers() -> usize {
+    let workers = default_workers();
+    tick_core::cpus_beside_tick().map_or(workers, |cpus| workers.min(cpus))
+}
+
 /// [`default_workers`] for `cores` cores, of which `performance` (asked only here, the
 /// sysctl) are performance cores where the machine tells them apart (`None` elsewhere):
 /// one less than the smaller count, at least 1.
