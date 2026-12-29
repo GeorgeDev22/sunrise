@@ -400,9 +400,18 @@ impl FakeHost {
         items.slots.get(slot)?.as_ref()
     }
     fn max_stack(&self, resource: &crate::ItemResource) -> u32 {
-        match resource.value_id(self, "minecraft:max_stack_size") {
-            Some(Tag::Int(size)) if (1..=99).contains(&size) => size as u32,
-            None => 1,
+        let Some(value) = resource.value_id(self, "minecraft:max_stack_size") else {
+            return 1;
+        };
+        // Vanilla's 99, or the item's default a mod raised past it.
+        let ceiling = crate::prelude::ItemsHost::max_stack_size(self, resource.item())
+            .unwrap_or(0)
+            .max(99);
+        match value {
+            Tag::Int(size) => u32::try_from(size)
+                .ok()
+                .filter(|size| (1..=ceiling).contains(size))
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -1179,6 +1188,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
         slot: usize,
         resource: &crate::ItemResource,
         amount: u32,
+        _hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Result<Option<ItemStack>, crate::StackWriteError> {
         if !self.journal.matches(Some(tx)) {
@@ -1213,6 +1223,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
         at: BlockSide,
         resource: &crate::ItemResource,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64 {
         use crate::prelude::ItemsBackend;
@@ -1235,7 +1246,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
                 }
                 let ask = left.min(u32::MAX as u64) as u32;
                 let rest = self
-                    .container_insert(at, slot, resource, ask, tx)
+                    .container_insert(at, slot, resource, ask, hopper_ticked, tx)
                     .ok()
                     .flatten()
                     .map_or(0, |rest| rest.count());

@@ -1426,6 +1426,8 @@ pub fn register_iterated_registries(
     .map_err(|errors| errors.join("\n"))?;
     sunrise_sim::projectiles::bind_thrown_type_keys(mod_api::__private::resolved_entity_type_key)
         .map_err(|errors| errors.join("\n"))?;
+    sunrise_sim::projectiles::bind_arrow_type_keys(mod_api::__private::resolved_entity_type_key)
+        .map_err(|errors| errors.join("\n"))?;
     if let Some(ids) = builtin.get("minecraft:game_event") {
         mod_api::__private::resolve_game_events(ids.names.iter().map(String::as_str))
             .map_err(|errors| errors.join("\n"))?;
@@ -1468,6 +1470,9 @@ pub(in crate::game) fn register_block_entity_types(
                 .map(|kind| kind.id.clone())
         }),
     );
+    for kind in mods.iter().flat_map(|m| &m.content.block_entity_types) {
+        types.set_lockable(&kind.id, kind.lockable);
+    }
     let blocks = builtin.get("minecraft:block");
     let content_blocks: sunrise_core::fast_hash::FxHashSet<&str> = mods // LOOKUP
         .iter()
@@ -1485,6 +1490,16 @@ pub(in crate::game) fn register_block_entity_types(
     for block in mods.iter().flat_map(|m| &m.content.blocks) {
         if let Some(kind) = sunrise_sim::lan::chunks::block_entity_type(&block.template) {
             types.template(block.id.clone(), block.template.clone(), kind.to_owned());
+            if matches!(kind, "minecraft:sign" | "minecraft:hanging_sign")
+                && (block.sign_text_color.is_some() || block.sign_text_glow.is_some())
+            {
+                let color = block.sign_text_color.as_deref().unwrap_or("black");
+                let id = sunrise_mod_package::content::DYE_COLORS
+                    .iter()
+                    .position(|name| *name == color)
+                    .unwrap_or(15) as u8;
+                types.set_sign_text(block.id.clone(), id, block.sign_text_glow.unwrap_or(false));
+            }
         }
     }
     mod_api::__private::resolve_block_entity_types(types.names(), |id| types.key(id))
@@ -1711,14 +1726,21 @@ pub(in crate::game) fn register_entity_types(mods: &[sunrise_sim::mod_content::C
             .copied()
             .ne(types.iter().map(|t| (t.id.as_str(), t.template.as_str())));
     types.retain(|t| t.item.is_some());
+    let (arrows, thrown): (Vec<_>, Vec<_>) = types.into_iter().partition(|t| t.is_arrow());
     let set = projectiles::register_thrown_types(
-        types
+        thrown
             .iter()
             .filter_map(|t| Some((t.id.clone(), t.item.clone()?, t.damage))),
     );
     let thrown_changed =
-        !set && projectiles::declared_thrown_ids().ne(types.iter().map(|t| t.id.as_str()));
-    if templates_changed || thrown_changed {
+        !set && projectiles::declared_thrown_ids().ne(thrown.iter().map(|t| t.id.as_str()));
+    let set = projectiles::register_arrow_types(arrows.iter().filter_map(|t| {
+        let base_damage = t.base_damage.unwrap_or(projectiles::ARROW_BASE_DAMAGE);
+        Some((t.id.clone(), t.item.clone()?, base_damage))
+    }));
+    let arrows_changed =
+        !set && projectiles::declared_arrow_ids().ne(arrows.iter().map(|t| t.id.as_str()));
+    if templates_changed || thrown_changed || arrows_changed {
         log::warn!("Sunrise: the mods' entity types changed; restart the game to use them");
     }
 }
@@ -2071,7 +2093,9 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             .iter()
             .map(|path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
-                let package = match sunrise_mod_package::Package::read(path) {
+                // This game's line only: a package for another one is a row naming both lines,
+                // and none of its content is read.
+                let package = match sunrise_mod_package::Package::read_for_game(path) {
                     Ok(package) => package,
                     Err(e) => {
                         return Installed {

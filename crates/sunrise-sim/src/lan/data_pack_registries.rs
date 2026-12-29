@@ -272,6 +272,25 @@ impl PackRegistryDefinitions {
             )
     }
 
+    /// The sorted ids of every registry [`Self::entries`] holds whole, the game's own entries with the packs'.
+    pub fn whole_ids(&self) -> BTreeMap<&'static str, Vec<String>> {
+        let mut found = BTreeMap::<_, Vec<_>>::new(); // LOOKUP
+        // ORDER-FREE: each list is sorted below
+        for (registry, id, admitted) in self.entries() {
+            let whole = super::SYNCHRONIZED.contains(&registry)
+                || Self::includes_prepared_entries(registry);
+            if whole && admitted {
+                found.entry(registry).or_default().push(id);
+            }
+        }
+        // ORDER-FREE: each list is sorted by itself
+        for ids in found.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        found
+    }
+
     /// RegistryDataLoader's collected errors: try every winning definition,
     /// then refuse the entire load and report each failure by registry and id.
     pub(super) fn load(
@@ -640,6 +659,25 @@ impl PackRegistryDefinitions {
                         format!("unbound {what} in registry: {names:?}"),
                     );
                 }
+            }
+        }
+        // The registry freeze refuses a required instrument tag value it lacks, used or not.
+        if staged("minecraft:instrument") {
+            let held: BTreeSet<String> = definitions // LOOKUP
+                .entries
+                .get("minecraft:instrument")
+                .into_iter()
+                .flatten()
+                .filter(|(_, entry)| entry.is_some())
+                .map(|((namespace, path), _)| format!("{namespace}:{path}"))
+                .collect();
+            let (_, unbound) =
+                bind_writable_tags(&root, overlay, "instrument", |id| held.contains(id));
+            if !unbound.is_empty() {
+                errors.entry("minecraft:instrument").or_default().insert(
+                    "(unbound values)".into(),
+                    format!("unbound values in registry: {unbound:?}"),
+                );
             }
         }
         // WorldClock.CODEC holder binding and Timeline.validateRegistry, for kinds that need clocks.
@@ -1134,8 +1172,18 @@ pub(super) fn bind_dialog_tags(
     overlay: &PackOverlay<'_>,
     held: impl Fn(&str) -> bool,
 ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
+    bind_writable_tags(root, overlay, "dialog", held)
+}
+
+/// One registry's tags through that writable lookup, with the required values it doesn't hold.
+fn bind_writable_tags(
+    root: &Path,
+    overlay: &PackOverlay<'_>,
+    kind: &str,
+    held: impl Fn(&str) -> bool,
+) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
     let mut unbound = BTreeSet::new(); // LOOKUP
-    let bound = bind_registry_tags(root, overlay, "dialog", |id, required| {
+    let bound = bind_registry_tags(root, overlay, kind, |id, required| {
         if held(id) {
             Some(id.to_owned())
         } else {
@@ -2459,7 +2507,7 @@ mod tests {
                         panic!("{name}: expected item body")
                     };
                     // The exact stack reader the renderer uses. Status reads the same id.
-                    let stack = sunrise_items::item_nbt::item_from_nbt(item).unwrap();
+                    let stack = sunrise_items::item_nbt::item_from_nbt_as_written(item).unwrap();
                     let id = stack.item.as_ref().to_owned();
                     let count = stack.count;
                     assert_eq!(
@@ -3111,6 +3159,32 @@ mod tests {
                 "push_sound_impulse_threshold": 0.2, "push_sound_cooldown": 0.5
             }
         })
+    }
+
+    #[test]
+    fn an_unused_instrument_tags_missing_required_value_refuses_the_open() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
+        let open = |json: &[u8]| {
+            let files = [(
+                "tags/minecraft:instrument/unused".to_owned(),
+                vec![json.to_vec()],
+            )];
+            PackRegistryDefinitions::load(
+                root.path(),
+                &defaults,
+                &PackOverlay::new(&files),
+                &BTreeMap::new(),
+                &Default::default(),
+                |_| true,
+            )
+        };
+        let error = open(br#"{"values":["demo:missing"]}"#).err().unwrap();
+        assert!(error.contains("demo:missing"), "{error}");
+        open(br#"{"values":[{"id":"demo:missing","required":false}]}"#)
+            .map(drop)
+            .unwrap();
     }
 
     #[test]

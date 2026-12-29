@@ -498,6 +498,67 @@ fn copy_custom_data_runs_ordered_nbt_operations_over_every_source() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Each stack goes to the front of the bundle or joins its kind, and only what fits goes in.
+#[test]
+fn a_bundle_filled_by_loot_takes_its_stacks_one_by_one() {
+    let root = scratch("fill-bundle");
+    std::fs::create_dir_all(&root).unwrap();
+    let stacks = json!({"minecraft:max_stack_size":64});
+    let bundle = json!({"minecraft:max_stack_size":1,"minecraft:bundle_contents":[]});
+    std::fs::write(
+        root.join("items.json"),
+        json!({"minecraft:stick":stacks,"minecraft:dirt":stacks,"minecraft:shulker_box":{"minecraft:max_stack_size":1},"minecraft:bundle":bundle}).to_string(),
+    )
+    .unwrap();
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let fill = |inside: &[(&str, i32)]| {
+        let entries: Vec<_> = inside
+            .iter()
+            .map(|(item, count)| json!({"type":"minecraft:item","name":item,"modifier":{"type":"minecraft:set_count","count":count}}))
+            .collect();
+        let table = json!({"type":"minecraft:empty","pools":[{"rolls":1,"entries":[{
+            "type":"minecraft:item","name":"minecraft:bundle",
+            "modifier":{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":entries}
+        }]}]});
+        let mut random = LegacyRandom::new(1);
+        let facts = blank_facts();
+        let rolled = roll_inline(
+            &items,
+            &rows,
+            &StubReads::new(),
+            &facts,
+            &table,
+            &mut random,
+        );
+        let bundle = rolled.unwrap().remove(0);
+        let held = crate::bundle::contents_of(&items, &bundle).unwrap();
+        held.iter()
+            .map(|stack| (stack.item.to_string(), stack.count))
+            .collect::<Vec<_>>()
+    };
+    let (stick, dirt) = ("minecraft:stick", "minecraft:dirt");
+    let held = |inside: &[(&str, u32)]| {
+        let inside = inside.iter();
+        inside
+            .map(|(item, count)| ((*item).to_owned(), *count))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fill(&[(stick, 2), (dirt, 3), (stick, 4)]),
+        held(&[(stick, 6), (dirt, 3)])
+    );
+    assert_eq!(
+        fill(&[(stick, 60), (dirt, 60)]),
+        held(&[(dirt, 4), (stick, 60)])
+    );
+    assert_eq!(
+        fill(&[("minecraft:shulker_box", 1), (dirt, 1)]),
+        held(&[(dirt, 1)])
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn copy_custom_data_respects_removed_prototype_data() {
     let root = scratch("copy-removed");
@@ -550,6 +611,129 @@ fn copy_custom_data_respects_removed_prototype_data() {
         .unwrap();
         assert_eq!(output.len(), 1, "{name}");
         assert_eq!(custom_data(&output.remove(0)), expected, "{name}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn set_components_keeps_the_old_components_when_the_stack_cannot_be() {
+    let root = scratch("set-components-whole");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(
+        root.join("items.json"),
+        r#"{"minecraft:stick":{"minecraft:max_stack_size":64},
+            "minecraft:sword":{"minecraft:max_stack_size":1,"minecraft:max_damage":250,"minecraft:damage":0}}"#,
+    )
+    .unwrap();
+    let items = catalog(&root);
+    let sticks =
+        |size: i32| json!({"id":"minecraft:stick","components":{"minecraft:max_stack_size":size}});
+    let heavy: Vec<_> = [97, 89, 83, 79, 73, 71].map(sticks).to_vec();
+    let swords = json!({"id":"minecraft:sword","count":2});
+    let name = "minecraft:custom_name";
+    for (label, item, count, components, stays) in [
+        ("plain", "stick", 1, json!({}), true),
+        (
+            "stackable sword",
+            "sword",
+            1,
+            json!({"minecraft:max_stack_size":16}),
+            false,
+        ),
+        (
+            "lasting sword",
+            "sword",
+            1,
+            json!({"!minecraft:max_damage":{},"minecraft:max_stack_size":16}),
+            true,
+        ),
+        (
+            "wearing stick",
+            "stick",
+            1,
+            json!({"minecraft:max_damage":10}),
+            false,
+        ),
+        (
+            "wearing stick alone",
+            "stick",
+            1,
+            json!({"minecraft:max_damage":10,"minecraft:max_stack_size":1}),
+            true,
+        ),
+        (
+            "container",
+            "stick",
+            1,
+            json!({"minecraft:container":[{"slot":0,"item":swords}]}),
+            false,
+        ),
+        (
+            "bundle",
+            "stick",
+            1,
+            json!({"minecraft:bundle_contents":[swords]}),
+            false,
+        ),
+        (
+            "bundle weight",
+            "stick",
+            1,
+            json!({"minecraft:bundle_contents":heavy}),
+            false,
+        ),
+        (
+            "projectiles",
+            "stick",
+            1,
+            json!({"minecraft:charged_projectiles":[swords]}),
+            false,
+        ),
+        (
+            "count",
+            "stick",
+            17,
+            json!({"minecraft:max_stack_size":16}),
+            false,
+        ),
+        (
+            "count at the maximum",
+            "stick",
+            16,
+            json!({"minecraft:max_stack_size":16}),
+            true,
+        ),
+    ] {
+        let mut components = components;
+        components[name] = json!("new");
+        let table = json!({"type":"minecraft:empty","pools":[{"rolls":1,"entries":[{
+            "type":"minecraft:item","name":format!("minecraft:{item}"),
+            "modifier":{"type":"minecraft:sequence","functions":[
+                {"type":"minecraft:set_count","count":count},
+                {"type":"minecraft:set_components","components":{name:"old"}},
+                {"type":"minecraft:set_components","components":components}
+            ]}
+        }]}]});
+        let mut output = roll_inline(
+            &items,
+            &Rows::of_items(&items),
+            &StubReads::new(),
+            &blank_facts(),
+            &table,
+            &mut LegacyRandom::new(1),
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1, "{label}");
+        let stack = output.remove(0);
+        assert_eq!(stack.count, count, "{label}");
+        let expected = if stays { "new" } else { "old" };
+        let shown = stack.component(items.get(&stack.item), name);
+        assert_eq!(shown, Some(&Tag::String(expected.into())), "{label}");
+        let info = items.get(&stack.item);
+        if !stays {
+            let own = info.unwrap().max_stack as i64;
+            assert_eq!(stack.effective_max_stack_size(info), Some(own), "{label}");
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -720,5 +904,99 @@ fn set_custom_data_merges_effective_prototypes_and_respects_removal() {
         assert_eq!(output.len(), 1, "{name}");
         assert_eq!(custom_data(&output.remove(0)), expected, "{name}");
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn filtered_item_filters_read_prototype_components_under_the_patch() {
+    let root = scratch("filter-prototype");
+    let folder = root.join("data/test/loot_table");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        root.join("items.json"),
+        r#"{"minecraft:ender_pearl":{"minecraft:max_stack_size":16},
+            "minecraft:chest":{"minecraft:max_stack_size":64,"minecraft:container":[]},
+            "minecraft:iron_sword":{"minecraft:damage":0,"minecraft:max_damage":250}}"#,
+    )
+    .unwrap();
+    let size = |n: i32| json!({"components":{"minecraft:max_stack_size":n}});
+    let bin = json!({"predicates":{"minecraft:container":{}}});
+    let patch = |id: &str, value: serde_json::Value| Some(json!({id: value}));
+    let grown = patch("minecraft:max_stack_size", json!(17));
+    let bare = patch("!minecraft:max_stack_size", json!({}));
+    // A stored stack is its own patch over its prototype.
+    let holds = |id: &str, value: i32| json!({"predicates":{"minecraft:container":{"items":{"contains":[{"components":{id:value}}]}}}});
+    let sword = patch(
+        "minecraft:container",
+        json!([{"slot":0,"item":{"id":"minecraft:iron_sword","count":1,
+            "components":{"minecraft:damage":7}}}]),
+    );
+    let cases = [
+        (
+            "nested",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 7),
+            true,
+        ),
+        (
+            "nested_reset",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 0),
+            false,
+        ),
+        (
+            "nested_default",
+            "minecraft:chest",
+            sword,
+            holds("minecraft:max_damage", 250),
+            true,
+        ),
+        ("default", "minecraft:ender_pearl", None, size(16), true),
+        ("wrong", "minecraft:ender_pearl", None, size(17), false),
+        (
+            "override",
+            "minecraft:ender_pearl",
+            grown.clone(),
+            size(17),
+            true,
+        ),
+        ("replaced", "minecraft:ender_pearl", grown, size(16), false),
+        ("removed", "minecraft:ender_pearl", bare, size(16), false),
+        ("container", "minecraft:chest", None, bin, true),
+    ];
+    for (name, item, components, filter, _) in &cases {
+        let mut functions = Vec::new();
+        if let Some(components) = components {
+            functions.push(json!({"type":"minecraft:set_components","components":components}));
+        }
+        functions.push(json!({"type":"minecraft:filtered","item_filter":filter,
+            "on_pass":{"type":"minecraft:set_count","count":3}}));
+        let table = json!({"pools":[{"rolls":1,"entries":[{
+            "type":"minecraft:item","name":item,
+            "modifier":{"type":"minecraft:sequence","functions":functions}
+        }]}]});
+        std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
+    }
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let mut failed = Vec::new();
+    for (name, .., pass) in &cases {
+        let mut random = LegacyRandom::new(45);
+        let output = roll_named(
+            &items,
+            &rows,
+            &StubReads::new(),
+            &blank_facts(),
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        if (output[0].count == 3) != *pass {
+            failed.push(*name);
+        }
+    }
+    assert!(failed.is_empty(), "filter mismatches: {failed:?}");
     std::fs::remove_dir_all(root).unwrap();
 }

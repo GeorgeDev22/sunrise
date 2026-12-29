@@ -572,7 +572,11 @@ impl<'a> Plan<'a> {
                         .copied()
                         .unwrap_or(SkylightRule::Shape),
                     custom_dampening: custom_dampening.contains(&decl.template),
-                    force_solid: force_solid.get(&decl.template).copied(),
+                    force_solid: match decl.properties.force_solid {
+                        Some(ForceSolid::On) => Some(true),
+                        Some(ForceSolid::Off) => Some(false),
+                        None => force_solid.get(&decl.template).copied(),
+                    },
                     template_emission: Vec::new(),
                     context_shapes,
                     state_light,
@@ -720,6 +724,14 @@ impl<'a> Plan<'a> {
                 });
             }
         }
+        // Java's item registry order (`mods` is in load order): creative rows follow it, ids don't.
+        let item_registration_order = mods
+            .iter()
+            .flat_map(|m| {
+                let blocks = m.content.blocks.iter().filter(|b| b.item).map(|b| &b.id);
+                blocks.chain(m.content.items.iter().map(|i| &i.id)).cloned()
+            })
+            .collect();
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
@@ -730,6 +742,7 @@ impl<'a> Plan<'a> {
         Ok(Plan {
             blocks,
             items,
+            item_registration_order,
             vanilla_items,
             effects,
             fluids: fluids(mods),
@@ -882,6 +895,27 @@ impl<'a> Plan<'a> {
                         .into(),
                     );
                 }
+                if name == "mob-data.json"
+                    && let Some(force) = b.decl.properties.force_solid
+                {
+                    let J::Arr(columns) = &mut row else {
+                        return Err(format!("{name}: missing state row {id}").into());
+                    };
+                    let flags = columns
+                        .get_mut(1)
+                        .ok_or("mob-data.json: missing state flags")?;
+                    let mask = flags.as_u32().ok_or("mob-data.json: invalid state flags")?;
+                    // Mirror `force_solid` into mob-data flags bit 9 (`SOLID`).
+                    *flags = J::Num(
+                        ((mask & !u32::from(SOLID))
+                            | if force == ForceSolid::On {
+                                u32::from(SOLID)
+                            } else {
+                                0
+                            })
+                        .into(),
+                    );
+                }
                 if name == "gameplay-facts.json" {
                     row.set("id", J::Num(next.into()));
                     if let Some(item) = b.item_row() {
@@ -930,7 +964,9 @@ impl<'a> Plan<'a> {
                         // when its full-cube template bypasses shape checks. Keep
                         // the template's participation for special full shapes.
                         let shape_occlusion = can_occlude
-                            && (!full || matches!(row.get("shape_occlusion"), Some(J::Bool(true))));
+                            && b.decl.properties.shape_for_light.unwrap_or_else(|| {
+                                !full || matches!(row.get("shape_occlusion"), Some(J::Bool(true)))
+                            });
                         row.set("shape_occlusion", J::Bool(shape_occlusion));
                         row.set("solid_render", J::Bool(solid));
                         row.set("skylight_down", J::Bool(down));
@@ -983,8 +1019,14 @@ impl<'a> Plan<'a> {
                 J::Arr(vec![J::f64(horizontal as f64), J::f64(vertical as f64)]),
             );
         }
-        if b.shapes.is_some() || p.offset == Some(sunrise_mod_package::content::OffsetType::None) {
-            row.set("outline_offset", J::Bool(offset.is_some()));
+        let outline_follows = match p.outline_offset {
+            Some(follows) => Some(follows && offset.is_some()),
+            None => (b.shapes.is_some()
+                || p.offset == Some(sunrise_mod_package::content::OffsetType::None))
+            .then_some(offset.is_some()),
+        };
+        if let Some(follows) = outline_follows {
+            row.set("outline_offset", J::Bool(follows));
         }
         if let Some(value) = p.ignited_by_lava {
             row.set("ignited_by_lava", J::Bool(value));
@@ -994,6 +1036,10 @@ impl<'a> Plan<'a> {
         }
         if let Some(ticks) = &p.random_ticks {
             row.set("random_ticks", J::Bool(ticks.applies(combo)));
+        } else if let Some(stage) = p.weathering_stage {
+            // `WeatheringCopperFullBlock.isRandomlyTicking`: stages with a next oxidation
+            // step tick randomly; `Oxidized` does not unless `random_ticks` says so.
+            row.set("random_ticks", J::Bool(stage != WeatheringAge::Oxidized));
         }
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
@@ -1029,6 +1075,11 @@ impl<'a> Plan<'a> {
             }
             row.set("can_occlude", J::Bool(false));
             row.set("solid_render", J::Bool(false));
+        }
+        // `useShapeForLightOcclusion` only counts for a state that can occlude (`LightEngine.isEmptyShape`).
+        if let Some(use_shape) = p.shape_for_light {
+            let can_occlude = matches!(row.get("can_occlude"), Some(J::Bool(true)));
+            row.set("shape_occlusion", J::Bool(can_occlude && use_shape));
         }
         if let Some(v) = p.hardness {
             row.set("hardness", J::f64(v as f64));
@@ -1154,7 +1205,8 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Rewrites state solid (bit 0) and conductor (bit 2) flags from declared shapes and `redstone_conductor`.
+    /// Rewrites state solid (bit 0) and conductor (bit 2) flags from declared shapes, `force_solid`
+    /// and `redstone_conductor`.
     fn declared_solid(&self, doc: &mut J) -> Result<()> {
         let Some(J::Arr(rows)) = doc.at("states") else {
             return Ok(());
@@ -1162,7 +1214,8 @@ impl<'a> Plan<'a> {
         for b in &self.blocks {
             let shapes = b.collision_shapes.as_ref().or(b.shapes.as_ref());
             let declared = b.decl.properties.redstone_conductor;
-            if shapes.is_none() && declared.is_none() {
+            let forced = b.decl.properties.force_solid.is_some();
+            if shapes.is_none() && declared.is_none() && !forced {
                 continue;
             }
             for offset in 0..b.order.len() {
@@ -1176,6 +1229,8 @@ impl<'a> Plan<'a> {
                 let mut value = flags.as_i64().unwrap_or(0);
                 if let Some(shape) = shape {
                     value = with_solid_bit(value, b.force_solid, shape);
+                } else if forced && let Some(solid) = b.force_solid {
+                    value = (value & !1) | i64::from(solid);
                 }
                 *flags = with_conductor_bit(value, declared, shape)?.into();
             }
@@ -1244,6 +1299,24 @@ impl<'a> Plan<'a> {
                             if let Some(fields) = v.at("fields") {
                                 fields.set("declaredWaterlogged", J::Bool(true));
                             }
+                        }
+                        if let Some(stage) = b.decl.properties.weathering_stage {
+                            let mut interfaces = match v.get("interfaces") {
+                                Some(J::Arr(list)) => list.clone(),
+                                _ => Vec::new(),
+                            };
+                            if !interfaces.iter().any(
+                                |item| matches!(item, J::Str(name) if name == "WeatheringCopper"),
+                            ) {
+                                interfaces.push(J::Str("WeatheringCopper".into()));
+                            }
+                            v.set("interfaces", J::Arr(interfaces));
+                            let mut fields = v
+                                .get("fields")
+                                .cloned()
+                                .unwrap_or(J::Obj(Default::default()));
+                            fields.set("weatherState", J::Str(stage.java_name().into()));
+                            v.set("fields", fields);
                         }
                         // `SignBlock.getWoodType`: the wood's name is what
                         // the editor reads of it.
@@ -1333,6 +1406,9 @@ impl<'a> Plan<'a> {
                     }
                 }
                 self.items(doc.at("items").ok_or("no items")?, false)?;
+                let order = self.item_registration_order.iter();
+                let order = J::Arr(order.map(|id| J::Str(id.clone())).collect());
+                doc.set("item_registration_order", order);
                 for odds in ["fire/burnOdds", "fire/igniteOdds"] {
                     if let Some(map) = doc.at(odds) {
                         self.names(map, false);
@@ -1683,6 +1759,7 @@ impl<'a> Plan<'a> {
                     .context_shapes
                     .keys()
                     .any(|key| key.starts_with("outline_"))
+                    && block.decl.properties.outline_offset != Some(false)
                 {
                     channels |= 4;
                 }
@@ -1719,7 +1796,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Append mod creative tabs and leave mod search `lines` empty for runtime language resolution.
+    /// Append the mod creative tabs; as in Java, Search holds only what the tabs hold.
     fn creative_tabs(&self, doc: &mut J) -> Result<()> {
         let Some(J::Arr(tabs)) = doc.at("tabs") else {
             return Err("no tabs".into());
@@ -1727,9 +1804,6 @@ impl<'a> Plan<'a> {
         let stack = |id: &str| J::Str(format!("{{count:1,id:\"{id}\"}}"));
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
-        let search = tabs
-            .iter()
-            .position(|t| matches!(t.get("type"), Some(J::Str(k)) if k == "SEARCH"));
         let known = |id: &str| new.contains(&id) || self.vanilla_items.contains(id);
         for (i, tab) in self.tabs.iter().enumerate() {
             let slot = i % 10;
@@ -1761,17 +1835,6 @@ impl<'a> Plan<'a> {
                 ),
             );
             tabs.push(row);
-        }
-        if let Some(search) = search
-            && let Some(J::Arr(metadata)) = tabs[search].get_mut("search_metadata")
-        {
-            metadata.extend(new.into_iter().map(|id| {
-                J::Obj(vec![
-                    ("stack".into(), stack(id)),
-                    ("lines".into(), J::Arr(Vec::new())),
-                    ("ungrouped".into(), J::Bool(true)),
-                ])
-            }));
         }
         Ok(())
     }
@@ -1828,6 +1891,11 @@ impl<'a> Plan<'a> {
                             if let Some(replaceable) = b.decl.properties.replaceable {
                                 // `BlockPropertiesRegistry` reads replaceable from bit 2.
                                 *flags = (*flags & !4) | (i8::from(replaceable) << 2);
+                            }
+                            if let Some(force) = b.decl.properties.force_solid {
+                                // Bit 0 is `forceSolidOn`, bit 1 `forceSolidOff`.
+                                *flags =
+                                    (*flags & !3) | if force == ForceSolid::On { 1 } else { 2 };
                             }
                         }
                         if let (Some(f), Some(slot)) =

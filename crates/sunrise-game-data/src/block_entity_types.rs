@@ -22,6 +22,8 @@ pub struct RegisteredBlockEntityType {
     /// The typed binding for each side, present only when a Part ticks on that side.
     pub server_ticker: Option<BlockEntityTypeKey>,
     pub client_ticker: Option<BlockEntityTypeKey>,
+    /// Whether its block entities keep the container `lock`.
+    pub lockable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +35,9 @@ pub struct BlockEntityTypes {
     native: BTreeSet<String>, // LOOKUP
     /// Each registered name's numeric wire ID and tick subscription.
     registered: FxHashMap<Arc<str>, RegisteredBlockEntityType>, // LOOKUP
+    /// Declared default `(color, glowing)` text for content sign blocks that opt in via
+    /// `sign_text_color` or `sign_text_glow`.
+    sign_defaults: BTreeMap<String, (u8, bool)>, // LOOKUP
 }
 
 impl BlockEntityTypes {
@@ -54,6 +59,7 @@ impl BlockEntityTypes {
                         numeric_id,
                         server_ticker: None,
                         client_ticker: None,
+                        lockable: true,
                     },
                 )
             })
@@ -78,6 +84,7 @@ impl BlockEntityTypes {
             keys,
             native: native.into_iter().collect(), // ORDER-FREE: sorted keys
             registered,
+            sign_defaults: BTreeMap::new(),
         }
     }
 
@@ -89,6 +96,13 @@ impl BlockEntityTypes {
         // ORDER-FREE: each entry bound from its own id
         for (id, kind) in &mut self.registered {
             (kind.server_ticker, kind.client_ticker) = bind(id);
+        }
+    }
+
+    /// Set whether block entities of the registered type `id` keep the container `lock`.
+    pub fn set_lockable(&mut self, id: &str, lockable: bool) {
+        if let Some(kind) = self.registered.get_mut(id) {
+            kind.lockable = lockable;
         }
     }
 
@@ -213,6 +227,16 @@ impl BlockEntityTypes {
     pub fn declares(&self, id: &str) -> bool {
         self.native.contains(id)
     }
+
+    /// Record declared default sign text `(color, glowing)` for a content sign block.
+    pub fn set_sign_text(&mut self, block: String, color: u8, glowing: bool) {
+        self.sign_defaults.insert(block, (color, glowing));
+    }
+
+    /// Declared default sign text `(color, glowing)` for a content sign block, if any.
+    pub fn sign_text(&self, block: &str) -> Option<(u8, bool)> {
+        self.sign_defaults.get(block).copied()
+    }
 }
 
 static TYPES: OnceLock<BlockEntityTypes> = OnceLock::new();
@@ -242,6 +266,11 @@ pub fn factory_block(block: &str) -> &str {
     current()
         .and_then(|types| types.template_for(block))
         .unwrap_or(block)
+}
+
+/// Declared default sign text `(color, glowing)` for a content sign block, if any.
+pub fn sign_text(block: &str) -> Option<(u8, bool)> {
+    current()?.sign_text(block)
 }
 
 pub fn current() -> Option<&'static BlockEntityTypes> {
@@ -357,7 +386,7 @@ mod tests {
 
     #[test]
     fn declaration_lookup_keeps_vanilla_types_and_block_ids_out() {
-        let types = BlockEntityTypes::new(
+        let mut types = BlockEntityTypes::new(
             [
                 ("test:press".into(), "test:machine".into()),
                 ("test:mill".into(), "test:machine".into()),
@@ -380,6 +409,15 @@ mod tests {
         assert_eq!(types.numeric_id("test:empty"), Some(3));
         assert_eq!(types.numeric_id("test:press"), None);
         assert_eq!(types.numeric_id(""), None);
+        assert!(
+            ["minecraft:chest", "test:machine", "test:single"]
+                .iter()
+                .all(|id| types.registered(id).unwrap().lockable)
+        );
+        types.set_lockable("test:single", false);
+        types.set_lockable("test:press", false);
+        assert!(types.registered("test:machine").unwrap().lockable);
+        assert!(!types.registered("test:single").unwrap().lockable);
         for (id, declared) in [
             ("test:machine", true),
             ("test:single", true),

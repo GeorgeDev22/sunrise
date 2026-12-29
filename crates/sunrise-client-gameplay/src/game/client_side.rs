@@ -494,6 +494,7 @@ mod world_text_frame_tests;
 pub use crate::game::native_hooks as native_hooks_client;
 #[path = "modding/native_hotbar_slot.rs"]
 pub mod native_hotbar_slot;
+
 #[cfg(feature = "client")]
 #[path = "modding/native_instance_groups.rs"]
 pub(in crate::game) mod native_instance_groups;
@@ -582,6 +583,9 @@ pub(in crate::game) mod native_terrain_model;
 #[cfg(feature = "client")]
 #[path = "modding/native_text_meshes.rs"]
 pub(in crate::game) mod native_text_meshes;
+#[cfg(feature = "client")]
+#[path = "modding/native_use_prediction.rs"]
+pub(in crate::game) mod native_use_prediction;
 #[cfg(feature = "client")]
 #[path = "modding/native_viewed_levels.rs"]
 pub(in crate::game) mod native_viewed_levels;
@@ -741,6 +745,13 @@ pub(in crate::game) mod shader_pack_display_tests;
 #[cfg(test)]
 #[path = "interface/shader_pack_hdr_tests.rs"]
 pub(in crate::game) mod shader_pack_hdr_tests;
+#[cfg(feature = "client")]
+#[path = "interface/shader_pack_load.rs"]
+pub(in crate::game) mod shader_pack_load;
+#[cfg(feature = "client")]
+#[cfg(test)]
+#[path = "interface/shader_pack_load_tests.rs"]
+mod shader_pack_load_tests;
 #[cfg(feature = "client")]
 #[cfg(test)]
 #[path = "interface/shader_pack_switch_tests.rs"]
@@ -1834,7 +1845,7 @@ pub struct ClientState {
     /// The item panel beside container screens (`game/modding/native_panel.rs`).
     pub panel: native_panel::Panel,
     /// Sunrise's own shader pack, while one is picked (`game/modding/native_shaders.rs`).
-    pub(in crate::game::client_side) native_shaders: native_shaders::NativeShaders,
+    pub(in crate::game) native_shaders: native_shaders::NativeShaders,
     /// Native client mods' key mappings (game/modding/native_key_mappings.rs).
     pub mod_keys: sunrise_client::keymapping::ModKeys,
     /// The mod whose own screen is open (`Screen::Mod`).

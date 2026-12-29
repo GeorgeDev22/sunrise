@@ -29,6 +29,7 @@ pub use sunrise_level::particle_options::{
     Burst, ParticleOptions, around_self, entity_event_burst, item_use_particles,
 };
 pub use sunrise_level::potent_sulfur_level::SulfurLevel;
+use sunrise_level::random_source::unique_seed;
 use sunrise_world::block_collision::BlockCollisionRegistry;
 
 pub use sunrise_game_data::particle_type::ParticleType;
@@ -950,6 +951,17 @@ impl PendingParticle {
     }
 }
 
+/// A sound that follows the local player (`ClientLevel.playPlayerSound`), with its drawn seed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerSound {
+    pub event: &'static str,
+    /// `SoundSource` index.
+    pub source: usize,
+    pub volume: f32,
+    pub pitch: f32,
+    pub seed: i64,
+}
+
 thread_local! {
     static REQUESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1036,6 +1048,8 @@ pub struct ParticleEngine {
     /// Local sounds requested by particles (dripstone drips, firework bursts):
     /// (event, position, volume, pitch, distanceDelay, `SoundSource` index or the event's own).
     pub sounds: Vec<(&'static str, [f64; 3], f32, f32, bool, Option<usize>)>,
+    /// `ClientLevel.playPlayerSound` requests: the game binds each to its local player.
+    pub player_sounds: Vec<PlayerSound>,
     /// How many of each type were made, for `sunrise-ctl status`.
     made: std::collections::BTreeMap<&'static str, u64>,
     /// The item particles' sprites (`BreakingItemParticle`'s slime ball, snowball
@@ -1162,11 +1176,12 @@ impl ParticleEngine {
             groups: groups::Group::all(factories),
             pending: Vec::new(),
             spawned_in_tick: None,
-            random: LegacyRandom::new(0x7061_7274),
-            level_random: std::cell::RefCell::new(LegacyRandom::new(0x6c65_7665)),
-            spell_random: LegacyRandom::new(0x7370_656c),
+            // Vanilla makes each of these with an unseeded `RandomSource.create()`.
+            random: LegacyRandom::new(unique_seed()),
+            level_random: std::cell::RefCell::new(LegacyRandom::new(unique_seed())),
+            spell_random: LegacyRandom::new(unique_seed()),
             scope_eye: None,
-            seeds: LegacyRandom::new(0x7365_6564),
+            seeds: LegacyRandom::new(unique_seed()),
             requested: None,
             created_requests: None,
             names: Vec::new(),
@@ -1195,6 +1210,7 @@ impl ParticleEngine {
             camera: [0.0; 3],
             particle_level: 0,
             sounds: Vec::new(),
+            player_sounds: Vec::new(),
             made: Default::default(),
             item_sprites: HashMap::new(),
         }
@@ -1570,6 +1586,23 @@ impl ParticleEngine {
     /// Draw `ClientLevel.random.nextLong()` from a shared borrow (e.g. `ClientHost::play_local_sound`).
     pub fn next_level_random_long(&self) -> i64 {
         self.level_random.borrow_mut().next_long()
+    }
+    /// `ClientLevel.playPlayerSound`: the seed is `ClientLevel.random`'s next long.
+    pub fn play_player_sound(
+        &mut self,
+        event: &'static str,
+        source: usize,
+        volume: f32,
+        pitch: f32,
+    ) {
+        let seed = self.level_random.get_mut().next_long();
+        self.player_sounds.push(PlayerSound {
+            event,
+            source,
+            volume,
+            pitch,
+            seed,
+        });
     }
     /// `ClientLevel.addParticle`: dropped beyond 32 blocks of the camera unless
     /// the type overrides the limiter, and thinned by the Particles option.
@@ -5228,6 +5261,69 @@ mod tests {
             player: None,
             cached_chunk: std::cell::Cell::new(None),
         });
+    }
+
+    fn empty_engine() -> ParticleEngine {
+        ParticleEngine::new(
+            &ResourceSource::indexed(Default::default()),
+            &HashMap::new(),
+            &HashSet::new(),
+        )
+    }
+
+    /// The states of the own randoms of three new smoke particles.
+    fn particle_random_states(engine: &mut ParticleEngine) -> Vec<u64> {
+        for _ in 0..3 {
+            engine.add(
+                &ParticleOptions::simple(ParticleType::Smoke),
+                [0.0; 3],
+                [0.0; 3],
+            );
+        }
+        let states: Vec<_> = engine
+            .pending
+            .drain(..)
+            .map(|p| p.ordinary().expect("a smoke particle").random.state())
+            .collect();
+        assert_eq!(states.len(), 3);
+        states
+    }
+
+    /// `RandomSource.create()` seeds every generator apart, in one engine and between engines.
+    #[test]
+    fn new_engines_do_not_repeat_each_others_randoms() {
+        let (mut first, mut second) = (empty_engine(), empty_engine());
+        let draws: HashSet<i64> = [&mut first, &mut second]
+            .into_iter()
+            .flat_map(|engine| engine.next_randoms())
+            .collect();
+        assert_eq!(draws.len(), 6, "{draws:?}");
+        assert_ne!(
+            particle_random_states(&mut first),
+            particle_random_states(&mut second)
+        );
+    }
+
+    /// The explicit seeds replace the unseeded generators: the draws are `java.util.Random`'s.
+    #[test]
+    fn seeded_engines_repeat_exact_sequences() {
+        let (mut first, mut second) = (empty_engine(), empty_engine());
+        for engine in [&mut first, &mut second] {
+            engine.seed_randoms(0, 1, 42);
+            assert_eq!(
+                engine.next_randoms(),
+                [
+                    -4_962_768_465_676_381_896,
+                    -4_964_420_948_893_066_024,
+                    -5_025_562_857_975_149_833,
+                ]
+            );
+            engine.seed_particle_randoms(719);
+        }
+        let states = particle_random_states(&mut first);
+        assert_eq!(states, particle_random_states(&mut second));
+        first.seed_particle_randoms(719);
+        assert_eq!(states, particle_random_states(&mut first), "seeded again");
     }
 
     /// An entity effect takes its colour and alpha from the option, and its spell behaviour

@@ -1333,12 +1333,13 @@ impl ChunkState {
         self.touch_protos();
         for ([bx, by, bz], state) in writes.blocks {
             let previous = world.block(bx, by, bz).0;
+            let watched = world.capture_watched_write((bx, by, bz), previous, state, true);
             if world
                 .set(bx, by, bz, sunrise_world::registry::BlockStateId(state))
                 .is_ok()
                 && previous != state
             {
-                world.watched_writes.push(((bx, by, bz), previous, state));
+                world.watched_writes.push(watched);
             }
         }
         for (i, proto) in region.into_iter().enumerate() {
@@ -1362,8 +1363,9 @@ impl ChunkState {
             crate::spans::raw_flight_guard("load_block_entities")
         };
         let mut inserted = 0;
-        for (pos, entity) in writes.block_entities {
+        for (pos, mut entity) in writes.block_entities {
             if world.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4)) {
+                entity.settle_stacks(&world.item_catalog);
                 world.block_entities.insert(pos, entity);
                 inserted += usize::from(load.is_some());
             }

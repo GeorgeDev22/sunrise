@@ -53,6 +53,36 @@ pub struct RegisteredBlockEntityTransform {
     pub step: Arc<dyn crate::BlockEntityTransform>,
 }
 
+/// One retained menu title callback, with its owner and session-wide panic state.
+// no wire: native callback and process-local enablement.
+// hidden: the engine reads the installed callback, while mods declare it on the type builder.
+#[doc(hidden)]
+#[non_exhaustive]
+pub struct RegisteredBlockEntityMenuTitle {
+    /// The mod that registered this callback and its quarantine state.
+    pub owner: crate::callback_owner::CallbackOwner,
+    /// The callback that names the menu.
+    pub title: Arc<dyn crate::BlockEntityMenuTitle>,
+}
+
+impl RegisteredBlockEntityMenuTitle {
+    // hidden: constructed by sunrise-mod-api during mod registration.
+    #[doc(hidden)]
+    pub fn new(
+        owner: crate::callback_owner::CallbackOwner,
+        title: Arc<dyn crate::BlockEntityMenuTitle>,
+    ) -> Self {
+        Self { owner, title }
+    }
+}
+
+// hidden: the engine reads the installed callback, while mods declare it on the type builder.
+/// Return the menu title callback registered for a block entity type ID.
+#[doc(hidden)]
+pub fn block_entity_menu_title(id: &str) -> Option<&'static RegisteredBlockEntityMenuTitle> {
+    installed()?.block_entity_menu_titles.get(id)
+}
+
 /// The state-only selection supplied by the owning type builder.
 // no wire: native registration callback.
 // hidden: mods give the selector through the type builder; the engine stores this form.
@@ -83,6 +113,56 @@ pub fn block_entity_transforms() -> std::collections::HashMap<String, Registered
     installed().map_or_else(Default::default, |table| {
         table.block_entity_transforms.clone()
     })
+}
+
+/// Implicit block entity NBT-to-component mappings registered for `id`.
+pub fn block_entity_implicit_components(id: &str) -> &'static [(String, String)] {
+    installed()
+        .and_then(|table| table.block_entity_implicit_components.get(id))
+        .map_or(&[], Vec::as_slice)
+}
+
+#[derive(Clone, Default)]
+/// Callbacks and component keys installed for one block entity type.
+#[non_exhaustive]
+pub struct BlockEntityImplicitHooks {
+    /// Converts selected item components into block entity data during placement.
+    pub apply: Option<Arc<dyn crate::ApplyImplicitComponents>>,
+    /// Converts block entity data into item components during collection.
+    pub collect: Option<Arc<dyn crate::CollectImplicitComponents>>,
+    /// Extra top-level NBT keys stripped from the saved tag on Ctrl+pick.
+    pub remove_keys: Vec<String>,
+}
+
+/// Implicit component hooks paired with the mod that registered them.
+#[non_exhaustive]
+pub struct RegisteredBlockEntityImplicitHooks {
+    /// Owner that contains apply callback panics and reports its failures, independently of collect.
+    pub apply_owner: crate::callback_owner::CallbackOwner,
+    /// Owner that contains collect callback panics and reports its failures, independently of apply.
+    pub collect_owner: crate::callback_owner::CallbackOwner,
+    /// Installed apply, collect, and removal configuration.
+    pub hooks: BlockEntityImplicitHooks,
+}
+
+impl RegisteredBlockEntityImplicitHooks {
+    /// Bind each callback independently so a panic only disables the failing callback.
+    pub fn new(mod_id: &'static str, hooks: BlockEntityImplicitHooks) -> Self {
+        Self {
+            apply_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            collect_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            hooks,
+        }
+    }
+}
+
+// hidden: the engine reads installed hooks, while mods declare them on the type builder.
+/// Return the implicit component hooks registered for a block entity type ID.
+#[doc(hidden)]
+pub fn block_entity_implicit_hooks(
+    id: &str,
+) -> Option<&'static RegisteredBlockEntityImplicitHooks> {
+    installed()?.block_entity_implicit_hooks.get(id)
 }
 
 /// Owned declarations of the block entity types mods registered.
@@ -290,6 +370,10 @@ impl dyn Registrar + '_ {
             transform: None,
             ticker: None,
             blocks: Vec::new(),
+            implicit_components: Vec::new(),
+            implicit_hooks: Default::default(),
+            menu_title: None,
+            lockable: true,
         }
     }
     /// Attach a Part to a registered native type, including one another mod declares later.
@@ -401,6 +485,24 @@ pub trait BlockEntitiesRegistrar {
         key: crate::BlockEntityTypeKey,
         step: Arc<dyn crate::BlockEntityTransform>,
     );
+    /// Set the implicit NBT-to-component mappings of a type declared by this mod.
+    fn set_block_entity_implicit_components(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        parts: Vec<(String, String)>,
+    );
+    /// Set implicit component callbacks for a type declared by this mod.
+    fn set_block_entity_implicit_hooks(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        hooks: BlockEntityImplicitHooks,
+    );
+    /// Set the menu title callback of a type declared by this mod.
+    fn set_block_entity_menu_title(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        title: Arc<dyn crate::BlockEntityMenuTitle>,
+    );
     // hidden: the type builder calls it; mods select tickers on the builder.
     #[doc(hidden)]
     fn set_block_entity_ticker_selector(
@@ -408,6 +510,9 @@ pub trait BlockEntitiesRegistrar {
         kind: crate::BlockEntityTypeKey,
         select: Arc<BlockEntityTickerSelector>,
     );
+    // hidden: the type builder calls it; mods choose this on the builder.
+    #[doc(hidden)]
+    fn set_block_entity_lockable(&mut self, key: crate::BlockEntityTypeKey, lockable: bool);
 
     /// Request a type by registry ID. A missing type in the complete registry refuses load.
     fn block_entity_type_key(&mut self, id: &str) -> crate::BlockEntityTypeKey;

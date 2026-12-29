@@ -6,7 +6,7 @@
 use super::args::{
     ItemInput, Registries, is_id_char, parse_identifier, read_identifier, suggest_resources,
 };
-use super::codec::{either, is_number, not_map, snbt};
+use super::codec::{not_map, snbt};
 use super::packrat::{Grammar, Reason, State, Sugg, Term, Value, alt, ch, opt, seq};
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder};
 use std::rc::Rc;
@@ -271,6 +271,13 @@ pub fn decoded_component_value(id: &str, value: &Tag, reg: &Registries) -> Resul
 pub fn decode_component(id: &str, t: &Tag, reg: &Registries) -> Result<(), String> {
     if matches!(id, "minecraft:custom_name" | "minecraft:item_name") {
         return super::component::decode(t);
+    }
+    let listed = matches!(
+        id,
+        "minecraft:container" | "minecraft:bundle_contents" | "minecraft:charged_projectiles"
+    );
+    if listed && !super::item_tests::is_list(t) {
+        return Err(super::codec::not_list(t));
     }
     sunrise_world::item_defaults::validate_component_tag(id, t)?;
     if let Some(registry) = sunrise_items::properties::pet_variants::registry(id) {
@@ -648,27 +655,6 @@ fn enchantment_map(t: &Tag, reg: &Registries) -> Result<(), String> {
             errors.join("; "),
             snbt(&Tag::Compound(missed))
         ))
-    }
-}
-
-/// MinMaxBounds.Ints.CODEC.
-fn int_bounds(t: &Tag) -> Result<(), String> {
-    match t {
-        Tag::Compound(_) => Ok(()),
-        _ if is_number(t) => Ok(()),
-        _ => Err(either(not_map(t), "Not a number".into())),
-    }
-}
-/// DataComponentPredicate type codecs.
-pub fn decode_predicate(id: &str, t: &Tag) -> Result<(), String> {
-    sunrise_world::item_defaults::validate_partial_predicate_tag(id, t)?;
-    match id {
-        "minecraft:count" => int_bounds(t),
-        "minecraft:damage" => match t {
-            Tag::Compound(_) => Ok(()),
-            _ => Err(not_map(t)),
-        },
-        _ => Ok(()),
     }
 }
 
@@ -1096,11 +1082,17 @@ fn predicate_grammar() -> Grammar<IV> {
             };
             let reader = s.reader();
             let result = if let Some(IV::Pred(p)) = s.scope.get("predicate_type") {
-                decode_predicate(&p, value.as_ref().unwrap_or(&Tag::End)).map_err(|m| {
-                    CommandError::tr_at("arguments.item.predicate.malformed", &[&p, &m], &reader)
+                let id = p.strip_prefix("exists:").unwrap_or(&p);
+                let value = value.as_ref().unwrap_or(&Tag::End);
+                super::item_tests::decode(id, value, reg(s)).map_err(|m| {
+                    CommandError::tr_at("arguments.item.predicate.malformed", &[&id, &m], &reader)
                 })
             } else if let (Some(IV::Comp(c)), Some(v)) = (s.scope.get("component_type"), value) {
-                decode_component(&c, &v, reg(s)).map_err(|m| {
+                let read = match &*c {
+                    "minecraft:count" => super::item_tests::decode(&c, &v, reg(s)),
+                    _ => decode_component(&c, &v, reg(s)),
+                };
+                read.map_err(|m| {
                     CommandError::tr_at("arguments.item.component.malformed", &[&c, &m], &reader)
                 })
             } else {

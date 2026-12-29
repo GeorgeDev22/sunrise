@@ -16,6 +16,8 @@ use sunrise_gameplay_common::game::spill_common as spill;
 mod can_take_item_through_face_tests;
 pub mod cauldron_contents;
 pub(in crate::game) mod crafter;
+#[cfg(test)]
+mod hopper_item_catch_tests;
 pub(in crate::game) mod native_energy;
 pub(in crate::game) mod native_fluids;
 pub(in crate::game) mod native_items;
@@ -32,6 +34,7 @@ use sunrise_level::containers::ModContainer;
 use sunrise_level::containers::{BlockEntity, HOPPER_SLOTS};
 use sunrise_sim::save;
 use sunrise_sim::store::{
+    base::BaseFlags,
     entity_store::{EntityStore, FamilyBody},
     key::EntityKey,
     occupant::ServerOccupant,
@@ -103,7 +106,9 @@ pub(in crate::game) enum Insertion {
     /// The pull transaction keeps just the receiving hopper's slot.
     Pull,
     /// A capability write may need to keep the whole entity.
-    Capability,
+    /// When `Some(ticked)`, the transfer comes from a hopper whose last `tickedGameTime` was
+    /// `ticked`, applying vanilla's 7-or-8-tick cooldown rule on an empty vanilla hopper target.
+    Capability(Option<i64>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -262,7 +267,7 @@ impl ServerGame<'_> {
                 &view,
                 slot,
                 stack,
-                PlacementQuery::Offer(&mut PlacementAttempt::default()),
+                PlacementQuery::Offer(&mut PlacementAttempt::new(None)),
             )
     }
     pub fn slot_mut_at<'a>(
@@ -400,7 +405,7 @@ impl ServerGame<'_> {
         }
         // Capability operations use the same saved slot as hoppers, but may first
         // access a pot that still has loot. Discovery never reaches this write path.
-        if view.kind == Kind::Pot && matches!(insertion, Insertion::Capability) {
+        if view.kind == Kind::Pot && matches!(insertion, Insertion::Capability(_)) {
             let pos = view.first.0;
             let at = [pos.0, pos.1, pos.2];
             if spill::saved_entity(&lp.common.lv.world, at)
@@ -418,22 +423,26 @@ impl ServerGame<'_> {
             }
         }
         let c = self.containers(lp);
-        let (from_hopper, count) = match insertion {
-            Insertion::Automation(from_hopper) => (from_hopper, stack.count),
-            Insertion::Pull | Insertion::Capability => {
+        let count = match insertion {
+            Insertion::Automation(_) => stack.count,
+            Insertion::Pull => {
                 let count = c.insertion_room(view, slot, &stack).min(stack.count);
                 if count == 0 {
                     return (Some(stack), MoveIn::Skipped);
                 }
-                if matches!(insertion, Insertion::Pull) {
-                    let Some((pos, index)) = view.locate(slot) else {
-                        return (Some(stack), MoveIn::Blocked);
-                    };
-                    self.journal_block_entity_slot(lp, pos, index);
-                } else {
-                    self.journal_view_slot(lp, view, slot);
+                let Some((pos, index)) = view.locate(slot) else {
+                    return (Some(stack), MoveIn::Blocked);
+                };
+                self.journal_block_entity_slot(lp, pos, index);
+                count
+            }
+            Insertion::Capability(_) => {
+                let count = c.insertion_room(view, slot, &stack).min(stack.count);
+                if count == 0 {
+                    return (Some(stack), MoveIn::Skipped);
                 }
-                (None, count)
+                self.journal_view_slot(lp, view, slot);
+                count
             }
         };
         self.unpack_inventory_slot(lp, view, slot);
@@ -458,7 +467,9 @@ impl ServerGame<'_> {
             else {
                 return (Some(stack), MoveIn::Blocked);
             };
-            let item = tag.get("item").and_then(save::item_from_nbt);
+            let item = tag
+                .get("item")
+                .and_then(|tag| save::item_from_nbt(tag, self.common.res.items()));
             Some((tag, item))
         } else {
             None
@@ -505,7 +516,7 @@ impl ServerGame<'_> {
             let pos = view.first.0;
             Self::set_pot_slot(self.common.res.items(), &mut tag, item);
             spill::put_saved_entity(&mut lp.common.lv.world, [pos.0, pos.1, pos.2], tag);
-            if !matches!(insertion, Insertion::Capability) {
+            if !matches!(insertion, Insertion::Capability(_)) {
                 self.mark_block_entity_updated(lp, pos);
             }
         }
@@ -523,7 +534,13 @@ impl ServerGame<'_> {
         }
         if success && was_empty && view.kind == Kind::Hopper {
             let dest = view.first.0;
-            let from_ticked = from_hopper.and_then(|p| lp.lv.hoppers.get(&p).map(|h| h.ticked));
+            let from_ticked = match insertion {
+                Insertion::Automation(from_hopper) => {
+                    from_hopper.and_then(|p| lp.lv.hoppers.get(&p).map(|h| h.ticked))
+                }
+                Insertion::Pull => None,
+                Insertion::Capability(source_ticked) => source_ticked,
+            };
             let state = lp.lv.hoppers.entry(dest).or_default();
             if state.cooldown <= 8 {
                 let skip = i32::from(from_ticked.is_some_and(|t| state.ticked >= t));
@@ -557,7 +574,7 @@ impl ServerGame<'_> {
                 face == Some(Direction::Up),
             );
         }
-        let mut attempt = PlacementAttempt::default();
+        let mut attempt = PlacementAttempt::new(face);
         let mut rest = Some(stack);
         for slot in view.slots_to_add_iter(face) {
             let Some(stack) = rest.take() else { break };
@@ -600,7 +617,9 @@ impl ServerGame<'_> {
         pos: Pos,
     ) -> Option<ItemStack> {
         let mut tag = spill::saved_entity(&lp.common.lv.world, [pos.0, pos.1, pos.2])?;
-        let mut item = tag.get("item").and_then(save::item_from_nbt)?;
+        let mut item = tag
+            .get("item")
+            .and_then(|tag| save::item_from_nbt(tag, self.common.res.items()))?;
         if item.count == 0 {
             return None;
         }
@@ -618,7 +637,10 @@ impl ServerGame<'_> {
         let Some(mut tag) = spill::saved_entity(&lp.common.lv.world, [pos.0, pos.1, pos.2]) else {
             return;
         };
-        let item = match tag.get("item").and_then(save::item_from_nbt) {
+        let item = match tag
+            .get("item")
+            .and_then(|tag| save::item_from_nbt(tag, self.common.res.items()))
+        {
             Some(mut current) => {
                 current.count += one.count;
                 current
@@ -912,6 +934,8 @@ impl ServerGame<'_> {
     /// tick: an item whose box meets the hopper's bowl (`Hopper.INSIDE`) and
     /// its suck area runs `tryMoveItems` with that item as the pickup, in the
     /// entity phase, before the hopper's own tick counts its cooldown down.
+    /// An item whose tick ran with `noPhysics` (its box met a collision shape)
+    /// is not affected by blocks; `suckInItems` can still take it.
     pub(in crate::game::server_side) fn hoppers_catch_items(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -935,6 +959,10 @@ impl ServerGame<'_> {
             ) else {
                 continue;
             };
+            // `checkInsideBlocks` runs in the item's own tick, and only if `Entity.isAffectedByBlocks`.
+            if base.tick_count == 0 || base.flags.contains(BaseFlags::NO_PHYSICS) {
+                continue;
+            }
             // `ItemEntity.tick` moves 1 of 4 ticks at rest, and `checkInsideBlocks` follows a move.
             let moved = base.position() != item.previous
                 || base
@@ -1161,9 +1189,11 @@ impl ServerGame<'_> {
     }
     /// `HopperBlockEntity.ejectItems`: one root attempt across source slots, restoring each
     /// refused slot directly. Only the caller's final cooldown mark changes the hopper.
+    /// The part is told the `tickedGameTime` of the hopper at `pos`, as `tryMoveInItem` reads it.
     pub(in crate::game::server_side) fn eject_into_part(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
         hopper: &View,
         part: &Capability<dyn ResourceHandler<ItemResource>>,
         at: [i32; 3],
@@ -1178,6 +1208,7 @@ impl ServerGame<'_> {
             return false;
         }
         let from = self.container_world_pos(lp, hopper);
+        let ticked = lp.lv.hoppers.get(&pos).copied().unwrap_or_default().ticked;
         self.storage_transaction(lp, |game, lp, tx| {
             use sunrise_gameplay_common::game::api_values::TryIntoApi;
             for slot in 0..hopper.len() {
@@ -1199,7 +1230,7 @@ impl ServerGame<'_> {
                     continue;
                 };
                 let went = part
-                    .insert(
+                    .insert_from_hopper(
                         &mut crate::game::server_side::ServerAt {
                             g: &mut *game,
                             lp: &mut *lp,
@@ -1207,6 +1238,7 @@ impl ServerGame<'_> {
                         tx,
                         &resource,
                         1,
+                        ticked,
                     )
                     .map_err(|_| ())?;
                 if went == 1 {
@@ -1271,7 +1303,7 @@ impl ServerGame<'_> {
                 if came != 1 {
                     return Err(());
                 }
-                let mut attempt = PlacementAttempt::default();
+                let mut attempt = PlacementAttempt::new(None);
                 let mut rest = one;
                 for target in 0..hopper.len() {
                     match game.try_move_in_item(
@@ -1317,7 +1349,7 @@ impl ServerGame<'_> {
         if let Some(part) = self.item_part_at(lp, front, face) {
             let at = [front.0, front.1, front.2];
             self.native_hopper_inventory_search(lp, [pos.0, pos.1, pos.2], Some(at), None);
-            return self.eject_into_part(lp, hopper, &part, at);
+            return self.eject_into_part(lp, pos, hopper, &part, at);
         }
         if let Some(target) = self.containers(lp).hopper_insertion_view(front) {
             self.native_hopper_inventory_search(
@@ -1354,7 +1386,7 @@ impl ServerGame<'_> {
                     None,
                     Some(entity.id().get()),
                 );
-                self.eject_into_part(lp, hopper, &part, [front.0, front.1, front.2])
+                self.eject_into_part(lp, pos, hopper, &part, [front.0, front.1, front.2])
             }
         }
     }
@@ -1921,7 +1953,7 @@ impl ServerGame<'_> {
         }
         false
     }
-    /// `MinecartHopper.tick`'s `tryConsumeItems` for the cart `entity`; `alive` is `isAlive` after the move.
+    /// `MinecartHopper.tryConsumeItems` for the cart `entity`, after each `makeStepAlongTrack` and at the end of its tick; `alive` is `isAlive`.
     pub(in crate::game) fn hopper_cart_tick(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1929,19 +1961,23 @@ impl ServerGame<'_> {
         cart: &mut super::minecarts::Minecart,
         alive: bool,
     ) {
-        if alive && cart.kind == super::minecarts::CartKind::Hopper && cart.enabled {
-            self.hopper_cart_suck(lp, entity, cart);
+        if alive
+            && cart.kind == super::minecarts::CartKind::Hopper
+            && cart.enabled
+            && !cart.consumed_item
+        {
+            cart.consumed_item = self.hopper_cart_suck(lp, entity, cart);
         }
     }
-    /// `MinecartHopper.tick`'s `tryConsumeItems` for the enabled hopper cart `entity`: one item from above, else from the items over or touching it.
+    /// `MinecartHopper.suckInItems` for the hopper cart `entity`, and whether it took something: one item from above, else from the items over or touching it.
     pub fn hopper_cart_suck(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         entity: EntityKey,
         cart: &mut super::minecarts::Minecart,
-    ) {
+    ) -> bool {
         if !self.unpack_ticked_cart_loot(lp, entity, cart) {
-            return;
+            return false;
         }
         let Some((id, p)) = lp
             .common
@@ -1950,7 +1986,7 @@ impl ServerGame<'_> {
             .base(entity)
             .map(|base| (base.id.get(), base.position()))
         else {
-            return;
+            return false;
         };
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32);
         let (view, open) = self.lend_items(lp, key, &mut cart.items);
@@ -1961,7 +1997,7 @@ impl ServerGame<'_> {
             p.z.floor() as i32,
         );
         let at = [p.x, p.y + 1.5, p.z];
-        let took = match self.suck_from_container(lp, above, at, &view) {
+        let mut took = match self.suck_from_container(lp, above, at, &view) {
             Some(took) => took,
             None => self.suck_item_entities(
                 lp,
@@ -1974,7 +2010,7 @@ impl ServerGame<'_> {
         if !took && let Some(b) = lp.common.lv.store.bounds(entity) {
             // The cart's own box, inflated by 0.25 sideways.
             let (lo, hi) = (b.min_position(), b.max_position());
-            self.suck_item_entities(
+            took = self.suck_item_entities(
                 lp,
                 None,
                 &view,
@@ -1983,6 +2019,7 @@ impl ServerGame<'_> {
             );
         }
         self.reclaim_items(lp, key, open, &mut cart.items);
+        took
     }
 
     // ---- dispensers and droppers ----
@@ -2388,6 +2425,7 @@ pub(in crate::game) mod mod_container_tests {
                 inputs: vec![0, 1],
                 outputs: vec![2],
                 menu: None,
+                items_path: Vec::new(),
                 insert_rules: Vec::new(),
             })),
         };

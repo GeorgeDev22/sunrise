@@ -9,11 +9,11 @@ use mod_api::{
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_core::position::BlockPos;
 use sunrise_game_data::block_entity_nbt;
+use sunrise_gameplay_common::game::api_values::slot_write;
 use sunrise_gameplay_common::game::container_loot_level::LootTarget;
 use sunrise_gameplay_common::game::native_block_entity_read::{
     loaded_block_entity, mod_item_slots, mod_payload, save_with_metadata, save_without_metadata,
 };
-use sunrise_items::items::ItemStack;
 use sunrise_level::block_entities::TakenType;
 use sunrise_level::containers::{BlockEntity, ModBlockEntity};
 use sunrise_sim::save;
@@ -225,6 +225,7 @@ impl ServerGame<'_> {
     }
 
     /// Change the lock through the same storage used by container opening and saving.
+    /// Ok(false) when it stays as it is, or for a type that has none.
     pub(in crate::game) fn block_entity_set_lock(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -234,9 +235,7 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        if matches!((lp.common.lv.world.block_lock(key), &lock), (None, None))
-            || matches!((lp.common.lv.world.block_lock(key), &lock), (Some(Tag::Compound(old)), Some(new)) if old == new)
-        {
+        if !lockable(&lp.common.lv.world, key) {
             return Ok(false);
         }
         let Some(mut tag) = lp
@@ -265,8 +264,12 @@ impl ServerGame<'_> {
                 tag.remove_str("lock");
             }
         }
+        let tag = Tag::Compound(tag);
+        if lp.common.lv.world.block_lock(key) == block_entity_nbt::lock(&tag) {
+            return Ok(false);
+        }
         self.journal_block_entity(lp, key);
-        lp.common.lv.world.set_block_lock(key, &Tag::Compound(tag));
+        lp.common.lv.world.set_block_lock(key, &tag);
         self.block_entity_updated(lp, key);
         self.container_changed(lp, key);
         Ok(true)
@@ -407,7 +410,7 @@ impl ServerGame<'_> {
         entity: BlockEntityRef,
         tx: &TransactionContext,
         slot: u32,
-        stack: Option<ItemStack>,
+        stack: Option<mod_api::ItemStack>,
     ) -> Result<bool, BlockEntityItemError> {
         if !self.transaction_context_is_current(tx) {
             return Err(BlockEntityItemError::InvalidContext);
@@ -419,25 +422,16 @@ impl ServerGame<'_> {
             .mod_block_entity_write_target(lp, key)
             .ok_or(BlockEntityItemError::Unavailable)?;
         mod_item_slots(&lp.common.lv.world, key, slot)?;
-        if let Some(stack) = &stack {
-            if stack.count == 0
-                || stack.item.as_ref() == "minecraft:air"
-                || self.items().get(&stack.item).is_none()
-            {
-                return Err(BlockEntityItemError::InvalidStack);
-            }
-            let limit = self.stack_max_size(stack);
-            if stack.count > limit {
-                return Err(BlockEntityItemError::StackTooLarge {
-                    count: stack.count,
-                    limit,
-                });
-            }
-        }
         let index = slot as usize;
-        if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref()
-            && !block_entity.has_opaque_item_slot(index)
+        let held = block_entity.items.get(index).and_then(Option::as_ref);
+        let stack = slot_write(stack.as_ref(), held, self.items())?;
+        if stack
+            .as_ref()
+            .is_some_and(|stack| stack.item.as_ref() == "minecraft:air")
         {
+            return Err(BlockEntityItemError::InvalidStack);
+        }
+        if held == stack.as_ref() && !block_entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         // A slot of a list already its full length: the journal keeps that slot, not the
@@ -515,7 +509,11 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        let nbt = Tag::Compound(mod_payload(data));
+        let mut data = mod_payload(data);
+        if !lockable(&lp.common.lv.world, key) {
+            data.remove_str("lock");
+        }
+        let nbt = Tag::Compound(data);
         if sunrise_game_data::nbt_path::too_deep(&nbt, 0) {
             return Ok(false);
         }
@@ -538,7 +536,9 @@ impl ServerGame<'_> {
         else {
             return Ok(false);
         };
-        let merged = loaded_payload(&old, &nbt, replace);
+        let slotted = (save::block_mod_item_slots(&block) > 0)
+            .then(|| save::block_entity_encode::mod_items_path(&block));
+        let merged = loaded_payload(&old, &nbt, replace, slotted);
         if merged == old {
             return Ok(false);
         }
@@ -666,6 +666,26 @@ impl ServerGame<'_> {
                 Ok(true)
             },
         )
+    }
+
+    /// Starts or stops the runtime ticker without saving or notifying.
+    pub(in crate::game) fn block_entity_set_ticking(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity: BlockEntityRef,
+        ticking: bool,
+    ) -> Result<bool, BlockEntityError> {
+        let key = self
+            .native_block_entity_write_key(lp, entity)
+            .ok_or(BlockEntityError::Stale)?;
+        // A first-load callback can run before the block entity pass has built its tables.
+        self.ensure_block_entity_tables(lp);
+        // Only a ticker on the shared list can be stopped or started (not a shulker box's lid).
+        let state = lp.common.lv.world.block(key.0, key.1, key.2);
+        if !lp.common.lv.world.block_entities.ticks_at(key, state.0) {
+            return Ok(false);
+        }
+        Ok(lp.common.lv.world.block_entities.set_ticking(key, ticking))
     }
 
     /// Removes any resident block entity in place (`Level.removeBlockEntity`,
@@ -1008,10 +1028,16 @@ impl ServerGame<'_> {
     }
 }
 
+/// Whether the block entity at `key` keeps a container `lock`.
+fn lockable(world: &sunrise_level::world::World, key: (i32, i32, i32)) -> bool {
+    !matches!(world.block_entities.get(&key), Some(BlockEntity::Mod(entity)) if !entity.lockable())
+}
+
 /// The compound a merge (or, with `replace`, a replace) of `payload` loads over the block entity
 /// saved as `old`. A replace keeps the identity, position and published shapes, which are not
 /// the payload's to replace.
-fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
+/// `slotted` is the items path of a block with declared container slots.
+fn loaded_payload(old: &Tag, payload: &Tag, replace: bool, slotted: Option<&[String]>) -> Tag {
     let base = if replace {
         let mut metadata = Compound::new();
         if let Tag::Compound(fields) = old {
@@ -1020,6 +1046,12 @@ fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
                     metadata.insert(key.into(), value.clone());
                 }
             }
+        }
+        // A saved block entity always has a component patch, empty when it has none.
+        metadata.insert("components".into(), Tag::Compound(Compound::new()));
+        // Likewise an empty container always has its empty list.
+        if let (Some(path), Tag::Compound(fields)) = (slotted, old) {
+            block_entity_nbt::carry_empty_items(fields, &mut metadata, path);
         }
         Tag::Compound(metadata)
     } else {
@@ -1055,13 +1087,76 @@ mod payload_tests {
             ]))
         };
         for replace in [false, true] {
-            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace);
+            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace, None);
             assert_eq!(loaded.get(SHAPES_KEY), Some(&shapes), "replace: {replace}");
             // The ordinary field applies, and the identity stays.
             assert_eq!(loaded.get("progress"), Some(&Tag::Int(8)));
             assert_eq!(loaded.get("id"), Some(&Tag::String("test:bus".into())));
             // A merge keeps the fields the payload omits; a replace drops them.
             assert_eq!(loaded.get("kept").is_some(), !replace);
+        }
+    }
+
+    #[test]
+    fn replacing_with_the_data_an_entity_already_holds_loads_nothing() {
+        let old = Tag::Compound(Compound::from([
+            ("id".into(), Tag::String("test:bus".into())),
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(2)),
+            ("z".into(), Tag::Int(3)),
+            ("components".into(), Tag::Compound(Compound::new())),
+            ("fuel".into(), Tag::Int(1)),
+        ]));
+        let same = Tag::Compound(Compound::from([("fuel".into(), Tag::Int(1))]));
+        assert_eq!(loaded_payload(&old, &same, true, None), old);
+        assert_eq!(loaded_payload(&old, &same, false, None), old);
+        // A replace without a patch still clears one the entity holds.
+        let Tag::Compound(mut patched) = old.clone() else {
+            unreachable!()
+        };
+        let patch = Compound::from([("minecraft:custom_name".into(), Tag::String("Box".into()))]);
+        patched.insert("components".into(), Tag::Compound(patch));
+        assert_eq!(
+            loaded_payload(&Tag::Compound(patched), &same, true, None),
+            old
+        );
+    }
+
+    #[test]
+    fn replacing_an_empty_container_with_its_other_data_loads_nothing() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        for (path, old) in [
+            (&[][..], "{components:{},fuel:4,Items:[]}"),
+            (&path[..], "{components:{},fuel:4,Inventory:{Items:[]}}"),
+        ] {
+            let old = parse(old);
+            let same = parse("{fuel:4}");
+            assert_eq!(loaded_payload(&old, &same, true, Some(path)), old);
+            // A slotless block's `Items` is the mod's own, and a replace removes it.
+            assert_ne!(loaded_payload(&old, &same, true, None), old);
+        }
+    }
+
+    #[test]
+    fn replacing_or_merging_an_empty_nested_container_with_legacy_items_keeps_them() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let old = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:{},Inventory:{Items:[]}}"#);
+        let legacy = parse(r#"{Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#);
+        let expected_items = parse(r#"[{Slot:0b,id:"minecraft:stone",count:2}]"#);
+        for replace in [true, false] {
+            let Tag::Compound(mut merged) = loaded_payload(&old, &legacy, replace, Some(&path))
+            else {
+                unreachable!()
+            };
+            block_entity_nbt::lift_items(&mut merged, &path);
+            assert_eq!(
+                merged.get_str("Items"),
+                Some(&expected_items),
+                "replace={replace}"
+            );
+            assert!(merged.get_str("Inventory").is_none(), "replace={replace}");
         }
     }
 }
@@ -1091,6 +1186,7 @@ mod tests {
     use mod_api::TransactionError;
     use std::sync::Arc;
     use sunrise_gameplay_common::game::SideGame as _;
+    use sunrise_items::items::ItemStack;
     use sunrise_level::world::World;
     use sunrise_level::{chunk::Chunk, containers::ModBlockEntityFields};
     #[cfg(test)]
@@ -1836,7 +1932,12 @@ mod tests {
                                     .world
                                     .block_entities
                                     .insert((x, y, z), BlockEntity::EndGateway(Default::default()));
-                                assert!(game.gateway_enter(lp, [x, y, z]));
+                                let gateway = BlockPos::new(x, y, z);
+                                let contact = sunrise_sim::end_gateway::GatewayContact {
+                                    gateway,
+                                    event: gateway,
+                                };
+                                assert!(game.gateway_enter(lp, contact));
                                 assert!(!game.gateway_available(lp, [x, y, z]));
                             }
                         }
@@ -2141,6 +2242,923 @@ mod tests {
             });
         });
     }
+
+    fn run_set_ticking_child(name: &str, flag: &str, case: &str) -> bool {
+        super::super::native_entity_refs::tests::run_fresh_cases(name, flag, &[case])
+    }
+
+    /// `set_ticking` from a first-load callback builds every machine table so capabilities resolve and the stop holds.
+    #[test]
+    #[ignore = "daily"]
+    fn set_ticking_from_a_first_load_callback_builds_every_machine_table() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{
+            Block, BlockEntityOnLoadEvent, BlockEntityPart, BlockEntitySideScope,
+            BlockEntityTickEvent, BlockPart, BlocksEvent, ENERGY, FLUIDS, Hooks, ITEMS,
+            ModContainer, ModEnergyBuffer, ModEntry, ModFluidTanks, Mods, Registrar,
+            RegistrationContext,
+        };
+        use sunrise_gameplay_common::game::native_hooks::block_entity_on_load::BlockEntityOnLoadGameExt1 as _;
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::set_ticking_from_a_first_load_callback_builds_every_machine_table";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_LOAD_CHILD", "tables") {
+            return;
+        }
+
+        const BLOCK: &str = "set_ticking_load:machine";
+
+        #[derive(Clone)]
+        struct Machine;
+        #[mod_api::__subscriptions]
+        impl Hooks for Machine {
+            fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = registrar
+                    .block_entity_type("machine")
+                    .blocks(&[BLOCK])
+                    .build();
+                registrar.block_entity_part(&kind, self.clone()).unwrap();
+                let block = registrar.block_key(BLOCK);
+                registrar.block_container(
+                    &block,
+                    ModContainer {
+                        slots: 9,
+                        faces: std::array::from_fn(|_| (0..9).collect()),
+                        inputs: (0..9).collect(),
+                        outputs: (0..9).collect(),
+                        ..Default::default()
+                    },
+                );
+                let mut tanks = ModFluidTanks::default();
+                tanks.tanks = vec![4000];
+                tanks.faces = std::array::from_fn(|_| vec![0]);
+                tanks.inputs = vec![0];
+                tanks.outputs = vec![0];
+                registrar.block_fluids(&block, tanks);
+                registrar.block_energy(
+                    &block,
+                    ModEnergyBuffer {
+                        capacity: 1000,
+                        max_insert: 200,
+                        max_extract: 200,
+                        insert_faces: [true; 6],
+                        extract_faces: [true; 6],
+                    },
+                );
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .register(Block::new(BLOCK, "minecraft:stone").with_item(false))
+                    .unwrap();
+            }
+        }
+        #[mod_api::sunrise_part]
+        impl BlockPart for Machine {}
+        #[mod_api::sunrise_part]
+        impl BlockEntityPart for Machine {
+            // A ticker on the shared list, so the stop below has one to stop.
+            fn block_entity_tick(&self, _: &mut BlockEntityTickEvent<'_>) {}
+            fn block_entity_on_load(&self, event: &mut BlockEntityOnLoadEvent<'_>) {
+                if let BlockEntitySideScope::Server(scope) = &mut event.subject {
+                    let handle = scope.with_view(|view| view.handle()).unwrap();
+                    assert!(handle.set_ticking(scope.host(), false).unwrap());
+                }
+            }
+        }
+
+        let mods: Mods = vec![ModEntry::new("set_ticking_load", Box::new(Machine))].into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let pos = (1, 64, 1);
+                lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                lp.common.lv.world.block_entities.insert(
+                    pos,
+                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                        BLOCK.into(),
+                        Default::default(),
+                    ))),
+                );
+                // The block entity pass has not run: no table is built yet.
+                assert!(!lp.common.lv.world.block_entities.has_states());
+                // The first-load callback stops the ticker, which must build every machine table.
+                game.fire_pending_block_entity_loads(lp);
+                assert!(lp.common.lv.world.block_entities.has_states());
+                assert!(lp.common.lv.world.block_entities.has_mod_energy_table());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .mod_container(state.0)
+                        .is_some()
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .mod_fluids(state.0)
+                        .is_some()
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .mod_energy(state.0)
+                        .is_some()
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none()
+                );
+                let capability =
+                    |game: &mut crate::game::ServerGame<'_>,
+                     lp: &mut crate::game::server_side::ServerTurn| {
+                        let host: &mut dyn ServerHost = &mut game.at(lp);
+                        (
+                            level.capability(host, &ITEMS, [1, 64, 1], None).is_some(),
+                            level.capability(host, &FLUIDS, [1, 64, 1], None).is_some(),
+                            level.capability(host, &ENERGY, [1, 64, 1], None).is_some(),
+                        )
+                    };
+                assert_eq!(capability(game, lp), (true, true, true));
+                // The pass that follows keeps the tables and leaves the stopped ticker stopped.
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none()
+                );
+                assert_eq!(capability(game, lp), (true, true, true));
+            });
+        });
+    }
+
+    /// A load callback stopping or restarting a slot mid-pass keeps that pass from dispatching the cancelled slot.
+    #[test]
+    #[ignore = "daily"]
+    fn a_load_callback_that_stops_the_slot_keeps_that_pass_from_ticking_it() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{
+            Block, BlockEntityOnLoadEvent, BlockEntityPart, BlockEntitySideScope,
+            BlockEntityTickEvent, BlockPart, BlocksEvent, Hooks, ModEntry, Mods, Registrar,
+            RegistrationContext,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::a_load_callback_that_stops_the_slot_keeps_that_pass_from_ticking_it";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_STOP_CHILD", "stop") {
+            return;
+        }
+
+        const BLOCK: &str = "set_ticking_stop:machine";
+        const NONE: u8 = 0;
+        const STOP: u8 = 1;
+        const STOP_AND_RESTART: u8 = 2;
+
+        #[derive(Clone, Default)]
+        struct Machine {
+            ticks: Arc<Mutex<Vec<[i32; 3]>>>,
+            target: Arc<Mutex<Option<BlockEntityRef>>>,
+            action: Arc<AtomicU8>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Machine {
+            fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = registrar
+                    .block_entity_type("machine")
+                    .blocks(&[BLOCK])
+                    .build();
+                registrar.block_entity_part(&kind, self.clone()).unwrap();
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .register(Block::new(BLOCK, "minecraft:stone").with_item(false))
+                    .unwrap();
+            }
+        }
+        #[mod_api::sunrise_part]
+        impl BlockPart for Machine {}
+        #[mod_api::sunrise_part]
+        impl BlockEntityPart for Machine {
+            fn block_entity_tick(&self, event: &mut BlockEntityTickEvent<'_>) {
+                if let Some(pos) = event.subject.with_view(|view| view.position()) {
+                    self.ticks.lock().unwrap().push(pos);
+                }
+            }
+            fn block_entity_on_load(&self, event: &mut BlockEntityOnLoadEvent<'_>) {
+                let action = self.action.load(Ordering::Relaxed);
+                if action == NONE {
+                    return;
+                }
+                let target = *self.target.lock().unwrap();
+                let Some(target) = target else {
+                    return;
+                };
+                if let BlockEntitySideScope::Server(scope) = &mut event.subject {
+                    let host = scope.host();
+                    assert!(target.set_ticking(host, false).unwrap());
+                    if action == STOP_AND_RESTART {
+                        assert!(target.set_ticking(host, true).unwrap());
+                    }
+                }
+            }
+        }
+
+        let part = Machine::default();
+        let mods: Mods = vec![ModEntry::new("set_ticking_stop", Box::new(part.clone()))].into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let place = |lp: &mut crate::game::server_side::ServerTurn,
+                             pos: (i32, i32, i32)| {
+                    lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                    lp.common.lv.world.block_entities.insert(
+                        pos,
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            BLOCK.into(),
+                            Default::default(),
+                        ))),
+                    );
+                };
+                let ticks_of = |pos: [i32; 3]| {
+                    part.ticks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|p| **p == pos)
+                        .count()
+                };
+                let a = (1, 64, 1);
+                let b = (2, 64, 1);
+                place(lp, a);
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(ticks_of([1, 64, 1]), 1);
+                let handle = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                *part.target.lock().unwrap() = Some(handle);
+
+                // A load for B stops A's slot mid-pass: this pass must not dispatch it.
+                place(lp, b);
+                part.action.store(STOP, Ordering::Relaxed);
+                assert!(!game.tick_mod_block_entity(lp, a));
+                assert_eq!(ticks_of([1, 64, 1]), 1, "the stopped slot must not tick");
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(
+                    ticks_of([1, 64, 1]),
+                    1,
+                    "the next pass leaves the stopped slot stopped"
+                );
+                assert_eq!(ticks_of([2, 64, 1]), 1, "the placed machine ticks");
+
+                // Stop and restart in the callback: skip the old slot, tick the restarted one once per pass.
+                part.action.store(NONE, Ordering::Relaxed);
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, true), Ok(true));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(ticks_of([1, 64, 1]), 2);
+                lp.common.lv.world.block_entities.replace(
+                    b,
+                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                        BLOCK.into(),
+                        Default::default(),
+                    ))),
+                );
+                part.action.store(STOP_AND_RESTART, Ordering::Relaxed);
+                assert!(!game.tick_mod_block_entity(lp, a));
+                assert_eq!(
+                    ticks_of([1, 64, 1]),
+                    2,
+                    "the slot the callback cancelled must not dispatch"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(ticks_of([1, 64, 1]), 3, "the restarted slot ticks once");
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(ticks_of([1, 64, 1]), 4, "one tick per pass, never two");
+            });
+        });
+    }
+
+    /// Aborting a transaction that removed a stopped block entity restores its generation and stopped ticker.
+    #[test]
+    #[ignore = "daily"]
+    fn an_abort_puts_back_a_stopped_ticker_stopped() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{
+            Block, BlockEntityPart, BlockEntityTickEvent, BlockPart, BlockUpdateFlags, BlocksEvent,
+            Hooks, ModEntry, Mods, Registrar, RegistrationContext,
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use sunrise_gameplay_common::game::api_values::TryIntoApi;
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::an_abort_puts_back_a_stopped_ticker_stopped";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_ABORT_CHILD", "abort") {
+            return;
+        }
+
+        const BLOCK: &str = "set_ticking_abort:machine";
+
+        #[derive(Clone, Default)]
+        struct Ticker {
+            ticks: Arc<AtomicU32>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Ticker {
+            fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = registrar
+                    .block_entity_type("machine")
+                    .blocks(&[BLOCK])
+                    .build();
+                registrar.block_entity_part(&kind, self.clone()).unwrap();
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .register(Block::new(BLOCK, "minecraft:stone").with_item(false))
+                    .unwrap();
+            }
+        }
+        #[mod_api::sunrise_part]
+        impl BlockPart for Ticker {}
+        #[mod_api::sunrise_part]
+        impl BlockEntityPart for Ticker {
+            fn block_entity_tick(&self, _: &mut BlockEntityTickEvent<'_>) {
+                self.ticks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let part = Ticker::default();
+        let mods: Mods = vec![ModEntry::new("set_ticking_abort", Box::new(part.clone()))].into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let pos = (1, 64, 1);
+                lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                lp.common.lv.world.block_entities.insert(
+                    pos,
+                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                        BLOCK.into(),
+                        Default::default(),
+                    ))),
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(part.ticks.load(Ordering::Relaxed), 1);
+                let handle = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, false), Ok(true));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(
+                    part.ticks.load(Ordering::Relaxed),
+                    1,
+                    "the stopped ticker does not run"
+                );
+
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let aborted: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    handle.remove(host).unwrap();
+                    assert!(host.block_entity(level, [1, 64, 1]).is_none());
+                    Err(())
+                });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(
+                    game.block_entity(lp, level, [1, 64, 1]),
+                    Some(handle),
+                    "the abort put the entity back with its generation"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none(),
+                    "the abort put the stopped ticker back stopped"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(
+                    part.ticks.load(Ordering::Relaxed),
+                    1,
+                    "the restored entity stayed stopped"
+                );
+
+                // A replacement placed and removed in the tx must not wake the restored stopped entity.
+                let api_block = state.try_into_api().unwrap();
+                let api_air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let aborted: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    handle.remove(host).unwrap();
+                    assert_eq!(
+                        level.set_block(host, [1, 64, 1], api_air, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(host, [1, 64, 1], api_block, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    assert!(host.block_entity(level, [1, 64, 1]).is_some());
+                    assert_eq!(
+                        level.set_block(host, [1, 64, 1], api_air, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    Err(())
+                });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(
+                    game.block_entity(lp, level, [1, 64, 1]),
+                    Some(handle),
+                    "the abort put the original entity back"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none(),
+                    "the replacement's queued ticker did not wake the restored entity"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(
+                    part.ticks.load(Ordering::Relaxed),
+                    1,
+                    "the restored entity stayed stopped after the replacement"
+                );
+
+                // Stopping a replacement inside the tx must not overwrite the original's stop on abort.
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let aborted: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    handle.remove(host).unwrap();
+                    assert_eq!(
+                        level.set_block(host, [1, 64, 1], api_air, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(host, [1, 64, 1], api_block, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    let replacement = host.block_entity(level, [1, 64, 1]).unwrap();
+                    assert_ne!(replacement, handle);
+                    assert_eq!(replacement.set_ticking(host, false), Ok(true));
+                    Err(())
+                });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(
+                    game.block_entity(lp, level, [1, 64, 1]),
+                    Some(handle),
+                    "the abort put the original entity back after stopping its replacement"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none(),
+                    "stopping the replacement did not wake the restored original entity"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(
+                    part.ticks.load(Ordering::Relaxed),
+                    1,
+                    "the restored entity stayed stopped after stopping its replacement"
+                );
+
+                // The explicit start still works after the abort.
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, true), Ok(true));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(part.ticks.load(Ordering::Relaxed), 2);
+            });
+        });
+    }
+
+    /// A ticking-to-ticking block state change keeps an explicit `set_ticking(false)` stop and preserves a live slot otherwise.
+    #[test]
+    #[ignore = "daily"]
+    fn a_ticking_to_ticking_state_change_keeps_a_stopped_ticker_stopped() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{BlockUpdateFlags, Mods};
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::a_ticking_to_ticking_state_change_keeps_a_stopped_ticker_stopped";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_STATE_CHILD", "state") {
+            return;
+        }
+
+        let mods: Mods = Vec::new().into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let unlit = host
+                    .block_state_id("minecraft:furnace[facing=north,lit=false]")
+                    .unwrap();
+                let lit = host
+                    .block_state_id("minecraft:furnace[facing=north,lit=true]")
+                    .unwrap();
+                let pos = (1, 64, 1);
+                let at = [1, 64, 1];
+                assert_eq!(
+                    level.set_block(host, at, unlit, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                let handle = game.block_entity(lp, level, at).unwrap();
+                let slot = lp.common.lv.world.block_entities.ticker_token(&pos);
+                assert!(slot.is_some(), "a placed furnace ticks");
+
+                // No stop: the change keeps the entity and its one live slot.
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(host, at, lit, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(game.block_entity(lp, level, at), Some(handle));
+                assert_eq!(
+                    lp.common.lv.world.block_entities.ticker_token(&pos),
+                    slot,
+                    "a ticking-to-ticking change keeps the live slot"
+                );
+
+                // Stopped: the same change back keeps the stop, and the pass that follows leaves it.
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, false), Ok(true));
+                assert_eq!(
+                    level.set_block(host, at, unlit, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert_eq!(game.block_entity(lp, level, at), Some(handle));
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_none(),
+                    "a ticking-to-ticking change keeps the stop"
+                );
+
+                // The explicit start still brings the ticker back.
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, true), Ok(true));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&pos)
+                        .is_some()
+                );
+            });
+        });
+    }
+
+    /// A stop holds through nested, bulk, and staged transaction settlements, while shulker boxes refuse both calls.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stop_holds_through_every_transaction_settlement() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{BlockEdit, BlockRun, BlockUpdateFlags, Mods};
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::a_stop_holds_through_every_transaction_settlement";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_SETTLE_CHILD", "settle") {
+            return;
+        }
+
+        let mods: Mods = Vec::new().into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let furnace = host.block_state_id("minecraft:furnace").unwrap();
+                let stone = host.block_state_id("minecraft:stone").unwrap();
+                let shulker = host.block_state_id("minecraft:shulker_box").unwrap();
+                let stopped = |lp: &crate::game::server_side::ServerTurn, at: [i32; 3]| {
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .ticker_token(&(at[0], at[1], at[2]))
+                        .is_none()
+                };
+                // A ticking furnace at `at`, and its handle.
+                let place = |game: &mut crate::game::ServerGame<'_>,
+                             lp: &mut crate::game::server_side::ServerTurn,
+                             at: [i32; 3]| {
+                    let host: &mut dyn ServerHost = &mut game.at(lp);
+                    assert_eq!(
+                        level.set_block(host, at, furnace, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    game.tick_block_entities_with(lp, &mut ()).unwrap();
+                    assert!(!stopped(lp, at));
+                    game.block_entity(lp, level, at).unwrap()
+                };
+
+                // Inner tx stops, removes and commits; outer tx journaled the furnace first and aborts.
+                let a = [1, 64, 1];
+                let handle = place(game, lp, a);
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let aborted: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    assert_eq!(handle.set_name(host, Some("outer")), Ok(true));
+                    let inner: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                        assert_eq!(handle.set_ticking(host, false), Ok(true));
+                        handle.remove(host).unwrap();
+                        Ok(())
+                    });
+                    assert_eq!(inner, Ok(()));
+                    Err(())
+                });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(game.block_entity(lp, level, a), Some(handle));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(stopped(lp, a), "the outer abort kept the inner stop");
+
+                // A stopped furnace journaled by a write, then replaced by a bulk edit, and aborted.
+                let b = [2, 64, 1];
+                let handle = place(game, lp, b);
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(handle.set_ticking(host, false), Ok(true));
+                let edit = BlockEdit {
+                    palette: vec![stone],
+                    filters: vec![],
+                    runs: vec![BlockRun {
+                        x: b[0],
+                        y: b[1],
+                        z: b[2],
+                        block: 0,
+                        height: 1,
+                        surface: None,
+                        only: None,
+                    }],
+                };
+                let aborted: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    assert_eq!(handle.set_name(host, Some("bulk")), Ok(true));
+                    assert_eq!(level.edit_blocks(host, &edit), Ok(1));
+                    Err(())
+                });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(game.block_entity(lp, level, b), Some(handle));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(stopped(lp, b), "the bulk abort kept the stop");
+
+                // A furnace placed and stopped inside the transaction stays stopped once committed.
+                let c = [3, 64, 1];
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let committed: Result<(), TransactionError<()>> = host.transaction(|host, _| {
+                    assert_eq!(
+                        level.set_block(host, c, furnace, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    let placed = host.block_entity(level, c).unwrap();
+                    assert_eq!(placed.set_ticking(host, false), Ok(true));
+                    Ok(())
+                });
+                assert_eq!(committed, Ok(()));
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(stopped(lp, c), "the commit kept the staged stop");
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(stopped(lp, c));
+
+                // A shulker box's lid ticks off the shared list: both calls refuse it.
+                let d = [4, 64, 1];
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(host, d, shulker, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let shulker_box = host.block_entity(level, d).unwrap();
+                assert_eq!(shulker_box.set_ticking(host, false), Ok(false));
+                assert_eq!(shulker_box.set_ticking(host, true), Ok(false));
+            });
+        });
+    }
+
+    /// Replacing a stopped creaking heart tears down its protector when side effects run and preserves it when skipped.
+    #[test]
+    #[ignore = "daily"]
+    fn replacing_a_stopped_creaking_heart_honors_block_entity_side_effects() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{BlockUpdateFlags, Mods};
+        use sunrise_gameplay_common::game::creatures::SpawnSite;
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::replacing_a_stopped_creaking_heart_honors_block_entity_side_effects";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_CREAKING_CHILD", "creaking") {
+            return;
+        }
+
+        let mods: Mods = Vec::new().into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let _ = lp
+                    .common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let heart_state = host
+                    .block_state_id("minecraft:creaking_heart[axis=y,creaking_heart_state=awake]")
+                    .unwrap();
+                let stone = host.block_state_id("minecraft:stone").unwrap();
+
+                let spawn_heart = |game: &mut crate::game::ServerGame<'_>,
+                                   lp: &mut crate::game::server_side::ServerTurn,
+                                   at: [i32; 3]| {
+                    let host: &mut dyn ServerHost = &mut game.at(lp);
+                    assert_eq!(
+                        level.set_block(host, at, heart_state, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    let pos = (at[0], at[1], at[2]);
+                    let id = game
+                        .spawn_mob(
+                            lp,
+                            "minecraft:creaking",
+                            [
+                                f64::from(at[0]) + 0.5,
+                                f64::from(at[1]) + 1.0,
+                                f64::from(at[2]) + 0.5,
+                            ],
+                            true,
+                            SpawnSite::Finalizing(sunrise_sim::mobs::spawn_rules::Reason::Command),
+                        )
+                        .expect("creaking spawns");
+                    let mob_key = game.mob_key_by_id(lp, id).unwrap();
+                    let uuid = lp.common.lv.store.base(mob_key).unwrap().uuid;
+                    let Some(BlockEntity::CreakingHeart(heart)) =
+                        lp.common.lv.world.block_entities.get_mut(&pos)
+                    else {
+                        panic!("expected CreakingHeart at {pos:?}");
+                    };
+                    heart.creaking = Some((Some(id), uuid));
+                    heart.ticker = 20;
+                    game.tick_block_entities_with(lp, &mut ()).unwrap();
+                    let handle = game.block_entity(lp, level, at).unwrap();
+                    let host: &mut dyn ServerHost = &mut game.at(lp);
+                    assert_eq!(handle.set_ticking(host, false), Ok(true));
+                    assert!(
+                        lp.common
+                            .lv
+                            .world
+                            .block_entities
+                            .ticker_token(&pos)
+                            .is_none(),
+                        "heart ticker should be stopped"
+                    );
+                    mob_key
+                };
+
+                let a = [1, 64, 1];
+                let protector_a = spawn_heart(game, lp, a);
+                assert!(lp.common.lv.store.is_live(protector_a));
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(host, a, stone, BlockUpdateFlags::CLIENTS),
+                    Ok(true)
+                );
+                assert!(
+                    !lp.common.lv.store.is_live(protector_a)
+                        && !lp.common.lv.bodies.mobs.contains(protector_a),
+                    "replacing a stopped creaking heart with side effects must tear down its protector"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(a[0], a[1], a[2]))
+                        .is_none(),
+                    "retiring creaking heart row must be removed"
+                );
+
+                let b = [3, 64, 1];
+                let protector_b = spawn_heart(game, lp, b);
+                assert!(lp.common.lv.store.is_live(protector_b));
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(
+                        host,
+                        b,
+                        stone,
+                        BlockUpdateFlags::CLIENTS
+                            | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    lp.common.lv.store.is_live(protector_b)
+                        && lp.common.lv.bodies.mobs.contains(protector_b),
+                    "UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS must preserve the protector"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(b[0], b[1], b[2]))
+                        .is_none(),
+                    "retiring creaking heart row must still be removed when side effects are skipped"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(
+                    lp.common.lv.store.is_live(protector_b)
+                        && lp.common.lv.bodies.mobs.contains(protector_b),
+                    "subsequent block-entity ticks must not tear down the preserved protector"
+                );
+            });
+        });
+    }
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
@@ -2148,8 +3166,6 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 
 use sunrise_gameplay_common::game::GameGameExt1 as _;
-
-use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1 as _;
 

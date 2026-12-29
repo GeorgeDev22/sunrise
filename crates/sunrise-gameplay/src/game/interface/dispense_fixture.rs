@@ -367,7 +367,6 @@ impl crate::game::ServerGame<'_> {
                 .is_some_and(|v| v == "true");
             if let Some(BlockEntity::Crafter(c)) = lp.common.lv.world.block_entities.get_mut(&p) {
                 c.triggered = i32::from(triggered);
-                c.state_triggered = Some(triggered);
             }
         }
         for d in case["disabled"].as_array().into_iter().flatten() {
@@ -743,7 +742,7 @@ impl crate::game::ServerGame<'_> {
             arrow.arrow.as_mut().unwrap().pierce =
                 u8::from(op["pierce"].as_bool().unwrap_or(false));
             let id = game.take_entity_id();
-            let mut base = target_base(id, arrow.kind.type_key(), from, 0.0);
+            let mut base = target_base(id, arrow.type_key(), from, 0.0);
             base.velocity = sunrise_core::geometry::Vec3::new(0.0, 0.0, 1.0);
             let (kind, bounds, held) = (base.kind, arrow.bounds_at(from), arrow.clone());
             let key = crate::game::server_side::entity_io::admit_loaded_body(
@@ -1033,7 +1032,7 @@ impl crate::game::ServerGame<'_> {
         // Reload the stack just as a player inventory does between sessions.
         let saved = sunrise_items::item_nbt::item_to_nbt(&stack, self.common.res.items());
         lp.common.pl.inventory[lp.common.pl.selected] =
-            sunrise_items::item_nbt::item_from_nbt(&saved);
+            sunrise_items::item_nbt::item_from_nbt_as_written(&saved);
         let (creative, mode) = (lp.common.pl.creative, lp.common.pl.mode);
         lp.common.pl.creative = op["creative"].as_bool().unwrap_or(false);
         lp.common.pl.mode = if lp.common.pl.creative {
@@ -1335,7 +1334,6 @@ impl crate::game::ServerGame<'_> {
                         items: [stack],
                         ticks: 0,
                         playing: false,
-                        loaded_clock: false,
                     }),
                 );
             }

@@ -2036,6 +2036,9 @@ fn continue_ai_tail(
                         aquatic::no_ai_step(m, base, synced, w, events);
                     }
                     super::cube::no_ai_tick(m, base, synced.read(), w, events);
+                    if m.species() == Species::IronGolem {
+                        super::golem::iron_ai_step(m, base, synced.read(), w);
+                    }
                     if m.species() == Species::Shulker {
                         super::shulker::shell_tick(m, base, synced, w, events);
                     }
@@ -2316,6 +2319,13 @@ pub fn finish_tick(
     start: Option<OldLiving>,
 ) -> bool {
     count_fall_fly_ticks(m, synced.read());
+    // LivingEntity.tick: `refreshDirtyAttributes` lowers a health above the new maximum.
+    if start.is_none()
+        && std::mem::take(&mut m.extra.max_health_dirty)
+        && synced.health() > m.attrs.max_health
+    {
+        synced.set_health(m.attrs.max_health);
+    }
     if m.species() == Species::SulfurCube && synced.alive() {
         // SulfurCube.doPush applies the body's contact damage even with NoAI. Player contact keeps its existing player_push route.
         super::sulfur_cube::mob_contacts(m, base, w, events);
@@ -3995,6 +4005,9 @@ mod in_wall_tests;
 #[cfg(test)]
 #[path = "ai/tests/inside_walk_tests.rs"]
 mod inside_walk_tests;
+#[cfg(test)]
+#[path = "ai/tests/invulnerable_target_tests.rs"]
+mod invulnerable_target_tests;
 #[cfg(test)]
 #[path = "ai/tests/iron_golem_push_tests.rs"]
 mod iron_golem_push_tests;

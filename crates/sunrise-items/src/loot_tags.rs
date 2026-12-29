@@ -1,5 +1,5 @@
 //! Borrow the item engine's authoritative merged tags during custom loot evaluation.
-use crate::items::{Items, TagRegistry};
+use crate::items::{Items, PredicateNames, TagRegistry};
 use sunrise_world::loot::ItemTagNames;
 
 impl sunrise_world::loot::LootTags for Items {
@@ -11,6 +11,7 @@ impl sunrise_world::loot::LootTags for Items {
             "entity_type" => TagRegistry::EntityType,
             "worldgen/biome" => TagRegistry::Biome,
             "enchantment" => TagRegistry::Enchantment,
+            "instrument" => TagRegistry::Instrument,
             "worldgen/structure" => TagRegistry::Structure,
             "potion" => TagRegistry::Potion,
             "damage_type" => TagRegistry::DamageType,
@@ -50,6 +51,10 @@ impl sunrise_world::loot::LootTags for Items {
             "block" => self.block_tags.get(tag).is_some_and(|m| m.contains(id)),
             "fluid" => self.fluid_tags.get(tag).is_some_and(|m| m.contains(id)),
             "entity_type" => self.entity_type_tags.contains(tag, id),
+            registry if PredicateNames::REGISTRIES.contains(&registry) => self
+                .predicate_names
+                .as_ref()
+                .is_some_and(|names| names.in_tag(registry, tag, id)),
             _ => self
                 .members(registry, tag)
                 .is_some_and(|members| members.iter().any(|member| member == id)),
@@ -88,6 +93,29 @@ mod tests {
             (TagRegistry::Item, "item", "minecraft:stick"),
             (TagRegistry::Block, "block", "minecraft:stone"),
             (TagRegistry::Fluid, "fluid", "minecraft:water"),
+            (TagRegistry::Biome, "worldgen/biome", "minecraft:plains"),
+            (
+                TagRegistry::Enchantment,
+                "enchantment",
+                "minecraft:unbreaking",
+            ),
+            (
+                TagRegistry::Instrument,
+                "instrument",
+                "minecraft:ponder_goat_horn",
+            ),
+            (
+                TagRegistry::Structure,
+                "worldgen/structure",
+                "minecraft:pillager_outpost",
+            ),
+            (TagRegistry::Potion, "potion", "minecraft:water"),
+            (TagRegistry::DamageType, "damage_type", "minecraft:arrow"),
+            (
+                TagRegistry::WorldClock,
+                "world_clock",
+                "minecraft:overworld",
+            ),
         ] {
             items.set_tags(
                 kind,

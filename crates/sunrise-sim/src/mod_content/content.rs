@@ -734,7 +734,9 @@ impl NewBlock<'_> {
 
     /// Vanilla caches occlusion using the outline at BlockPos.ZERO, not the block-local outline.
     fn declared_occlusion(&self, index: usize, shape: &VoxelShape) -> VoxelShape {
-        self.offset_limits[index].map_or_else(
+        // A still outline (`outline_offset: false`) is cached where it was declared.
+        let still = self.decl.properties.outline_offset == Some(false);
+        self.offset_limits[index].filter(|_| !still).map_or_else(
             || shape.clone(),
             |limits| {
                 let [x, y, z] = sunrise_core::random::column_offset(limits, 0, 0);
@@ -768,6 +770,7 @@ struct NewItem {
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
     items: Vec<NewItem>,
+    item_registration_order: Vec<String>,
     /// Every vanilla item id, including items omitted from the search tab.
     vanilla_items: BTreeSet<String>, // LOOKUP
     effects: Vec<&'a MobEffect>,

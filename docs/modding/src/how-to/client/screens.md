@@ -143,8 +143,15 @@ A refused click sends the authoritative offers and contents again to correct the
 
 `Ok(None)` means the handle is no longer current, doesn't belong to the local player, or isn't a
 merchant menu. An open merchant menu can return `Ok(Some(vec![]))` before the offers arrive.
+
 `Err(LevelReadError::Unavailable)` means the snapshot couldn't be read. The call doesn't select
 an offer, buy anything, or send packets; the server still decides every trade.
+
+`menu.selected_trade(host)` reads which offer is selected on that menu, and
+`menu.select_trade(host, index)` selects one as pressing its trade button does, moving the
+selection hint, predicting the payment move, and attempting the normal `SelectTrade` send path
+(a packet hook can still cancel sending, and server corrections win); an index past the offers
+is refused.
 
 ## Frame coordinates
 
@@ -330,6 +337,17 @@ a single-slot drag hides all of the slot's contents. Custom backgrounds do not s
 the icon. A local slot move carries the icon with it, and a local hide suppresses it.
 Drawing uses the current GUI atlas without allocating for the lookup and uses its
 missing-texture sprite for an unknown name.
+
+## Mod container backgrounds
+
+`MenuScreen::new(layout)` dims the world behind the menu. Use
+`MenuScreen::new(layout).without_background_dim()` to keep the world bright
+for this opening. This skips the fullscreen background and its
+`screen_transparent_background` hook. The panel, slots and labels still draw.
+
+Set `own_background: true` in `MenuScreenLayout` to draw your own panel and
+slot frames with `with_draw`. You can combine the two settings or use either
+on its own.
 
 ## Mod container title and inventory labels
 

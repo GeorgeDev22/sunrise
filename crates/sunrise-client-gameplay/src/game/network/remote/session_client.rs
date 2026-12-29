@@ -334,10 +334,12 @@ impl crate::game::ClientGame<'_> {
             // old one, which must still read its existing chunks during Unload.
             let epoch = sunrise_gameplay_common::game::native_lifecycle_common::fresh_epoch();
             let handle = mod_api::LevelRef::new(epoch, level_key);
+            // `World.random` and `Particles::level_random` both stand for this level's one `Level.random`.
+            let random_seed = sunrise_level::random_source::unique_seed();
             let mut world =
                 sunrise_gameplay_common::game::native_hooks::block_entity_on_load::world_for_mods(
                     self.common.res.facts().air,
-                    spawn.seed,
+                    random_seed,
                 );
             world.shape = format.shape;
             r.constructing_level = Some(ConstructingClientLevel {
@@ -358,6 +360,11 @@ impl crate::game::ClientGame<'_> {
             self.unload_client_level(lp);
             self.apply_respawn_roles(lp, &spawn.dimension, roles.take());
             self.forget_all_remote_columns(lp);
+            // The old level's Unload has drawn its last from the old stream.
+            sunrise_core::random::RandomSource::set_seed(
+                self.client.particles.0.level_random(),
+                random_seed,
+            );
             Some(level)
         };
         // Keep the retiring level's metadata in place until its Unload has returned.
@@ -406,6 +413,7 @@ impl crate::game::ClientGame<'_> {
         self.client.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
         r.predictions.clear();
+        r.abandoned_uses.clear();
         self.set_local_mode_with_previous(lp, mode, previous);
         debug_assert!(!same || lp.common.lv.dim() == Dim::named(&spawn.dimension));
         self.build_level_environments();
@@ -505,6 +513,8 @@ impl crate::game::ClientGame<'_> {
             matches!(entry, RemoteDimensionEntry::Login),
             same,
         );
+        // handleLogin / handleRespawn: the new player exists before any position packet.
+        self.client_publish_local_player();
         // handleLogin / handleRespawn: LocalPlayer.setPortalCooldown, so a
         // player who arrives standing in a portal gets no overlay from it.
         lp.common.pl.portal_player.cooldown = spawn.portal_cooldown;
@@ -1349,6 +1359,9 @@ impl crate::game::ClientGame<'_> {
             sent_info: init.sent_info,
             group_count: init.group_count,
             predictions: HashMap::new(),
+            use_prediction: None,
+            item_slot_prediction: false,
+            abandoned_uses: Vec::new(),
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),
             craft_result: None,

@@ -508,7 +508,9 @@ impl crate::game::ClientGame<'_> {
     }
     /// `C::PlayerInfoRemove`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_player_info_remove_packet(&mut self, p: play::PlayerInfoRemove) {
-        for u in &p.uuids {
+        // `Minecraft.player` outlives its own list entry; login and disconnect retire its record.
+        let own = self.client_own_profile_uuid();
+        for u in p.uuids.iter().filter(|u| Some(**u) != own) {
             self.client.replicas.retire_player_record(*u);
         }
         if let Some(r) = self.client.remote.as_mut() {
@@ -520,7 +522,9 @@ impl crate::game::ClientGame<'_> {
                 r.chat_validators.remove(&u);
                 r.skin_textures.remove(&u);
                 r.listed.remove(&u);
-                r.attachments.remove(&Holder::Player(u));
+                if Some(u) != own {
+                    r.attachments.remove(&Holder::Player(u));
+                }
             }
         }
     }
@@ -926,24 +930,9 @@ impl crate::game::ClientGame<'_> {
         if let Ok(slot) = usize::try_from(p.slot) {
             self.remote_hand_slot_set(lp, slot, changed);
         }
-        match p.slot {
-            0..=35 => lp.common.pl.inventory[p.slot as usize] = stack,
-            36..=39 => lp.common.pl.armor[3 - (p.slot - 36) as usize] = stack,
-            // Inventory.EQUIPMENT_SLOT_MAPPING: SLOT_OFFHAND, SLOT_BODY_ARMOR, SLOT_SADDLE.
-            40 => lp.common.pl.offhand = stack,
-            41 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::BODY, stack);
-            }
-            42 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::SADDLE, stack);
-            }
-            _ => {}
+        // Inventory.setItem: a slot past the player's own is ignored.
+        if let Ok(slot) = u32::try_from(p.slot) {
+            self.client_set_inventory_slot(lp, slot, stack);
         }
         self.remote_synced_since(lp, &before);
     }

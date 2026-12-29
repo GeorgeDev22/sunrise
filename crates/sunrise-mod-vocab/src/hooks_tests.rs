@@ -69,6 +69,40 @@ fn resident_visitors_refuse_without_calling_a_listener_when_the_backend_is_absen
 }
 
 #[test]
+fn block_entity_set_ticking_is_a_server_handle_write() {
+    // Must type-check for every server host and refuse cleanly when no backend answers.
+    struct NoWorld;
+    impl Host for NoWorld {}
+    mod_api::impl_host_areas!(NoWorld);
+    impl ServerHost for NoWorld {}
+    mod_api::impl_server_host_areas!(NoWorld);
+
+    fn set_ticking(
+        host: &mut dyn ServerHost,
+        entity: BlockEntityRef,
+        ticking: bool,
+    ) -> Result<bool, BlockEntityError> {
+        entity.set_ticking(host, ticking)
+    }
+    let mut fake = FakeHost::new();
+    let level = fake.level.level();
+    fake.level.block_entity([0, 64, 0]);
+    let entity = crate::prelude::BlockEntitiesHost::block_entity(&fake, level, [0, 64, 0]).unwrap();
+    assert_eq!(
+        set_ticking(&mut NoWorld, entity, false),
+        Err(BlockEntityError::Stale)
+    );
+    assert_eq!(
+        set_ticking(&mut fake, entity, false),
+        Err(BlockEntityError::Stale)
+    );
+    assert_eq!(
+        set_ticking(&mut fake, entity, true),
+        Err(BlockEntityError::Stale)
+    );
+}
+
+#[test]
 fn chat_line_exposes_text_conversion_failure() {
     // This function must type-check for every client host, so callers can
     // propagate a refused text conversion instead of losing the error.
@@ -1331,9 +1365,19 @@ fn level_world_controls_take_a_server_host(server: &mut dyn ServerHost, level: L
     let _ = level.set_world_border_size(server, 100.0, 20);
     let _ = level.set_world_border_damage(server, 0.2, 5.0);
     let _ = level.set_world_border_warning(server, 5, 300);
+    let _: Option<(f64, f64)> = level.world_border_damage(server);
+    let _: Option<(i32, i32)> = level.world_border_warning(server);
     let _ = level.set_weather(server, 0, 6000, true, false);
     let _ = level.set_weather_levels(server, 1.0, 0.0);
     let _ = server.set_tick_rate(40.0);
+}
+
+#[test]
+fn fake_host_declines_world_border_damage_and_warning() {
+    let host = FakeHost::default();
+    let level = LevelRef::new(WorldEpoch::new(1), DimensionKey::OVERWORLD);
+    assert_eq!(level.world_border_damage(&host), None);
+    assert_eq!(level.world_border_warning(&host), None);
 }
 
 /// Compile-only: mob spawning and the spawn policy as a mod calls them, the reads on any host

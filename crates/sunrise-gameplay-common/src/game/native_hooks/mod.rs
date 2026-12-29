@@ -57,7 +57,7 @@ pub use mod_api::{
     BlockRim, ClientPacket, ClientPayload, ColoredLight, ContainerLootFilled, ExplosionStart,
     ItemFished, LootDrops, PanelEvent, PortalShape, ScreenView,
 };
-pub use mod_api::{Despawn, Identifier, MobRef, PermissionLevel, RailShape};
+pub use mod_api::{Despawn, Identifier, MobRef, PermissionLevel, RailShape, SignDefaultText};
 pub use std::{
     fs,
     path::{Path, PathBuf},
@@ -295,6 +295,7 @@ pub mod block_tool_modification;
 pub mod block_use_item_on;
 pub mod block_use_without_item;
 pub mod bonemeal;
+mod bonemeal_guard;
 pub mod bounce_restitution;
 pub mod break_progress_positions;
 pub mod build_creative_mode_tab_contents;

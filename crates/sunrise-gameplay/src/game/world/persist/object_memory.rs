@@ -188,6 +188,7 @@ impl crate::game::ServerGame<'_> {
                 kind,
                 &mut base,
                 self.common.pack.assets.registry,
+                self.common.res.items(),
                 random,
             );
             (base, mob, synced)
@@ -197,6 +198,7 @@ impl crate::game::ServerGame<'_> {
                 self.common.res.mob_types(),
                 id,
                 Some(self.common.pack.assets.registry),
+                self.common.res.items(),
                 random,
             )?
         };
@@ -264,7 +266,9 @@ impl crate::game::ServerGame<'_> {
         let Some(position) = entity_nbt::position(&tag) else {
             return;
         };
-        let Some(mut item) = entity_nbt::item_entity_from_nbt(&tag, position, bob) else {
+        let Some(mut item) =
+            entity_nbt::item_entity_from_nbt(&tag, position, bob, self.common.res.items())
+        else {
             return;
         };
         let uuid = uuid.unwrap_or(fresh);
@@ -338,7 +342,13 @@ impl crate::game::ServerGame<'_> {
         self.restore_portal_cooldown(lp, id, tag);
         let mut random = random_source::fresh_entity_random();
         let own_uuid = uuid.unwrap_or_else(|| sunrise_sim::save::insecure_uuid(&mut random));
-        let raw = remembered_tags_raw(tag, entity_nbt::PROJECTILE_OWNS);
+        let raw = if p.arrow_type.is_some() {
+            let mut kept = tag.clone();
+            entity_nbt::sanitize_custom_name(&mut kept);
+            Some(kept)
+        } else {
+            remembered_tags_raw(tag, entity_nbt::PROJECTILE_OWNS)
+        };
         let Some(parts) = Self::loaded_parts(
             tag,
             id,
@@ -385,9 +395,12 @@ impl crate::game::ServerGame<'_> {
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
     ) {
-        if let Some((mut p, in_block)) =
-            entity_nbt::arrow_from_nbt(&tag, player_uuid, crate::game::dispenser::tipped_effect)
-        {
+        if let Some((mut p, in_block)) = entity_nbt::arrow_from_nbt(
+            &tag,
+            player_uuid,
+            crate::game::dispenser::tipped_effect,
+            self.common.res.items(),
+        ) {
             if let Some(a) = p.arrow.as_mut() {
                 a.last_state = in_block.and_then(|t| self.state_from_nbt(&t));
             }
@@ -417,7 +430,7 @@ impl crate::game::ServerGame<'_> {
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
     ) {
-        if let Some(p) = entity_nbt::fireball_from_nbt(&tag, player_uuid) {
+        if let Some(p) = entity_nbt::fireball_from_nbt(&tag, player_uuid, self.common.res.items()) {
             self.admit_loaded_projectile(lp, kind, &tag, uuid, p);
         }
     }
@@ -512,7 +525,7 @@ impl crate::game::ServerGame<'_> {
         tag: Tag,
         uuid: Option<[i32; 4]>,
     ) {
-        if let Some(n) = entity_nbt::trident_from_nbt(&tag) {
+        if let Some(n) = entity_nbt::trident_from_nbt(&tag, self.common.res.items()) {
             let mut t = sunrise_sim::thrown_trident::ThrownTrident::from_nbt(
                 n,
                 &tag,
@@ -547,7 +560,9 @@ impl crate::game::ServerGame<'_> {
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
     ) {
-        if let Some(r) = entity_nbt::firework_rocket_from_nbt(&tag, player_uuid) {
+        if let Some(r) =
+            entity_nbt::firework_rocket_from_nbt(&tag, player_uuid, self.common.res.items())
+        {
             let id = self.take_entity_id();
             let rocket = sunrise_gameplay_common::game::fireworks::Rocket::from_nbt(r);
             let uuid = with_constructor_uuid(uuid).unwrap_or_default();
@@ -671,6 +686,7 @@ impl crate::game::ServerGame<'_> {
             b.items = sunrise_sim::save::decode_items(
                 tag.get("Items"),
                 sunrise_gameplay_common::game::boats_common::CHEST_SLOTS,
+                self.common.res.items(),
             );
         }
         // AbstractBoat.readAdditionalSaveData: the lead's holder.
@@ -706,8 +722,11 @@ impl crate::game::ServerGame<'_> {
         let mut tag = tag;
         let riders = self.take_passengers(lp, &mut tag);
         let id = candidate_entity_id(self.server.next_entity);
-        let (mut c, _, _) =
-            sunrise_gameplay_common::game::minecarts::Minecart::from_nbt(&tag, kind)?;
+        let (mut c, _, _) = sunrise_gameplay_common::game::minecarts::Minecart::from_nbt(
+            &tag,
+            kind,
+            self.common.res.items(),
+        )?;
         sunrise_gameplay_common::game::minecarts::forget_unreadable_display(&mut c, |t| {
             self.state_from_nbt(t).is_some()
         });
@@ -766,7 +785,7 @@ impl crate::game::ServerGame<'_> {
         mut tag: Tag,
         mount: Option<u32>,
     ) -> Option<u32> {
-        if !self.retain_feature_eligible_entity_tree(&mut tag) {
+        if !self.retain_spawnable_entity_tree(&mut tag) {
             return None;
         }
         self.load_mob_tree(lp, tag, mount)

@@ -17,7 +17,9 @@ use sunrise_core::{
 };
 use sunrise_gameplay::teleport_transition::{Pose, Transition, absolute_pitch};
 use sunrise_gameplay_common::game::entity_initialization_common::EntityInitializationCommonGameExt1 as _;
-use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
+use sunrise_gameplay_common::game::native_entity_refs_common::{
+    body_family, store_family, store_kind_id,
+};
 use sunrise_gameplay_common::game::resident_state::{LevelBodies, LivingCold};
 use sunrise_sim::{
     lan::{
@@ -2677,6 +2679,12 @@ impl GameTransferSteps<'_, '_> {
             })
             .collect();
         if let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from) {
+            for (src, _, _, _, family, _) in &mut moves {
+                // A summoned or loaded leash knot is held with the plain entities, not with the knots a lead tied.
+                if *family == Family::Knot && source.bodies.others.contains(*src) {
+                    *family = Family::Other;
+                }
+            }
             for (&(src, dst, old, _, family, _), carried) in moves.iter().zip(carried) {
                 let left = source.portals.entities.remove(&old).map(|s| s.cooldown);
                 if family == Family::Boat
@@ -3297,15 +3305,16 @@ impl GamePublisher<'_, '_, '_> {
             .position(|&(id, _)| id == new)
             .map(|index| self.arrivals.swap_remove(index).1);
         in_level(self.game, self.lp, dim, |g, lp| {
-            let Some((kind, family)) = lp
-                .common
-                .lv
-                .store
-                .base(key)
-                .and_then(|base| Some((store_kind_id(base.kind)?, store_family(base.kind)?)))
-            else {
+            let Some((kind, family)) = lp.common.lv.store.base(key).and_then(|base| {
+                Some((
+                    store_kind_id(base.kind)?,
+                    body_family(&lp.common.lv.bodies, key, base.kind)?,
+                ))
+            }) else {
                 return;
             };
+            // `BlockAttachedEntity.setPos`: it stands at its own place on the block it is sent to.
+            g.attach_to_block(lp, key, node.dest_pose.position);
             // Not in the level until it joins: a spawn inside its construction must not announce it first.
             g.common.native_lifecycle.admitting_joins.push(new);
             let constructed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

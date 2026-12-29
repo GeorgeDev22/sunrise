@@ -25,17 +25,14 @@ impl crate::game::ServerGame<'_> {
         give: bool,
         recipes: &[String],
     ) -> i32 {
-        let (recipes, custom_count) = self.change_mod_crafting_recipes(lp, give, recipes);
         if give {
-            if custom_count != 0 {
-                self.invalidate_mod_book_placement_knowledge(lp);
-            }
-            return custom_count + self.award_recipes(lp, &recipes) as i32;
+            return self.award_recipes(lp, recipes) as i32;
         }
         let index = &server_world_stations!(self).recipe_index;
-        let removed = lp.pl.data.recipe_book.remove_recipes(index, &recipes);
-        let count = custom_count + removed.len() as i32;
-        if count != 0 {
+        let known = lp.pl.data.recipe_book.recipes.len();
+        let removed = lp.pl.data.recipe_book.remove_recipes(index, recipes);
+        let count = removed.len() as i32;
+        if lp.pl.data.recipe_book.recipes.len() != known {
             self.invalidate_mod_book_placement_knowledge(lp);
         }
         // A network player's client drops them from its book.
@@ -652,6 +649,9 @@ impl crate::game::ServerGame<'_> {
         let plan =
             self.prepare_knockback_credit(lp, id as i32, damage.attacker, lp.pl.combat.0.attack());
         let attack = lp.pl.combat.0.attack();
+        let lent_causer = self.causer_in_hit_level(lp, attack.attacker);
+        let decision =
+            crate::game::server_side::entity_server::causer_decision!(lp; self, lent_causer);
         let hit_dim = lp.common.lv.dim();
         let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         let Some(mut base) = lp.common.lv.store.base(key).copied() else {
@@ -662,9 +662,15 @@ impl crate::game::ServerGame<'_> {
         else {
             return false;
         };
-        let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
+        if !lp.common.lv.bodies.mobs.contains(key) {
             return false;
-        };
+        }
+        crate::game::server_side::entity_server::victim_and_causer!(lp;
+            self,
+            key,
+            lent_causer,
+            decision => mob, lend
+        );
         let (queued, old_health) = (mob.outbox.len(), synced.health());
         let hurt = mob.damage(
             &mut base,
@@ -673,7 +679,7 @@ impl crate::game::ServerGame<'_> {
                 self,
                 attack,
                 &mut credit,
-                None
+                lend
             ),
             amount,
             damage,
@@ -831,6 +837,7 @@ impl crate::game::ServerGame<'_> {
         by: Option<Target>,
         cause: Option<Target>,
         from: Option<[f64; 3]>,
+        tracked: bool,
     ) -> bool {
         match target {
             // The causing mob is the one the hit is credited to and thorns
@@ -865,8 +872,12 @@ impl crate::game::ServerGame<'_> {
                         if let Some(name) = named {
                             g.note_direct_entity(lp, ty, name);
                         }
+                        let earlier = damage_broadcasts(lp);
                         let hurt =
                             g.hurt_player_from(lp, amount, from, ty, attacker, creative_source);
+                        if !tracked {
+                            drop_damage_broadcast(lp, earlier);
+                        }
                         if hurt && let Some(credit) = by_player {
                             lp.pl.combat.0.note_hurt_by_player(credit, now);
                         }
@@ -1120,6 +1131,37 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 
-use sunrise_gameplay_common::game::mod_crafting_commands::ModCraftingCommandsGameExt1 as _;
-
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+
+fn is_damage_broadcast(event: &sunrise_sim::motion::MotionEvent) -> bool {
+    matches!(
+        event,
+        sunrise_sim::motion::MotionEvent::Health(
+            sunrise_sim::health::HealthEvent::DamageBroadcast { .. }
+        )
+    )
+}
+
+/// The damage broadcasts the player in place has yet to publish.
+fn damage_broadcasts(lp: &crate::game::server_side::ServerTurn) -> usize {
+    lp.common.pl.player.as_ref().map_or(0, |p| {
+        p.events.iter().filter(|e| is_damage_broadcast(e)).count()
+    })
+}
+
+/// Unqueue the broadcast a hit added after the `earlier` ones.
+fn drop_damage_broadcast(lp: &mut crate::game::server_side::ServerTurn, earlier: usize) {
+    let Some(player) = lp.common.pl.player.as_mut() else {
+        return;
+    };
+    let added = player
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| is_damage_broadcast(e))
+        .nth(earlier)
+        .map(|(i, _)| i);
+    if let Some(i) = added {
+        player.events.remove(i);
+    }
+}

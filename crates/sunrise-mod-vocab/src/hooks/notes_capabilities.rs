@@ -61,7 +61,8 @@ pub trait Notes {
 - `ItemPart::use_on` and `use_item` run on both sides (`HostSide`), version 2, with
   `Option<InteractionResult>` answers. `None` defers; `Some` replaces the template.
   Consuming answers end the client's hand loop: `Success` swings client-side, `SuccessServer`
-  server-side, `Consume` never. Client hosts permit reads/effects, not authoritative writes.
+  server-side, `Consume` never. Client hosts permit reads/effects and, in a block use's `use_on`,
+  the `predict_*` writes; never authoritative writes.
 
 - A block's own item-use behaviour on both sides: attach a `BlockPart` and implement
   `use_item_on(host: HostSide, event) -> Option<InteractionResult>`. `event.state` keys the per-state
@@ -104,7 +105,7 @@ pub trait Notes {
   fourth event phase. The Part sees the captured state's key and the hand's optional stack.
   `Some` replaces the template; `None` lets it run. Consuming results trigger DEFAULT_BLOCK_USE
   on the server. `Pass`, `Fail` and `TryWithEmptyHand` continue to the item without retrying.
-  A client Part has reads and local effects, and cannot suppress the ordinary server request.
+  A client Part has reads, local effects and `predict_*` writes, and cannot suppress the ordinary server request.
   Prediction keeps the ordinary path for a refused payload and discards a stale result.
 
 - Breaking and placing a block, on the server for every player: `break_block` hears a player break a
@@ -171,6 +172,11 @@ pub trait Notes {
 - `native_set_block`, a server-side `Game` helper that replaces a state in the current dimension through
   `Level.setBlock`. It accepts vanilla's neighbour and shape flags and returns whether a block changed; a block with a
   block entity gets one. `UPDATE_CLIENTS` sends the update; `UPDATE_INVISIBLE` suppresses notification only on the client, as in `Level.setBlock`. Hooks holding only `GameLevel` cannot call it yet.
+
+- `LevelWriteHost::game_event` emits `Level.gameEvent(event, at, context)` in the level's dimension from a block
+  hook, with the position, source entity and affected-state checks of `LevelRef::game_event`. The event posts once the
+  write that runs the hook is done (at the commit of an open transaction), and the source must be live then. A
+  malformed or unknown event key, a position outside the world and a client are refused.
 
 - `LevelWriteHost::play_sound` queues a sound for nearby players in the level's dimension, including during a
   guest's turn. Pass a valid namespaced event key, a `SOUND_SOURCES` index, position, volume and pitch.
@@ -307,7 +313,7 @@ pub trait Notes {
   (`DiodeBlock.updateNeighborsInFront`). Both act on the level in place and are refused elsewhere.
 
 - Item behaviour, on the server for every player: `hurt_enemy` hears a player's hit land on a mob with the
-  held stack, `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
+  held stack (a hit on an Ender Dragon part as a hit on the dragon), `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
   the stack is the place `ItemPlace::PlayerSlot { player, slot }`, read and written as any item place, and
   `living_equipment_change` hears an equipment slot take a different stack.
 
