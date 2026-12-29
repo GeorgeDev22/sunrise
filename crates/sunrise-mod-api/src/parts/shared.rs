@@ -127,6 +127,8 @@ pub struct PartRegistrar {
     pub(crate) block_entity_implicit_components: HashMap<String, Vec<(String, String)>>,
     pub(crate) block_entity_implicit_hooks:
         HashMap<String, mod_vocab::__private::RegisteredBlockEntityImplicitHooks>,
+    pub(crate) block_entity_menu_titles:
+        HashMap<String, mod_vocab::__private::RegisteredBlockEntityMenuTitle>,
     pub(crate) entity_attributes: Vec<EntityAttributeDeclaration>,
     pub(crate) world_fluids: Vec<(&'static str, (String, crate::WorldFluid))>,
     pub(crate) fluid_interactions: Vec<mod_vocab::__private::RegisteredFluidInteraction>,
@@ -199,6 +201,7 @@ impl PartRegistrar {
             block_entity_transforms: HashMap::new(),
             block_entity_implicit_components: HashMap::new(),
             block_entity_implicit_hooks: HashMap::new(),
+            block_entity_menu_titles: HashMap::new(),
             entity_attributes: Vec::new(),
             world_fluids: Vec::new(),
             fluid_interactions: Vec::new(),
@@ -475,6 +478,7 @@ pub(crate) fn install_registrar(
         block_entity_transforms: registrar.block_entity_transforms,
         block_entity_implicit_components: registrar.block_entity_implicit_components,
         block_entity_implicit_hooks: registrar.block_entity_implicit_hooks,
+        block_entity_menu_titles: registrar.block_entity_menu_titles,
         entity_attributes: registrar.entity_attributes,
         world_fluids: registrar.world_fluids,
         fluid_interactions: registrar.fluid_interactions,

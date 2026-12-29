@@ -951,7 +951,8 @@ doesn't have are left out):
 ```
 
 They come after vanilla's tabs, ten to a page; the
-buttons above the inventory turn the pages. The title is a lang key or English
+arrows in the window's top right corner and Page Up and Page Down turn the pages. A resource
+pack with Fabric API's `fabric:textures/gui/creative_buttons.png` redraws the arrows. The title is a lang key or English
 text: `"title": "itemGroup.ruby"` uses that key from the mod's lang files, and a
 lang file's `itemGroup.<mod id>.<file name>` (`creative_tab/gems.json` →
 `itemGroup.ruby.gems`) translates any title. As in Java, the search tab holds only what
@@ -1527,9 +1528,10 @@ block's declared container shape.
 For state-dependent admission, implement `BlockEntityPart::can_place_item`
 (vanilla's `Container.canPlaceItem`). Its `CanPlaceItemEvent` gives the server part the block
 entity's own `pos` and current block `state`, its saved data and slots, the queried slot index,
-and the offered stack. Parts shared by several blocks can branch on `state.block()`. To filter
-by a property without a Host in this query, resolve matching `BlockState` values in a hook with
-block metadata and keep them for comparison here. Returning
+the offered stack and the `face` it comes in through (`None` for an insert with no direction).
+Parts shared by several blocks can branch on `state.block()`. To filter by a property without
+a Host in this query, resolve matching `BlockState` values in a hook with block metadata and
+keep them for comparison here. Returning
 `Some(true)` or `Some(false)` replaces the declared rule for that slot; `None` keeps it. Face
 and input-slot rules and stack limits still apply. Hoppers and hopper minecarts, droppers,
 default `ITEMS` and `STORAGE` insertion, and nonempty offers from `/loot insert` and

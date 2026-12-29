@@ -9,11 +9,11 @@ use mod_api::{
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_core::position::BlockPos;
 use sunrise_game_data::block_entity_nbt;
+use sunrise_gameplay_common::game::api_values::slot_write;
 use sunrise_gameplay_common::game::container_loot_level::LootTarget;
 use sunrise_gameplay_common::game::native_block_entity_read::{
     loaded_block_entity, mod_item_slots, mod_payload, save_with_metadata, save_without_metadata,
 };
-use sunrise_items::items::ItemStack;
 use sunrise_level::block_entities::TakenType;
 use sunrise_level::containers::{BlockEntity, ModBlockEntity};
 use sunrise_sim::save;
@@ -225,6 +225,7 @@ impl ServerGame<'_> {
     }
 
     /// Change the lock through the same storage used by container opening and saving.
+    /// Ok(false) when it stays as it is, or for a type that has none.
     pub(in crate::game) fn block_entity_set_lock(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -234,9 +235,7 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        if matches!((lp.common.lv.world.block_lock(key), &lock), (None, None))
-            || matches!((lp.common.lv.world.block_lock(key), &lock), (Some(Tag::Compound(old)), Some(new)) if old == new)
-        {
+        if !lockable(&lp.common.lv.world, key) {
             return Ok(false);
         }
         let Some(mut tag) = lp
@@ -265,8 +264,12 @@ impl ServerGame<'_> {
                 tag.remove_str("lock");
             }
         }
+        let tag = Tag::Compound(tag);
+        if lp.common.lv.world.block_lock(key) == block_entity_nbt::lock(&tag) {
+            return Ok(false);
+        }
         self.journal_block_entity(lp, key);
-        lp.common.lv.world.set_block_lock(key, &Tag::Compound(tag));
+        lp.common.lv.world.set_block_lock(key, &tag);
         self.block_entity_updated(lp, key);
         self.container_changed(lp, key);
         Ok(true)
@@ -407,7 +410,7 @@ impl ServerGame<'_> {
         entity: BlockEntityRef,
         tx: &TransactionContext,
         slot: u32,
-        stack: Option<ItemStack>,
+        stack: Option<mod_api::ItemStack>,
     ) -> Result<bool, BlockEntityItemError> {
         if !self.transaction_context_is_current(tx) {
             return Err(BlockEntityItemError::InvalidContext);
@@ -419,25 +422,16 @@ impl ServerGame<'_> {
             .mod_block_entity_write_target(lp, key)
             .ok_or(BlockEntityItemError::Unavailable)?;
         mod_item_slots(&lp.common.lv.world, key, slot)?;
-        if let Some(stack) = &stack {
-            if stack.count == 0
-                || stack.item.as_ref() == "minecraft:air"
-                || self.items().get(&stack.item).is_none()
-            {
-                return Err(BlockEntityItemError::InvalidStack);
-            }
-            let limit = self.stack_max_size(stack);
-            if stack.count > limit {
-                return Err(BlockEntityItemError::StackTooLarge {
-                    count: stack.count,
-                    limit,
-                });
-            }
-        }
         let index = slot as usize;
-        if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref()
-            && !block_entity.has_opaque_item_slot(index)
+        let held = block_entity.items.get(index).and_then(Option::as_ref);
+        let stack = slot_write(stack.as_ref(), held, self.items())?;
+        if stack
+            .as_ref()
+            .is_some_and(|stack| stack.item.as_ref() == "minecraft:air")
         {
+            return Err(BlockEntityItemError::InvalidStack);
+        }
+        if held == stack.as_ref() && !block_entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         // A slot of a list already its full length: the journal keeps that slot, not the
@@ -515,7 +509,11 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        let nbt = Tag::Compound(mod_payload(data));
+        let mut data = mod_payload(data);
+        if !lockable(&lp.common.lv.world, key) {
+            data.remove_str("lock");
+        }
+        let nbt = Tag::Compound(data);
         if sunrise_game_data::nbt_path::too_deep(&nbt, 0) {
             return Ok(false);
         }
@@ -1030,6 +1028,11 @@ impl ServerGame<'_> {
     }
 }
 
+/// Whether the block entity at `key` keeps a container `lock`.
+fn lockable(world: &sunrise_level::world::World, key: (i32, i32, i32)) -> bool {
+    !matches!(world.block_entities.get(&key), Some(BlockEntity::Mod(entity)) if !entity.lockable())
+}
+
 /// The compound a merge (or, with `replace`, a replace) of `payload` loads over the block entity
 /// saved as `old`. A replace keeps the identity, position and published shapes, which are not
 /// the payload's to replace.
@@ -1183,6 +1186,7 @@ mod tests {
     use mod_api::TransactionError;
     use std::sync::Arc;
     use sunrise_gameplay_common::game::SideGame as _;
+    use sunrise_items::items::ItemStack;
     use sunrise_level::world::World;
     use sunrise_level::{chunk::Chunk, containers::ModBlockEntityFields};
     #[cfg(test)]
@@ -1928,7 +1932,12 @@ mod tests {
                                     .world
                                     .block_entities
                                     .insert((x, y, z), BlockEntity::EndGateway(Default::default()));
-                                assert!(game.gateway_enter(lp, [x, y, z]));
+                                let gateway = BlockPos::new(x, y, z);
+                                let contact = sunrise_sim::end_gateway::GatewayContact {
+                                    gateway,
+                                    event: gateway,
+                                };
+                                assert!(game.gateway_enter(lp, contact));
                                 assert!(!game.gateway_available(lp, [x, y, z]));
                             }
                         }
@@ -3157,8 +3166,6 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 
 use sunrise_gameplay_common::game::GameGameExt1 as _;
-
-use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1 as _;
 

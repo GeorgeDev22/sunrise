@@ -247,6 +247,9 @@ mod mob_hurt_cooldown_tests;
 #[path = "game/mobs/mob_landing_support_tests.rs"]
 mod mob_landing_support_tests;
 #[cfg(test)]
+#[path = "game/modding/native_anger_piglins_tests.rs"]
+mod native_anger_piglins_tests;
+#[cfg(test)]
 #[path = "game/modding/native_biome_tag_tests.rs"]
 mod native_biome_tag_tests;
 #[cfg(test)]

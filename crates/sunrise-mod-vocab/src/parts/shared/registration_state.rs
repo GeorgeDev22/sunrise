@@ -33,6 +33,8 @@ pub(crate) struct Installed {
     pub(crate) block_entity_implicit_components: HashMap<String, Vec<(String, String)>>,
     pub(crate) block_entity_implicit_hooks:
         HashMap<String, crate::parts::block_entities::RegisteredBlockEntityImplicitHooks>,
+    pub(crate) block_entity_menu_titles:
+        HashMap<String, crate::parts::block_entities::RegisteredBlockEntityMenuTitle>,
     pub(crate) entity_attributes: Vec<EntityAttributeDeclaration>,
     pub(crate) world_fluids: Vec<(&'static str, (String, crate::WorldFluid))>,
     pub(crate) fluid_interactions: Vec<crate::__private::RegisteredFluidInteraction>,

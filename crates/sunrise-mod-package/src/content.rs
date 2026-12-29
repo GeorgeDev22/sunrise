@@ -1339,6 +1339,8 @@ pub use references::{Findings, JarLayer, check_references};
 pub struct BlockEntityType {
     pub id: String,
     pub blocks: Vec<String>,
+    /// Whether its block entities keep the container `lock`.
+    pub lockable: bool,
 }
 
 /// a menu type the mod adds (vanilla's `MenuType`, NeoForge's

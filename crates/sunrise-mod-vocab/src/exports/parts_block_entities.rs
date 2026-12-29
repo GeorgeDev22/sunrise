@@ -8,4 +8,5 @@ mod __private {
         block_entity_ticker_selectors, block_entity_transforms, block_entity_type_listens,
         block_entity_types,
     };
+    pub use crate::parts::{RegisteredBlockEntityMenuTitle, block_entity_menu_title};
 }

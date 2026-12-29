@@ -1080,10 +1080,12 @@ fn allocated_ids_follow_mod_and_entry_order_after_vanilla() {
     mods[0].content.block_entity_types.push(BlockEntityType {
         id: "ruby:machine".into(),
         blocks: vec!["alpha:zblock".into()],
+        lockable: true,
     });
     mods[1].content.block_entity_types.push(BlockEntityType {
         id: "alpha:machine".into(),
         blocks: vec!["ruby:zblock".into()],
+        lockable: true,
     });
     for index in 0..2 {
         let plan = Plan::new(&base, &mods).unwrap();
