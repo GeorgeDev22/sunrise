@@ -2,11 +2,13 @@
 //!
 //! `SUNRISE_TICK_CORE=shared` turns it off. It is also off on a CPU with fast and slow cores, where a
 //! worker sent away from the tick's core may land on a slow one: that has not been measured.
+//!
+//! The pool keeps its size: `jobs` holds one worker back for near work, so one worker fewer on two cores left a single one for new terrain (72% fewer new chunks a second).
 
 #[cfg(target_os = "linux")]
-pub use linux::mark_tick_core;
+pub(crate) use linux::avoid_tick_core;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{avoid_tick_core, cpus_beside_tick};
+pub use linux::mark_tick_core;
 
 /// Records the calling tick thread's current CPU so pool workers avoid its physical core.
 #[cfg(not(target_os = "linux"))]
@@ -14,11 +16,6 @@ pub fn mark_tick_core() {}
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn avoid_tick_core() {}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn cpus_beside_tick() -> Option<usize> {
-    None
-}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -160,30 +157,6 @@ mod linux {
             own,
             applied: mask_without_core(&own, siblings),
         }
-    }
-
-    /// How many of the process's CPUs are left beside the tick thread's core, whichever core that is;
-    /// `None` while the workers share it.
-    pub(crate) fn cpus_beside_tick() -> Option<usize> {
-        if !enabled() {
-            return None;
-        }
-        Some(cpus_beside_largest_core(
-            &current_affinity()?,
-            thread_siblings,
-        ))
-    }
-
-    fn cpus_beside_largest_core(
-        allowed: &libc::cpu_set_t,
-        siblings: impl Fn(usize) -> Vec<usize>,
-    ) -> usize {
-        (0..CPU_SET_BITS)
-            // SAFETY: `cpu < CPU_SET_BITS` keeps the bit index within `allowed`.
-            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, allowed) })
-            .map(|cpu| cpu_count(&mask_without_core(allowed, &siblings(cpu))))
-            .min()
-            .unwrap_or(1)
     }
 
     fn same_cpus(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
@@ -357,22 +330,6 @@ mod linux {
             assert!(same_cpus(&second.applied, &cpu_set(&[2])));
             let third = masks_without_core(Some(second), second.applied, &paired(3));
             assert!(same_cpus(&third.applied, &taskset));
-        }
-
-        #[test]
-        fn the_pool_counts_the_cpus_beside_the_tick_core() {
-            let count = |cpus: &[usize]| cpus_beside_largest_core(&cpu_set(cpus), paired);
-            assert_eq!(count(&[0, 1, 2, 3, 4, 5, 6, 7]), 6);
-            // Two cores of two threads, then one whole core and half of another.
-            assert_eq!(count(&[0, 1, 4, 5]), 2);
-            assert_eq!(count(&[0, 1, 4]), 1);
-            // One core, which the workers share.
-            assert_eq!(count(&[0, 4]), 2);
-            // One thread a core: all but one, as `default_workers`.
-            assert_eq!(
-                cpus_beside_largest_core(&cpu_set(&[0, 1, 2, 3]), |cpu| vec![cpu]),
-                3
-            );
         }
 
         #[test]
