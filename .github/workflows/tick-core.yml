@@ -14,11 +14,18 @@ jobs:
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+        - name: base
+          ref: 4462ae43373ca0c797c1532cb01be49703a1edf2
+        - name: new
+          ref: 10a3c1c2bb719991c4e0af0bbbb30dbe79892b80
     steps:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-        ref: 4ea987c33957cb85184c386eb7a400feb3ab611b
+        ref: ${{ matrix.ref }}
     - id: rust
       run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
     - uses: dtolnay/rust-toolchain@master
@@ -35,7 +42,7 @@ jobs:
     - run: cargo build --locked --release --no-default-features -p sunrise-game --bin sunrise-client
     - uses: actions/upload-artifact@v7
       with:
-        name: server-new
+        name: server-${{ matrix.name }}
         path: target/release/sunrise-client
         retention-days: 7
   checks:
@@ -69,7 +76,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-        ref: 4ea987c33957cb85184c386eb7a400feb3ab611b
+        ref: 10a3c1c2bb719991c4e0af0bbbb30dbe79892b80
     - uses: actions/setup-python@v5
       with:
         python-version: '3.13'
@@ -158,6 +165,9 @@ jobs:
         - 3
         - 4
         - 5
+        speed:
+        - '5.6'
+        - '22'
     env:
       SUNRISE_NO_AUDIO: '1'
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -186,9 +196,7 @@ jobs:
         path: before
     - uses: actions/download-artifact@v4
       with:
-        name: server-rescans
-        run-id: '51666025662'
-        github-token: ${{ github.token }}
+        name: server-base
         path: base
     - uses: actions/download-artifact@v4
       with:
@@ -223,10 +231,10 @@ jobs:
 
         '
     - name: Each build in turn, there and back
-      run: "mkdir -p out; lscpu | grep 'Model name' | tee out/machine.txt\nfor d in base new; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done\norder='base new new base'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='new base base new'\nn=0; for run in $order; do n=$((n+1))\n  SUNRISE_BENCH_BIN=\"$PWD/$run\" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out \"out/$run-$n.json\" \\\n    --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed 5.6 | grep -E '^sunrise +' || true\ndone\ntest \"$(ls out/*.json | wc -l)\" = 4\n"
+      run: "mkdir -p out; lscpu | grep 'Model name' | tee out/machine.txt\nfor d in base new; do cp before/sunrise-bots before/sunrise-prepare before/sunrise-server $d/; chmod +x $d/*; done\norder='base new new base'; [ $((${{ matrix.round }} % 2)) = 0 ] && order='new base base new'\nn=0; for run in $order; do n=$((n+1))\n  SUNRISE_BENCH_BIN=\"$PWD/$run\" timeout 600 python3 tools/server_bench.py --servers sunrise --no-profile --out \"out/$run-$n.json\" \\\n    --behaviour explore --bots 16 --warmup 90 --seconds 60 --explore-speed ${{ matrix.speed }} | grep -E '^sunrise +' || true\ndone\ntest \"$(ls out/*.json | wc -l)\" = 4\n"
     - uses: actions/upload-artifact@v7
       if: ${{ !cancelled() }}
       with:
-        name: tick-core-${{ matrix.round }}
+        name: tick-core-${{ matrix.speed }}-${{ matrix.round }}
         path: out/*
         retention-days: 30
