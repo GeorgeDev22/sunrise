@@ -1,7 +1,7 @@
 use super::*;
 use sunrise_gameplay_common::game::command_registries::CommandRegistriesGameExt1 as _;
 use sunrise_gameplay_common::game::{api_values, load_conditions};
-use sunrise_items::items::{EntityTypeTags, LoadEntityTags};
+use sunrise_items::items::{EntityTypeTags, LoadEntityTags, PredicateNames};
 use {
     crate::game::server_side::global_loot_modifiers,
     sunrise_gameplay_common::game::native_data_maps_common::DataMaps,
@@ -956,17 +956,22 @@ impl crate::game::ServerGame<'_> {
         let providers = providers?;
         // Bind the world-owned registries' ordered tags against the admitted entries
         // (including datapack and mod biomes, enchantments, structures, and world clocks).
+        let structures = install_structure_ids(&mut items, structure_holders, &overlay);
         sunrise_gameplay_common::game::world_entry::bind_world_registry_tags(
             &mut items,
             root,
             &tag_files,
             &overlay,
             &biomes.table,
-            structure_holders.as_ref(),
+            Some(&structures),
         )?;
         if reload {
             items.retain_unbound_tags(self.items());
         }
+        items.predicate_names = Some(Arc::new(predicate_names(
+            &packed_registry_definitions,
+            &pack_tags,
+        )));
         let transformers = transformers?;
         let sources = sources?;
         let (candidate, context) = loot?;
@@ -1160,6 +1165,11 @@ impl crate::game::ServerGame<'_> {
         )?;
         loot.set_global_modifiers(modifiers);
         items.set_loot_generation(loot.generation_arc());
+        items.set_block_tables(self.common.res.items());
+        stations.trades.bind_modifiers(
+            items.loot_generation(),
+            &crate::game::loot_facts::generation_sources(&tag_generation, &items),
+        )?;
         let loot = Arc::new(loot);
         let (test_environments, test_instances) = if let Some(tables) = frozen_tests {
             tables
@@ -1256,6 +1266,25 @@ use sunrise_gameplay_common::game::native_data_bound::NativeDataBoundGameExt1 as
 
 use sunrise_gameplay_common::game::primary_items::PrimaryItemsGameExt1 as _;
 
+/// The world's ids and tags of the registries only an item predicate asks a roll about.
+fn predicate_names(
+    packed: &sunrise_sim::lan::data::PackRegistryDefinitions,
+    pack_tags: &sunrise_sim::lan::data::PackTags,
+) -> PredicateNames {
+    let mut names = PredicateNames::default();
+    let mut whole = packed.whole_ids();
+    for registry in PredicateNames::REGISTRIES {
+        if let Some(ids) = whole.remove(format!("minecraft:{registry}").as_str()) {
+            names.set_ids(registry, ids);
+        }
+        // ORDER-FREE: keyed inserts only
+        for (tag, members) in pack_tags.get(registry).into_iter().flatten() {
+            names.set_tag(registry, tag, members.iter().cloned());
+        }
+    }
+    names
+}
+
 /// This load's tag generation, rows in each registry's synced order, refused when a built-in damage type has no row.
 pub(in crate::game) fn bind_tag_generation(
     items: &Items,
@@ -1327,6 +1356,29 @@ pub(super) fn bind_loot_enchantment_tags(
         .map(|(_, id, _)| id)
         .collect();
     sunrise_world::tag_layers::load(root, "enchantment", tag_files, |id| admitted.contains(id))
+}
+
+/// Puts the world's structures in the registry the loot binds check a `HolderSet<Structure>` against;
+/// the prepared report lists vanilla's alone. Without a generator they are its names and the packs' files.
+fn install_structure_ids(
+    items: &mut Items,
+    holders: Option<std::collections::BTreeSet<String>>, // ORDER: sorted, as `Registries::ids` is
+    overlay: &sunrise_world::loot::PackOverlay<'_>,
+) -> std::collections::BTreeSet<String> {
+    const STRUCTURES: &str = "minecraft:worldgen/structure";
+    let structures = holders.unwrap_or_else(|| {
+        let packed = overlay.kind("worldgen/structure");
+        let prepared = items.component_registry.ids(STRUCTURES).iter().cloned();
+        prepared
+            .chain(packed.map(|(id, _)| id.to_owned()))
+            .collect()
+    });
+    Arc::make_mut(&mut items.component_registry)
+        .by_registry
+        .entry(STRUCTURES.to_owned())
+        .or_default()
+        .ids = structures.iter().cloned().collect();
+    structures
 }
 
 /// Each tag's members, as `registry_source` reads them.

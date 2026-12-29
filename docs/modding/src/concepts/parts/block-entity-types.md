@@ -246,7 +246,8 @@ differ as each line below says:
   capture paths that start from default extra fields (such as Ctrl + Pick Block) do not overlay it.
   Because `set_lock(None)` clears only the stored source lock while leaving any loaded `lock` in
   the payload, a cleared lock remains in the payload, is written back on chunk save, and returns
-  after a reload. Read the authoritative lock through `BlockEntityRef::lock`.
+  after a reload. Read the authoritative lock through `BlockEntityRef::lock`. A type declared with
+  `BlockEntityTypeBuilder::lockable(false)` has no lock, and the engine drops this field.
 - `CustomName`: the block's name, which chunk load records as plain text (leaving the raw tag in the
   payload) and `block_entity_set_name` updates. On chunk saves, `BlockEntityRef::data`, and
   `/data get`, the engine writes the stored name only when the payload has no `CustomName` of its

@@ -1470,6 +1470,9 @@ pub(in crate::game) fn register_block_entity_types(
                 .map(|kind| kind.id.clone())
         }),
     );
+    for kind in mods.iter().flat_map(|m| &m.content.block_entity_types) {
+        types.set_lockable(&kind.id, kind.lockable);
+    }
     let blocks = builtin.get("minecraft:block");
     let content_blocks: sunrise_core::fast_hash::FxHashSet<&str> = mods // LOOKUP
         .iter()

@@ -109,7 +109,7 @@ pub trait ItemsHost {
     /// Parse one complete SNBT compound as a saved `ItemStack.CODEC` item:
     /// `{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":5}}`
     /// (`stone` is `minecraft:stone`). `count` defaults to 1; a present number must be in
-    /// 1..=99 after Java’s `Number.intValue`. Unknown fields such as `Count` are ignored.
+    /// 1..=99, or up to a default size a mod raised past 99, after Java’s `Number.intValue`. Unknown fields such as `Count` are ignored.
     /// Trailing whitespace is allowed. The shared SNBT parser's structural rules apply,
     /// but no binary NBT byte quota is applied to the text. Bad syntax, an invalid item or
     /// component patch, and an unknown item return `None` and log the failure reason.
@@ -127,7 +127,8 @@ pub trait ItemsHost {
     /// `ComponentSerialization.CODEC` text components, canonical identifiers, and nested
     /// `ItemStackTemplate` objects. Transient components are omitted and prototype-equal
     /// components are elided. Returns [`ItemJsonError`] naming the failing field when the item
-    /// is unknown or air, `count` is outside `1..=99`, or a component cannot be encoded.
+    /// is unknown or air, `count` is outside `1..=99` (or a default size a mod raised past 99), or
+    /// a component cannot be encoded.
     #[forward_api_inputs]
     fn item_to_json(&self, stack: Option<&ItemStack>) -> Result<String, ItemJsonError>;
     /// Side: both.
@@ -136,14 +137,15 @@ pub trait ItemsHost {
     /// over `JsonOps`: `{}` decodes as `Ok(None)`, and
     /// `{"id":"...","count":N,"components":{...}}` decodes as `Ok(Some(stack))`, resolving
     /// item identifiers (outer and nested) and persistent component types against this side's
-    /// registries. `count` defaults to 1 and must be in `1..=99` after Java's `Number.intValue`;
+    /// registries. `count` defaults to 1 and must be in `1..=99`, or up to a default size a mod
+    /// raised past 99, after Java's `Number.intValue`;
     /// bare identifiers default to `minecraft:`; component removals use `"!id":{}`.
     ///
     /// Follows `JsonOps` type rules: booleans require JSON booleans, numbers require JSON
     /// numbers, `Unit` and removal payloads require JSON objects, and JSON `null` in optional
     /// record fields is treated as absent. Returns [`ItemJsonError`] naming the failing field on
     /// bad JSON, an unknown item or component, or a malformed value. Does not enforce resident
-    /// `max_stack_size` limits beyond `1..=99`; write boundaries check those separately.
+    /// `max_stack_size` limits beyond that range; write boundaries check those separately.
     #[forward_api_output]
     fn item_from_json(&self, json: &str) -> Result<Option<ItemStack>, ItemJsonError>;
     /// Side: both. Read the creative catalog against this world's active holders and flags.
@@ -488,13 +490,15 @@ pub trait ItemsBackendMut {
     /// Side: server.
     /// Puts up to `amount` of `resource` into slot `slot` of those `at`'s side reaches, as a hopper
     /// would (`canPlaceItem`, the slot's limit, the same item and components), in transaction
-    /// `tx`; what didn't fit.
+    /// `tx`; what didn't fit. When `hopper_ticked` is `Some(tick)`, applies vanilla's 7-or-8-tick
+    /// cooldown rule for a source hopper whose last `tickedGameTime` was `tick`.
     fn container_insert(
         &mut self,
         at: BlockSide,
         slot: usize,
         resource: &ItemResource,
         amount: u32,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Result<Option<ItemStack>, StackWriteError>;
     /// Side: server.
@@ -510,12 +514,14 @@ pub trait ItemsBackendMut {
     /// Side: server.
     /// Puts up to `amount` of `resource` into the slots `at`'s side reaches, as hoppers fill
     /// them, the slots holding it first and then the empty ones, in transaction `tx`, in one
-    /// pass: how much went in.
+    /// pass: how much went in. When `hopper_ticked` is `Some(tick)`, applies vanilla's 7-or-8-tick
+    /// cooldown rule for a source hopper whose last `tickedGameTime` was `tick`.
     fn container_insert_kind(
         &mut self,
         at: BlockSide,
         resource: &ItemResource,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64;
     /// Side: server.

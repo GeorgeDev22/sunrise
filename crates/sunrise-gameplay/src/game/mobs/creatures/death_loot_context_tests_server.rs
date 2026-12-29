@@ -181,6 +181,79 @@ impl mod_api::Hooks for Nested {
     }
 }
 
+/// What a dead mob leaves starts at its own position.
+#[test]
+#[ignore = "daily"]
+fn death_drops_start_at_the_feet() {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use sunrise_sim::mobs::Damage;
+    with_guests(|game| {
+        game.with_turn(|game, lp| {
+            game.server.next_entity = 1000;
+            let loot = load_loot(game);
+            game.server.server_loot.0.set(Some(Arc::new(loot)));
+            game.build_registries();
+            for (id, kind) in [(80, "minecraft:zombie"), (81, "minecraft:iron_golem")] {
+                let ty = game.res.mob_types().get(kind).unwrap().clone();
+                let mut victim = Mob::new(ty.clone(), 0.0);
+                victim.ai.last_hurt_by_player = 100;
+                victim.last_damage = Some((Damage::player([0.0; 3]), 0));
+                let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
+                let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                    &lp.common.lv.store,
+                    id,
+                )
+                .unwrap();
+                let credit = sunrise_gameplay_common::game::combat_common::PlayerCredit(12);
+                game.set_living_credit(lp, key, Some(credit));
+                game.mob_die(lp, &victim, &base, synced.read());
+            }
+            let lv = &lp.common.lv;
+            let items: Vec<_> = lv.bodies.items.iter().map(|(key, _)| key).collect();
+            let orbs: Vec<_> = lv.bodies.orbs.iter().map(|(key, _)| key).collect();
+            assert!(!items.is_empty() && !orbs.is_empty());
+            for key in items.into_iter().chain(orbs) {
+                assert_eq!(lv.store.base(key).unwrap().position(), Vec3::ZERO);
+            }
+        })
+    });
+}
+
+/// The horn's own instrument is no patch, so that horn is a plain one.
+#[test]
+#[ignore = "daily"]
+fn a_goats_horn_keeps_no_instrument_its_item_already_has() {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;
+    with_guests(|game| {
+        game.with_turn(|game, lp| {
+            game.server.next_entity = 1000;
+            let ty = game.res.mob_types().get("minecraft:goat").unwrap().clone();
+            let mut seen = [0; 2];
+            for id in (80..40_000).step_by(3001) {
+                admit(game, lp, id, &ty, Mob::new(ty.clone(), 0.0));
+                let own = sunrise_sim::mobs::goat::create_horn([0, 0, 0, id as i32], false)
+                    == "minecraft:ponder_goat_horn";
+                seen[usize::from(own)] += 1;
+                let before: Vec<_> = lp.common.lv.bodies.items.iter().map(|(k, _)| k).collect();
+                let horn = MobEvent::DropGoatHorn {
+                    mob: id,
+                    screaming: false,
+                    at: [0.0; 3],
+                    motion: [0.0; 3],
+                };
+                game.handle_mob_events(lp, vec![horn]).unwrap();
+                let (_, item) = (lp.common.lv.bodies.items.iter())
+                    .find(|(key, _)| !before.contains(key))
+                    .unwrap();
+                let plain = ItemStack::new("minecraft:goat_horn", 1);
+                assert_eq!(item.stack.same_item_same_components(&plain), own, "{id}");
+            }
+            assert!(seen[0] > 0 && seen[1] > 0, "both kinds were dropped");
+        })
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn death_loot_killer_is_not_the_acting_guest() {
