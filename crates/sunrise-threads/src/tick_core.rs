@@ -3,7 +3,7 @@
 //! `SUNRISE_TICK_CORE=shared` turns it off. It is also off on a CPU with fast and slow cores, where a
 //! worker sent away from the tick's core may land on a slow one: that has not been measured.
 //!
-//! The pool keeps its size: `jobs` holds one worker back for near work, so one worker fewer on two cores left a single one for new terrain (72% fewer new chunks a second).
+//! It costs new terrain where generation is the limit: on two cores 16 flying bots got about half the new chunks.
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::avoid_tick_core;

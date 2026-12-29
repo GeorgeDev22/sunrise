@@ -777,8 +777,9 @@ environment still applies.
 On Linux, the threads that generate and light terrain stay off the processor core that runs the server tick, so
 the tick doesn't share its caches with them. The limit follows the tick when the system moves it, and stays inside
 the CPUs that `taskset` or a container gives the server. With a single core, or a processor with fast and slow
-cores, nothing changes. `SUNRISE_TICK_CORE=shared` in the server's environment turns it off: the threads then use
-every core.
+cores, nothing changes. The threads have one core less, so a machine with few cores generates new terrain more
+slowly: with two cores and 16 players flying, about half as many new chunks arrived. `SUNRISE_TICK_CORE=shared` in
+the server's environment turns it off: the threads then use every core.
 
 ### Droppable mod payloads: `droppable_clientbound` and `droppable_serverbound`
 
