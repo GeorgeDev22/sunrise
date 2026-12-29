@@ -1,9 +1,7 @@
 //! Keep pool workers off the dedicated server tick thread's physical core on Linux.
 //!
-//! `SUNRISE_TICK_CORE=shared` turns it off. It is also off on a CPU with fast and slow cores, where a
-//! worker sent away from the tick's core may land on a slow one: that has not been measured.
-//!
-//! It costs new terrain where generation is the limit: on two cores 16 flying bots got about half the new chunks.
+//! Off unless the environment has `SUNRISE_TICK_CORE=own`: it costs new terrain where generation is the limit. On two
+//! cores 16 flying bots got about half the new chunks. Machines with more cores, or with fast and slow ones, are unmeasured.
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::avoid_tick_core;
@@ -52,18 +50,35 @@ mod linux {
     fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            let shared = std::env::var("SUNRISE_TICK_CORE")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("shared"));
-            !shared && crate::performance_cores().is_none()
+            let value = std::env::var_os("SUNRISE_TICK_CORE").unwrap_or_default();
+            let value = value.to_string_lossy();
+            asks_for_own_core(&value).unwrap_or_else(|| {
+                log::warn!(
+                    "Sunrise: SUNRISE_TICK_CORE is \"{value}\", not \"own\" or \"shared\", so the workers share the tick thread's core"
+                );
+                false
+            })
         })
+    }
+
+    /// Whether `SUNRISE_TICK_CORE` asks for a core without workers; `None` for a value it doesn't have.
+    fn asks_for_own_core(value: &str) -> Option<bool> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "own" => Some(true),
+            "" | "shared" => Some(false),
+            _ => None,
+        }
     }
 
     /// Records the calling tick thread's current CPU without changing its affinity.
     /// A changed CPU is published at most once per [`REPUBLISH_INTERVAL`].
     pub fn mark_tick_core() {
-        if !enabled() {
-            return;
+        if enabled() {
+            publish_tick_core();
         }
+    }
+
+    fn publish_tick_core() {
         // SAFETY: `sched_getcpu` takes no arguments and reads the calling thread's current CPU.
         let cpu = unsafe { libc::sched_getcpu() };
         if cpu < 0 || cpu as usize >= CPU_SET_BITS {
@@ -333,6 +348,19 @@ mod linux {
         }
 
         #[test]
+        fn the_workers_share_the_core_unless_asked() {
+            for (value, own) in [
+                ("", Some(false)),
+                ("shared", Some(false)),
+                ("own", Some(true)),
+                (" Own ", Some(true)),
+                ("1", None),
+            ] {
+                assert_eq!(asks_for_own_core(value), own, "{value:?}");
+            }
+        }
+
+        #[test]
         fn a_refused_move_is_tried_again() {
             std::thread::spawn(|| {
                 let start = Instant::now();
@@ -350,12 +378,9 @@ mod linux {
 
         #[test]
         fn spawned_thread_avoids_published_tick_core() {
-            if !enabled() {
-                return;
-            }
             let before = current_affinity().expect("sched_getaffinity");
             let _reset = ResetTickCpu(TICK_CPU.load(Ordering::Relaxed));
-            mark_tick_core();
+            publish_tick_core();
             let published = TICK_CPU.load(Ordering::Relaxed);
             assert!(published >= 0 && (published as usize) < CPU_SET_BITS);
             let after = current_affinity().expect("sched_getaffinity");

@@ -774,12 +774,14 @@ environment still applies.
 
 ### The tick's own core: `SUNRISE_TICK_CORE`
 
-On Linux, the threads that generate and light terrain stay off the processor core that runs the server tick, so
-the tick doesn't share its caches with them. The limit follows the tick when the system moves it, and stays inside
-the CPUs that `taskset` or a container gives the server. With a single core, or a processor with fast and slow
-cores, nothing changes. The threads have one core less, so a machine with few cores generates new terrain more
-slowly: with two cores and 16 players flying, about half as many new chunks arrived. `SUNRISE_TICK_CORE=shared` in
-the server's environment turns it off: the threads then use every core.
+On Linux, `SUNRISE_TICK_CORE=own` in the server's environment keeps the threads that generate and light terrain off the
+processor core that runs the server tick, so the tick doesn't share its caches with them. It's off by default. The
+limit follows the tick when the system moves it, and stays inside the CPUs that `taskset` or a container gives the
+server. With a single core nothing changes.
+
+The tick gets shorter, but the threads have one core less, and new terrain can arrive much more slowly: with two cores
+and 16 players flying, the average tick was 10% shorter and about half as many new chunks arrived. It wasn't measured
+on larger machines, or on a processor with fast and slow cores, where the threads may end up on the slow ones.
 
 ### Droppable mod payloads: `droppable_clientbound` and `droppable_serverbound`
 
