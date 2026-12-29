@@ -1,6 +1,7 @@
 //! What `LocationCheck` and `MatchBlock` read of a roll: its origin and level, and its
 //! block entity. Both loot engines evaluate these conditions here, so a block drop, a
 //! container fill and `LevelRef::roll_loot` follow the same rules.
+use super::item_predicates::{AdmittedNames, PredicateReader, PredicateWorld};
 use serde_json::Value;
 use sunrise_core::nbt::{Compound, Tag};
 
@@ -82,12 +83,12 @@ fn matchers_present(value: &Value) -> bool {
 /// `saveWithFullMetadata` (`NbtPredicate.matches`, `NbtUtils.compareNbt` with partial
 /// lists), then the component matchers against `BlockEntity.collectComponents`. A missing
 /// block entity fails any test it would answer; a predicate with neither test holds.
-/// `contains_tag(registry, tag, id)` answers the tags the component predicates name.
+/// `world` answers what the component predicates ask beyond the map.
 pub fn block_entity_matches(
     predicate: &Value,
     nbt: Option<&Tag>,
     components: impl FnOnce() -> Option<Compound>,
-    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
+    world: &dyn PredicateWorld,
 ) -> bool {
     if !predicate["nbt"].is_null() {
         let Some(pattern @ Tag::Compound(_)) = super::nbt_predicate_tag(&predicate["nbt"]) else {
@@ -100,66 +101,106 @@ pub fn block_entity_matches(
     if !matchers_present(&predicate["components"]) && !matchers_present(&predicate["predicates"]) {
         return true;
     }
-    components().is_some_and(|components| components_match(predicate, &components, contains_tag))
+    components().is_some_and(|components| components_match(predicate, &components, world))
 }
 
-/// `DataComponentMatchers.test` against a collected component map.
-///
-/// Every exact component (`DataComponentExactPredicate`) must be present and equal the
-/// expected one as decoded values (`from_component_tag`, the component's own codec), so
-/// `"stone"` and `"minecraft:stone"` are one id, while `minecraft:custom_data` keeps its tag
-/// types and tries no other number type. The partial predicates
-/// (`DataComponentPredicate`s) go through the evaluator item predicates use
-/// (`item_predicates::matches`), over the map as a stack's components.
+/// The matchers' test against a collected component map, for matchers whose owner keeps
+/// them as JSON; one that does not read holds for nothing.
 pub fn components_match(
     matchers: &Value,
     components: &Compound,
-    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
+    world: &dyn PredicateWorld,
 ) -> bool {
-    let exact = matchers["components"].as_object().into_iter().flatten();
-    for (id, want) in exact {
-        let id = full_id(id);
-        let Some(have) = components.get(&id.as_str().into()) else {
-            return false;
-        };
-        let want = if id == "minecraft:custom_data" {
-            super::nbt_predicate_tag(want)
-        } else {
-            super::json_tag(want)
-        };
-        let decode = |tag: &Tag| crate::component_value::source::from_component_tag(&id, tag).ok();
-        match (want.as_ref().and_then(decode), decode(have)) {
-            (Some(want), Some(have)) if want == have => {}
-            _ => return false,
-        }
-    }
-    let Some(partial) = matchers["predicates"]
-        .as_object()
-        .filter(|map| !map.is_empty())
-    else {
-        return true;
+    let reader = PredicateReader {
+        registries: &AdmittedNames,
+        typed: true,
     };
-    let predicates: serde_json::Map<String, Value> = partial
-        .iter()
-        .map(|(id, pattern)| (full_id(id), pattern.clone()))
-        .collect();
-    let predicate = serde_json::json!({ "predicates": predicates });
-    let stack = super::item_predicates::ComponentStack::new("minecraft:air", 1, components);
-    super::item_predicates::matches(&predicate, &stack, contains_tag)
+    matchers.as_object().is_some_and(|matchers| {
+        reader
+            .matchers(matchers, "")
+            .is_ok_and(|matchers| matchers.holds(components, world))
+    })
 }
 
-fn full_id(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
+/// The tag an exact predicate's JSON names for component `id`; custom data may be SNBT text.
+pub(super) fn expected_tag(id: &str, want: &Value) -> Option<Tag> {
+    if crate::custom_data::reads_text(id) {
+        super::nbt_predicate_tag(want)
     } else {
-        format!("minecraft:{id}")
+        super::json_tag(want)
     }
+}
+
+/// Equal tags, or equal values of `id`'s codec; a component without one is its tag.
+pub fn component_value_equals(id: &str, want: &Tag, have: &Tag) -> bool {
+    let decode = |tag: &Tag| crate::component_value::source::from_component_tag(id, tag);
+    want == have || matches!((decode(want), decode(have)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A level without tags or potions, where every item has `0` as its prototype.
+    struct Prototype(Compound);
+
+    impl PredicateWorld for Prototype {
+        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn stored(&self, _: &str, patch: &[(String, Option<Tag>)]) -> Compound {
+            crate::loot::copy::stack_components(Some(&self.0), patch)
+        }
+        fn potion_effects(&self, _: &str) -> Vec<(String, i32, i32)> {
+            Vec::new()
+        }
+    }
+
+    fn patch_only() -> Prototype {
+        Prototype(Compound::new())
+    }
+
+    /// A stored stack is its patch over its item's prototype.
+    #[test]
+    fn stored_stacks_read_their_items_prototype() {
+        let stored = Tag::compound([
+            ("slot", Tag::Int(0)),
+            (
+                "item",
+                Tag::compound([("id", Tag::String("minecraft:stone".into()))]),
+            ),
+        ]);
+        let components: Compound = [("minecraft:container".into(), Tag::List(vec![stored]))].into();
+        let prototypes = Prototype([("minecraft:max_stack_size".into(), Tag::Int(64))].into());
+        let holds = |size: i32| {
+            let matchers = json!({"predicates": {"container": {"items": {"contains": [
+                {"components": {"minecraft:max_stack_size": size}}]}}}});
+            components_match(&matchers, &components, &prototypes)
+        };
+        assert!(holds(64));
+        assert!(!holds(16));
+    }
+
+    /// A patch names `minecraft:damage` as `damage` too, set or removed.
+    #[test]
+    fn bare_patch_keys_replace_the_prototype_component() {
+        let stored = |components: &str| {
+            let snbt = format!("{{item:{{id:\"minecraft:iron_sword\",components:{components}}}}}");
+            sunrise_core::nbt::parse_snbt(&snbt).unwrap().0
+        };
+        let prototypes = Prototype([("minecraft:damage".into(), Tag::Int(0))].into());
+        let holds = |patch: &str, damage: i32| {
+            let components: Compound =
+                [("minecraft:container".into(), Tag::List(vec![stored(patch)]))].into();
+            let matchers = json!({"predicates": {"container": {"items": {"contains": [
+                {"components": {"minecraft:damage": damage}}]}}}});
+            components_match(&matchers, &components, &prototypes)
+        };
+        assert!(holds("{damage:7}", 7));
+        assert!(!holds("{damage:7}", 0));
+        assert!(!holds("{\"!damage\":{}}", 0));
+    }
 
     /// `LocationCheck`'s offset codec is `Codec.INT`: a fraction truncates, a 33-bit value
     /// wraps, a negative one stays negative, and a string refuses to load.
@@ -202,7 +243,7 @@ mod tests {
             Tag::compound([("k", Tag::Byte(1))]),
         )]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only());
         assert!(matches(json!({"components": {"custom_data": "{k:1b}"}})));
         assert!(matches(
             json!({"components": {"minecraft:custom_data": {"k": 1}}})
@@ -216,32 +257,31 @@ mod tests {
     #[test]
     fn a_missing_block_entity_fails_only_tests_that_read_it() {
         let none = || None;
-        let tags = &|_: &str, _: &str, _: &str| false;
         assert!(block_entity_matches(
             &json!({"blocks": "minecraft:chest"}),
             None,
             none,
-            tags
+            &patch_only()
         ));
         assert!(!reads_block_entity(&json!({"components": {}})));
         assert!(!block_entity_matches(
             &json!({"nbt": "{}"}),
             None,
             none,
-            tags
+            &patch_only()
         ));
         assert!(!block_entity_matches(
             &json!({"predicates": {"custom_data": "{}"}}),
             None,
             none,
-            tags
+            &patch_only()
         ));
         let chest = Tag::compound([("id", Tag::String("minecraft:chest".into()))]);
         assert!(block_entity_matches(
             &json!({"nbt": "{id:\"minecraft:chest\"}"}),
             Some(&chest),
             none,
-            tags
+            &patch_only()
         ));
     }
 
@@ -255,7 +295,7 @@ mod tests {
             ("minecraft:base_color".into(), Tag::String("red".into())),
         ]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only());
         assert_eq!(super::super::json_tag(&json!(3)), Some(Tag::Byte(3)));
         assert!(matches(
             json!({"components": {"damage": 3, "minecraft:base_color": "red"}})
@@ -290,7 +330,7 @@ mod tests {
             ]),
         )]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only());
         assert!(matches(
             json!({"predicates": {"minecraft:container": {"items": {
             "contains": [{"items": "minecraft:diamond", "count": {"min": 2}}]}}}})
@@ -308,7 +348,7 @@ mod tests {
         assert!(!components_match(
             &json!({"predicates": {"container": {"items": {"size": 0}}}}),
             &Compound::new(),
-            &|_, _, _| false
+            &patch_only()
         ));
     }
 

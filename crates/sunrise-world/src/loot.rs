@@ -6,6 +6,7 @@ pub mod conditions;
 pub mod eval;
 pub mod functions;
 pub mod global_modifiers;
+pub mod item_predicates;
 pub mod kinds;
 mod location;
 mod luck;
@@ -14,10 +15,12 @@ pub mod providers;
 pub mod roll_random;
 pub mod schema;
 pub mod tree;
+mod typed;
+pub use typed::with_nbt_text;
 pub mod visit;
 pub use location::{
-    LootLocation, block_entity_matches, components_match, location_offset, location_offset_tag,
-    reads_block_entity,
+    LootLocation, block_entity_matches, component_value_equals, components_match, location_offset,
+    location_offset_tag, reads_block_entity,
 };
 pub use luck::{MAX_BONUS_ROLLS, MAX_LUCK, bounded_luck, entry_weight, pool_rolls, weight_draw};
 pub mod number;
@@ -213,17 +216,6 @@ pub fn recipe_result_id(result: &Value) -> Option<&str> {
         _ => None,
     }
 }
-/// `CustomDataPredicate`: whether the SNBT or JSON `pattern` is a typed subset of the stack's custom data.
-pub fn custom_data_matches(pattern: &Value, data: Option<&sunrise_core::nbt::Compound>) -> bool {
-    let Some(Tag::Compound(pattern)) = nbt_predicate_tag(pattern) else {
-        return false;
-    };
-    let empty = sunrise_core::nbt::Compound::new();
-    let data = data.unwrap_or(&empty);
-    pattern
-        .iter()
-        .all(|(k, v)| sunrise_core::nbt::compare_nbt(v, data.get(k)))
-}
 /// A tag written in a data pack's JSON: SNBT text read whole, or JSON converted as `JsonOps.convertTo(NbtOps)` does.
 pub fn nbt_predicate_tag(value: &Value) -> Option<Tag> {
     match value {
@@ -276,8 +268,6 @@ mod loot_conditions;
 use loot_conditions::overlay_map;
 #[path = "loot_copy.rs"]
 pub mod copy;
-#[path = "loot_item_predicates.rs"]
-pub mod item_predicates;
 mod predicates;
 pub use predicates::load_predicates;
 
@@ -329,10 +319,6 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         root.hash(&mut hasher);
-        if let Ok(metadata) = root.join("registries.json").metadata() {
-            metadata.len().hash(&mut hasher);
-            metadata.modified().ok().hash(&mut hasher);
-        }
         overlay.conditions.hash(&mut hasher);
         let data = root.join("data");
         let mut namespaces: Vec<_> = fs::read_dir(&data)
@@ -361,7 +347,14 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         return Ok(tables);
     }
     let tables = load_resources::load_ordered_kind(root, overlay, "loot_table")?;
-    refuse(refused_entries("loot table", &tables, validate_loot_table))?;
+    let registry = std::cell::OnceCell::new();
+    refuse(refused_entries("loot table", &tables, |value| {
+        component_validation::validate_loot_table_with(
+            value,
+            &registry,
+            &crate::native_load_hooks::loot_registry,
+        )
+    }))?;
     let tables: LootTables = tables.into_iter().collect();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     // Another thread may have loaded the same tables meanwhile: keep one.
@@ -520,7 +513,14 @@ impl LootData {
         let slot_sources = types::load_files(root, overlay, "slot_source", |bytes| {
             serde_json::from_slice(bytes)
         })?;
-        let mut refused = refused_entries("item modifier", &modifiers, validate_item_modifier);
+        let registry = std::cell::OnceCell::new();
+        let mut refused = refused_entries("item modifier", &modifiers, |value| {
+            component_validation::validate_item_modifier_with(
+                value,
+                &registry,
+                &crate::native_load_hooks::loot_registry,
+            )
+        });
         refused.extend(refused_entries(
             "predicate",
             &predicates,
@@ -642,10 +642,16 @@ impl LootData {
     /// Each table after the native hooks, refused when it no longer validates.
     fn apply_native_edits(&mut self, context: &LoadContext) -> io::Result<()> {
         let mut edited = Vec::with_capacity(self.tables.len());
+        let registry = std::cell::OnceCell::new();
         for id in self.tables.ids() {
             let mut table = self.tables[id].clone();
             native_loot_table_load(context, id, &mut table);
-            validate_loot_table(&table).map_err(|reason| {
+            component_validation::validate_loot_table_with(
+                &table,
+                &registry,
+                &crate::native_load_hooks::loot_registry,
+            )
+            .map_err(|reason| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("native loot_table {id} (type loot_table): {reason}"),

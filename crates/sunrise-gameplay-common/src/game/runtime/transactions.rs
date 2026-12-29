@@ -391,6 +391,11 @@ impl OpenTransactions {
             .map(Box::as_ref)
     }
 
+    /// Whether any frame is open, active or suspended: each still holds undo images.
+    pub fn has_open_frames(&self) -> bool {
+        self.open_frames().next().is_some()
+    }
+
     /// Whether no frame, running commit or close references the storage lifetime `instance`.
     pub fn releases(&self, instance: u64) -> bool {
         !matches!(self.closing, Some(TransactionLifecycle::RootClosing))
@@ -2017,7 +2022,7 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
             }
             match &tagged.after {
                 After::Block(step) => keep(step.pos),
-                After::BulkBlocks(_, _, _, steps) => steps.keys().copied().for_each(&mut keep),
+                After::BulkBlocks(_, _, _, _, steps) => steps.keys().copied().for_each(&mut keep),
                 _ => {}
             }
         }
@@ -2055,7 +2060,7 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
                                         generation: Some(created),
                                     } if created == generation)
                             }
-                            After::BulkBlocks(_, _, _, steps) if !placement_only => steps
+                            After::BulkBlocks(_, _, _, _, steps) if !placement_only => steps
                                 .get(&pos)
                                 .is_some_and(|step| step.created_generation == Some(generation)),
                             _ => false,

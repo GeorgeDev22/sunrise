@@ -1,11 +1,46 @@
 // Included in entity_nbt.rs to retain its private scope.
+/// `DropChances.CODEC`'s partial result (a rejected entry keeps its siblings) and its problems.
+fn read_drop_chances(value: &Tag) -> ([f32; 8], Vec<String>) {
+    use crate::mobs::drops::{DEFAULT_DROP_CHANCE, SLOTS};
+    use sunrise_world::datafix::dynamic::{Number, as_number};
+    let mut chances = [DEFAULT_DROP_CHANCE; 8];
+    let Tag::Compound(entries) = value else {
+        let problem = format!("not a map: {}", crate::snbt::to_snbt(value));
+        return (chances, vec![problem]);
+    };
+    let mut problems = Vec::new();
+    for (key, value) in entries.iter() {
+        let key = key.to_string_lossy();
+        let slot = SLOTS.iter().position(|slot| *slot == key);
+        // `ExtraCodecs.NON_NEGATIVE_FLOAT` compares as `Float.compareTo`, so -0.0 and NaN fail.
+        let chance = as_number(value)
+            .map(Number::float_value)
+            .filter(|v| v.is_finite() && v.is_sign_positive());
+        let reason = match (slot, chance) {
+            (Some(slot), Some(chance)) => {
+                chances[slot] = chance;
+                continue;
+            }
+            (None, _) => "unknown equipment slot",
+            (Some(_), None) => "not a non-negative float",
+        };
+        problems.push(format!(
+            "{reason}: {key:?}: {}",
+            crate::snbt::to_snbt(value)
+        ));
+    }
+    (chances, problems)
+}
+
 fn mob_from_nbt_at(
     tag: &Tag,
     kind: Arc<MobType>,
     base: &mut EntityBase,
     registry: Option<&BlockRegistry>,
+    items: &crate::items::Items,
     random: sunrise_core::random::LegacyRandom,
     authoritative: bool,
+    live: Option<&Mob>,
 ) -> (Mob, MobSyncedWork) {
     let [yaw, pitch] = rotation(tag);
     let empty = Compound::new();
@@ -19,6 +54,10 @@ fn mob_from_nbt_at(
         Mob::remote_with_random(kind, yaw, random)
     };
     let mut synced = MobSyncedWork::for_mob(&m, None);
+    // Before the species loads, which may set the base again (a cube's size, a wild wolf's 8).
+    if let Some(live) = live {
+        crate::mobs::finalize::keep_max_health(&mut m, live);
+    }
     m.previous = base.position();
     base.velocity = motion(tag);
     base.yaw = yaw;
@@ -78,11 +117,7 @@ fn mob_from_nbt_at(
                     )
                 }
                 "minecraft:max_health" => {
-                    m.attrs.max_health = m
-                        .kind
-                        .attribute_bounds
-                        .sanitize(crate::mobs::finalize::Attr::MaxHealth, v)
-                        as f32
+                    m.attrs.max_health = crate::mobs::finalize::max_health(&m)
                 }
                 "minecraft:movement_speed"
                     if crate::mobs::finalize::base_value(
@@ -168,7 +203,7 @@ fn mob_from_nbt_at(
     // What it holds (equipment.mainhand / offhand), when saved.
     if let Some(eq) = tag.get("equipment") {
         // The hands, armour, body and saddle: the one `equipment` codec.
-        m.extra.equipment = sunrise_items::equipment::Equipment::read(eq);
+        m.extra.equipment = sunrise_items::equipment::Equipment::read(eq, items);
         // Their enchantments and trims.
         // (`gear` slot order: hands, then head to feet.)
         use sunrise_items::equipment::{CHEST, FEET, HEAD, LEGS, MAINHAND, OFFHAND};
@@ -265,12 +300,15 @@ fn mob_from_nbt_at(
             .map(|name| name_slot(&name)),
     );
     synced.set_left_handed(fields.left_handed);
-    if let Some(Tag::Compound(c)) = tag.get("drop_chances") {
-        let mut chances = [crate::mobs::drops::DEFAULT_DROP_CHANCE; 8];
-        for (chance, slot) in chances.iter_mut().zip(crate::mobs::drops::SLOTS) {
-            if let Some(Tag::Float(v)) = c.get(&slot.into()) {
-                *chance = f32::from_bits(*v);
-            }
+    if let Some(value) = tag.get("drop_chances") {
+        let (chances, problems) = read_drop_chances(value);
+        if !problems.is_empty() {
+            log::warn!(
+                "Sunrise: {} at {:?}: failed to decode field 'drop_chances', using the default for each rejected entry: {}",
+                m.kind.id,
+                base.position(),
+                problems.join("; ")
+            );
         }
         m.extra.drop_chances = Some(Box::new(chances));
     }
@@ -347,18 +385,19 @@ fn mob_from_nbt_at(
     if m.species() == crate::mobs::Species::Ghast {
         crate::mobs::nether::from_nbt(&mut m, tag);
     }
-    // InventoryCarrier.readInventoryFromTag, using the existing occupied-stack model.
+    // InventoryCarrier.readInventoryFromTag.
     let carrier_slots = match m.species() {
-        crate::mobs::Species::Pillager => 5,
-        crate::mobs::Species::WanderingTrader => 8,
+        species @ (crate::mobs::Species::Pillager | crate::mobs::Species::WanderingTrader) => {
+            crate::mobs::carrier::inventory_slots(species)
+        }
         _ => 0,
     };
     if carrier_slots != 0
-        && let Some(Tag::List(items)) = tag.get("Inventory")
+        && let Some(Tag::List(saved)) = tag.get("Inventory")
     {
-        m.extra.inventory = items
+        m.extra.inventory = saved
             .iter()
-            .filter_map(crate::save::item_from_nbt)
+            .filter_map(|tag| crate::save::item_from_nbt(tag, items))
             .take(carrier_slots)
             .collect();
     }
@@ -373,11 +412,11 @@ fn mob_from_nbt_at(
             m.extra.cannot_be_hunted = flag(tag, "CannotBeHunted");
         }
         if m.species() == crate::mobs::Species::Piglin
-            && let Some(Tag::List(items)) = tag.get("Inventory")
+            && let Some(Tag::List(saved)) = tag.get("Inventory")
         {
             // InventoryCarrier.readInventoryFromTag -> SimpleContainer
             // .fromItemList (eight slots).
-            m.extra.inventory = crate::mobs::villager::load_container(&m, items, 8);
+            m.extra.inventory = crate::mobs::villager::load_container(&m, saved, 8, items);
         }
     }
     if matches!(
@@ -402,12 +441,12 @@ fn mob_from_nbt_at(
         if crate::mobs::llama::is_llama(m.species()) {
             crate::mobs::llama::from_nbt(&mut m, tag);
         }
-        let chested = flag(tag, "ChestedHorse");
+        let chested = crate::mobs::equine::is_chested(m.species()) && flag(tag, "ChestedHorse");
         if let Some(species) = synced.species_mut() {
             species.set_chested(chested);
         }
         if chested {
-            m.extra.items = crate::save::decode_items(tag.get("Items"), 15);
+            m.extra.items = crate::save::decode_items(tag.get("Items"), 15, items);
         }
         if let Some(Tag::List(attrs)) = tag.get("attributes") {
             for a in attrs {
@@ -511,11 +550,15 @@ fn mob_from_nbt_at(
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        let health = synced.health();
         m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
-        let tame = m.extra.owner.is_some();
-        crate::mobs::tame::set_tame(&mut m, &mut synced, tame);
-        synced.set_health(health);
+        // TamableAnimal.readAdditionalSaveData: `setTame(true, false)` with an owner, `(false, true)` without.
+        if m.extra.owner.is_some() {
+            m.extra.tame = true;
+        } else {
+            crate::mobs::tame::set_tame(&mut m, &mut synced, false);
+            // Health loaded under the saved maximum; the first tick clamps it.
+            m.extra.max_health_dirty = true;
+        }
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
         m.extra.color = number(tag.get("CollarColor")).map_or(crate::mobs::tame::RED, legacy);
@@ -524,10 +567,10 @@ fn mob_from_nbt_at(
         m.species(),
         crate::mobs::Species::Villager | crate::mobs::Species::WanderingTrader
     ) {
-        read_villager(&mut m, tag);
+        read_villager(&mut m, tag, items);
     }
     if m.species() == crate::mobs::Species::ZombieVillager {
-        read_villager(&mut m, tag);
+        read_villager(&mut m, tag, items);
         let xp = number(tag.get("Xp")).unwrap_or(0) as i32;
         if xp != 0 {
             m.extra.trade.get_or_insert_with(Default::default).xp = xp;
@@ -549,7 +592,7 @@ fn mob_from_nbt_at(
     synced.set_air(number(tag.get("Air")).map_or(m.max_air_supply(), |air| air as i32));
     if m.species() == crate::mobs::Species::Allay {
         if let Some(Tag::List(inv)) = tag.get("Inventory") {
-            for stack in inv.iter().filter_map(item_from_nbt) {
+            for stack in inv.iter().filter_map(|tag| item_from_nbt(tag, items)) {
                 let max = m.kind.inventory_stack_limit(&stack);
                 if let Some(st) = m.extra.allay.as_mut() {
                     st.add(stack, max);

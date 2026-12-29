@@ -1,5 +1,5 @@
 //! Collision queries over a captured entity state. Entity lifecycle, mutable
-//! inventory ownership and experimental minecart contexts are supplied separately.
+//! inventory ownership and the rail an experimental minecart is on are supplied separately.
 use crate::{entity_obstruction::EntityIdentity, fluid::FluidState};
 use sunrise_core::{
     geometry::{Axis, VoxelShape},
@@ -81,6 +81,7 @@ pub struct CollisionContext<'a> {
     living: bool,
     kind: EntityContextKind,
     position_only: bool,
+    passed: [Option<BlockPos>; 2],
 }
 impl<'a> CollisionContext<'a> {
     pub const fn empty(always_fluid: bool) -> Self {
@@ -94,6 +95,7 @@ impl<'a> CollisionContext<'a> {
             living: false,
             kind: EntityContextKind::None,
             position_only: false,
+            passed: [None; 2],
         }
     }
 
@@ -118,6 +120,17 @@ impl<'a> CollisionContext<'a> {
         self
     }
 
+    /// `MinecartCollisionContext`: the same context for a cart that `blocks` have no collision shape for.
+    pub const fn passing(mut self, blocks: [Option<BlockPos>; 2]) -> Self {
+        self.passed = blocks;
+        self
+    }
+
+    /// Whether `getCollisionShape` is empty for the block at `position`, whatever its state.
+    pub fn passes(&self, position: BlockPos) -> bool {
+        self.passed.contains(&Some(position))
+    }
+
     /// Ordinary EntityCollisionContext. The native factory overload taking an
     /// explicit fluid flag also uses this path for experimental minecarts.
     pub fn for_entity(entity: CollisionEntity<'a>, always_fluid: bool) -> Self {
@@ -131,6 +144,7 @@ impl<'a> CollisionContext<'a> {
             living: entity.main_hand.is_some(),
             kind: entity.kind,
             position_only: false,
+            passed: [None; 2],
         }
     }
 

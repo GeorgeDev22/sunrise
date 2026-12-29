@@ -802,6 +802,12 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
+[host.client."LevelCollisionBackend::level_visit_state_collision"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1<'_>"
+
 [host.client."LevelDatapacksBackend::level_datapack_read"]
 borrow = "shared"
 kind = "shared_trait"
@@ -1034,6 +1040,18 @@ borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
+
+[host.client."LivingBackend::living_alive"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
+
+[host.client."LivingBackend::living_is_tamed"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ClientGame<'_>"
 
 [host.client."LivingBackend::living_health"]
 borrow = "shared"
@@ -2174,6 +2192,12 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
+[host.server."LevelCollisionBackend::level_visit_state_collision"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1<'_>"
+
 [host.server."LevelDatapacksBackend::level_datapack_read"]
 borrow = "shared"
 kind = "shared_trait"
@@ -2400,6 +2424,18 @@ borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
+
+[host.server."LivingBackend::living_alive"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ServerGame<'_>"
+
+[host.server."LivingBackend::living_is_tamed"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ServerGame<'_>"
 
 [host.server."LivingBackend::living_health"]
 borrow = "shared"
@@ -3576,11 +3612,13 @@ client = [
     "MenusBackend::menu_slot_gives",
     "MenusBackend::menu_slot_holds",
     "MenusClientBackend::menu_merchant_offers",
+    "MenusClientBackend::menu_selected_trade",
     "MenusClientBackend::menu_slot_boxes",
     "MenusClientBackend::menu_slot_kinds",
     "MenusClientBackendMut::menu_click",
     "MenusClientBackendMut::menu_click_button",
     "MenusClientBackendMut::menu_close",
+    "MenusClientBackendMut::menu_select_trade",
     "NetworkClientHost::chat_line",
     "NetworkClientHost::chat_line_tagged",
     "NetworkClientHost::open_chat",
@@ -3620,6 +3658,10 @@ client = [
     "ScreensClientHost::set_preset_editor_dimensions",
     "ScreensClientHost::set_screen_slot",
     "ScreensClientHost::sign_editor",
+    "UsePredictionClientHost::predict_feed",
+    "UsePredictionClientHost::predict_set_block",
+    "UsePredictionClientHost::predict_set_block_entity_data",
+    "UsePredictionClientHost::predict_set_inventory_slot",
 ]
 server = [
     "BlockEntitiesBackend::block_entity_name",
@@ -3638,6 +3680,7 @@ server = [
     "BlockEntitiesBackendMut::block_entity_set_loot_table",
     "BlockEntitiesBackendMut::block_entity_set_name",
     "BlockEntitiesBackendMut::block_entity_set_shapes",
+    "BlockEntitiesBackendMut::block_entity_set_ticking",
     "BlockEntitiesBackendMut::block_entity_sync",
     "BlockEntitiesBackendMut::block_entity_unpack_loot_table",
     "BlockEntitiesBackendMut::block_entity_watch_contents",
@@ -3894,6 +3937,8 @@ server = [
     "LevelBlocksBackendMut::level_dispense_with_remainder",
     "LevelBlocksBackendMut::level_drop_resources",
     "LevelBlocksBackendMut::level_place_block",
+    "LevelBlocksBackendMut::level_press_button",
+    "LevelBlocksBackendMut::level_pull_lever",
     "LevelBlocksBackendMut::level_remove_block",
     "LevelBlocksBackendMut::level_set_appearance",
     "LevelBlocksBackendMut::level_set_block",
@@ -3982,6 +4027,7 @@ server = [
     "LevelSignalsBackend::level_has_neighbor_signal",
     "LevelSignalsBackend::level_is_redstone_conductor",
     "LevelSignalsBackend::level_signal",
+    "LevelSignalsBackend::level_switch_would_power",
     "LevelSpawningBackend::level_can_spawn_entities_in_chunk",
     "LevelSpawningBackend::level_check_spawn_rules",
     "LevelSpawningBackend::level_spawn_flags",
@@ -4021,6 +4067,8 @@ server = [
     "LevelWeatherBackendMut::level_set_weather_levels",
     "LevelWeatherBackendMut::level_strike_lightning",
     "LevelWorldBorderBackend::level_world_border",
+    "LevelWorldBorderBackend::level_world_border_damage",
+    "LevelWorldBorderBackend::level_world_border_warning",
     "LevelWorldBorderBackendMut::level_set_world_border_center",
     "LevelWorldBorderBackendMut::level_set_world_border_damage",
     "LevelWorldBorderBackendMut::level_set_world_border_size",
@@ -4034,7 +4082,6 @@ server = [
     "LevelWorldgenBackendMut::level_place_feature",
     "LevelWorldgenBackendMut::level_place_placed_feature",
     "LevelWorldgenBackendMut::level_set_biome",
-    "LivingBackend::living_alive",
     "LivingBackend::living_bed_orientation",
     "LivingBackend::living_can_breathe_underwater",
     "LivingBackend::living_can_freeze",
@@ -4042,7 +4089,6 @@ server = [
     "LivingBackend::living_equipment_drop_chance",
     "LivingBackend::living_has_line_of_sight",
     "LivingBackend::living_in_melee_range",
-    "LivingBackend::living_is_tamed",
     "LivingBackend::living_item_use_remaining",
     "LivingBackend::living_kill_credit",
     "LivingBackend::living_last_attacker",
@@ -4058,6 +4104,7 @@ server = [
     "LivingBackendMut::living_drop",
     "LivingBackendMut::living_heal",
     "LivingBackendMut::living_hurt_and_break",
+    "LivingBackendMut::living_hurt_armor",
     "LivingBackendMut::living_knockback",
     "LivingBackendMut::living_random_teleport",
     "LivingBackendMut::living_release_using_item",
@@ -4174,6 +4221,7 @@ server = [
     "MobsBackendMut::mob_clear_restriction",
     "MobsBackendMut::mob_do_hurt_target",
     "MobsBackendMut::mob_jump",
+    "MobsBackendMut::mob_load_crossbow",
     "MobsBackendMut::mob_look_at",
     "MobsBackendMut::mob_move_to",
     "MobsBackendMut::mob_move_to_path",
@@ -4198,6 +4246,7 @@ server = [
     "MobsBackendMut::mob_set_slime_direction",
     "MobsBackendMut::mob_set_target",
     "MobsBackendMut::mob_set_wanted_position",
+    "MobsBackendMut::mob_shoot_crossbow",
     "MobsBackendMut::mob_stop",
     "MobsServerHost::dragon",
     "PlayerCooldownsBackend::player_item_cooldown_percent",
@@ -4236,6 +4285,7 @@ server = [
     "PlayerInventoryBackend::player_ender_chest",
     "PlayerInventoryBackendMut::player_drop_stack",
     "PlayerInventoryBackendMut::player_give_stack",
+    "PlayerInventoryBackendMut::player_place_item_back",
     "PlayerInventoryBackendMut::player_set_ender_chest_slot",
     "PlayerInventoryBackendMut::player_set_inventory_slot",
     "PlayerInventoryBackendMut::player_set_selected_slot",
@@ -4302,6 +4352,7 @@ server = [
     "PlayerSleepBackendMut::player_set_sleep_ignored",
     "PlayerSleepBackendMut::player_set_sleep_timer",
     "PlayerWorldBackend::player_respawn_config",
+    "PlayerWorldBackendMut::player_anger_nearby_piglins",
     "PlayerWorldBackendMut::player_respawn",
     "PlayerWorldBackendMut::player_respawn_target",
     "PlayerWorldBackendMut::player_set_chunk_areas",

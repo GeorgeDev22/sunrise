@@ -17,14 +17,16 @@ pub trait LevelBlocksBackend {
     ) -> Result<(), LevelReadError>;
     /// Side: both.
     /// Whether the supplied candidate state can survive at `pos` (`BlockState.canSurvive`),
-    /// evaluated with the level's normal block rules and survival Parts. `state` need not be
-    /// placed there. Vegetation checks the soil's `can_sustain_plant` Part before the plant's
-    /// own `may_place_on` Part. This does not run placement, obstruction, permission, or
-    /// `must_survive` checks. On a client, this is a prediction from its loaded local level.
-    /// On a server, this reads any open level named by the handle, including one that is parked
-    /// while another dimension is in play. On a client, it predicts only from its loaded local
-    /// level. `pos` must be in bounds and loaded; unknown states, unavailable hosts or phases,
-    /// and recursive queries return `Err(LevelReadError::Unavailable)`. A dead handle returns
+    /// evaluated with the level's normal block rules and survival Parts. `state` need not be placed
+    /// there. A plant asks the soil's `can_sustain_plant` Part where NeoForge does, before its own
+    /// rule (vegetation's `may_place_on` Part): the soil's `Some` decides, except that a
+    /// mushroom's light override tag wins and a dark pitcher crop's lower half needs `Some(true)`.
+    /// This does not run placement, obstruction, permission, or `must_survive` checks. On a
+    /// client, this is a prediction from its loaded local level, with the client's Parts. On a
+    /// server, this reads any open level named by the handle, including one that is parked while
+    /// another dimension is in play.
+    /// `pos` must be in bounds and loaded; unknown states, unavailable hosts or phases, and
+    /// recursive queries return `Err(LevelReadError::Unavailable)`. A dead handle returns
     /// `Err(LevelReadError::Stale)`. It reads without loading, placing, scheduling ticks, or
     /// changing the level.
     #[access(WorldOnly)]
@@ -261,6 +263,30 @@ pub trait LevelBlocksBackendMut {
         pos: [i32; 3],
         state: BlockState,
         flags: BlockUpdateFlags,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
+    /// Press the button at `pos` as a use does (`ButtonBlock.press`): it powers, updates its
+    /// neighbours, schedules its release, sounds and raises `block_activate` with `actor` as the
+    /// source. No player is needed and no reach, sight or game rule is checked. `Ok(false)`,
+    /// with nothing done, for another block, a button already pressed, an unloaded,
+    /// out-of-height or carrier-fenced position, or an `actor` not live in that level (a dead LAN guest included).
+    /// Stale/unavailable levels return typed errors. Irrevocable: runs at once, and its game
+    /// event runs listeners anywhere, so it is refused with `Unsettled` while any transaction is open.
+    fn level_press_button(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<EntityRef>,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
+    /// Pull the lever at `pos` as a use does (`LeverBlock.pull`): it toggles, updates its
+    /// neighbours, clicks and raises `block_activate` or `block_deactivate` with `actor` as the
+    /// source. Returns as [`LevelRef::press_button`].
+    fn level_pull_lever(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<EntityRef>,
     ) -> Result<bool, LevelWriteError>;
     /// Side: server.
     /// The state `state` takes at `pos` once it is fitted to the blocks around it

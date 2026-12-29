@@ -393,7 +393,7 @@ impl FrogBehavior {
                     return false;
                 };
                 let valid = match target {
-                    Who::Mob(id) => cx.w.seen(id).is_some_and(|s| s.alive),
+                    Who::Mob(id) => cx.w.seen(id).is_some_and(|s| s.alive && s.seen_as_enemy()),
                     Who::Player => {
                         cx.w.selected_player()
                             .is_some_and(|p| p.alive && !p.spectator && !p.creative)
@@ -600,7 +600,7 @@ fn add_unreachable_target(m: &mut Mob, target: Who) {
 
 fn start_attacking(m: &mut Mob, cx: &mut Bx, target: Who) -> bool {
     let Who::Mob(id) = target else { return false };
-    let Some(t) = cx.w.seen(id).filter(|s| s.alive) else {
+    let Some(t) = cx.w.seen(id).filter(|s| s.alive && s.seen_as_enemy()) else {
         return false;
     };
     let change = if cx.w.mob_hooks.is_none() {

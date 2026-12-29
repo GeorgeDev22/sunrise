@@ -14,6 +14,7 @@ use sunrise_core::random::RandomSource;
 use sunrise_game_data::text::{self, Style, Text};
 use sunrise_gameplay_common::game::advancements_common::{TagSources, text_of};
 use sunrise_gameplay_common::game::commands_common::entity_uuid_of;
+use sunrise_gameplay_common::game::entity_type_rows::entity_type_rows;
 use sunrise_items::items::ItemStack;
 use sunrise_level::effects::PlayerEffects;
 use sunrise_protocol::packets::play::Clientbound as C;
@@ -70,11 +71,26 @@ pub struct View<'a, 'g>(
     pub &'a crate::game::server_side::ServerTurn,
 );
 impl adv::World for View<'_, '_> {
+    fn block_entity_components(
+        &self,
+        pos: [i32; 3],
+        saved: &sunrise_core::nbt::Tag,
+    ) -> sunrise_core::nbt::Compound {
+        let state = self.1.common.lv.world.block(pos[0], pos[1], pos[2]);
+        let collected = sunrise_gameplay_common::game::block_items::mod_collected(saved, state);
+        sunrise_sim::block_entity_item::collected_components_with_hooks(saved, collected.as_ref())
+    }
     fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
         self.1.common.lv.world.is_loaded_at(x, y, z)
     }
     fn predicate(&self, id: &str) -> Option<&Value> {
         self.0.server.fns.0.store.predicates.get(id)
+    }
+    fn is_living(&self, kind: &str) -> bool {
+        entity_type_rows(&self.0.options.resources).is_living(kind)
+    }
+    fn item_components(&self, stack: &ItemStack) -> sunrise_core::nbt::Compound {
+        sunrise_items::item_data::effective_components(stack, self.0.items())
     }
     fn dimension(&self) -> &str {
         self.1.common.lv.dim().id()
@@ -177,14 +193,7 @@ impl adv::World for View<'_, '_> {
         })
     }
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
-        let tags = TagSources {
-            pack_tags: self.0.server.world_tables.0.as_ref().map(|t| &*t.pack_tags),
-            items: self.0.items(),
-            mob_data: self.0.res.mob_data(),
-            damage: &self.0.health_resources.damage,
-            resources: &self.0.options.resources,
-        };
-        tags.contains(registry, tag, id)
+        self.0.registry_tag_contains(registry, tag, id)
     }
 }
 pub(in crate::game::server_side) fn now_text() -> String {
@@ -194,6 +203,21 @@ pub(in crate::game::server_side) fn now_text() -> String {
     adv::date_text(secs)
 }
 impl crate::game::ServerGame<'_> {
+    pub(in crate::game) fn registry_tag_contains(
+        &self,
+        registry: &str,
+        tag: &str,
+        id: &str,
+    ) -> bool {
+        let tags = TagSources {
+            pack_tags: self.server.world_tables.0.as_ref().map(|t| &*t.pack_tags),
+            items: self.items(),
+            mob_data: self.res.mob_data(),
+            damage: &self.health_resources.damage,
+            resources: &self.options.resources,
+        };
+        tags.contains(registry, tag, id)
+    }
     /// `ItemPredicate.test` (the `item_filter` of a filtered item modifier).
     pub fn loot_item_filter(
         &self,
@@ -215,7 +239,9 @@ impl crate::game::ServerGame<'_> {
         let Some(lock) = lp.common.lv.world.block_lock(key) else {
             return false;
         };
-        let lock = sunrise_sim::item_models::tag_json(lock);
+        // Its saved data as text keeps each number's type.
+        let lock =
+            sunrise_world::loot::with_nbt_text(&sunrise_sim::item_models::tag_json(lock), lock);
         let hand = hand.map(item_view);
         !adv::can_unlock(&lock, spectator, hand.as_ref(), &View(self, lp))
     }
@@ -238,15 +264,7 @@ pub(in crate::game) fn item_view(s: &ItemStack) -> ItemView {
     ItemView {
         id: s.item.to_string(),
         count: s.count,
-        damage: s.damage,
-        enchantments: s
-            .enchantments()
-            .iter()
-            .map(|(id, l)| (id.to_string(), *l))
-            .collect(),
-        potion: s.potion().map(str::to_owned),
-        custom_name: s.custom_name().is_some(),
-        custom_data: None,
+        stack: Some(s.clone()),
     }
 }
 impl crate::game::ServerGame<'_> {
@@ -907,19 +925,9 @@ impl crate::game::ServerGame<'_> {
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
     ) -> EntityView {
         let id = base.id.get();
-        // mainhand, offhand, head, chest, legs, feet.
-        let slot = |i: Option<&str>| i.map(|id| item_view(&ItemStack::new(id, 1)));
-        let mut equipment: [Option<ItemView>; 7] = Default::default();
-        equipment[0] = slot(m.extra.main_hand_id());
-        equipment[1] = slot(m.extra.off_hand_id());
-        equipment[2] = slot(m.extra.head_id());
-        equipment[3] = slot(m.extra.slot_id(sunrise_items::equipment::CHEST));
-        equipment[4] = slot(m.extra.slot_id(sunrise_items::equipment::LEGS));
-        equipment[5] = slot(m.extra.slot_id(sunrise_items::equipment::FEET));
-        equipment[6] = m.extra.body_stack().map(item_view);
-        // Only the new snapshot is adopted; the existing view fields stay as
-        // constructed above. Body and other view consumers stay unprojected.
+        // mainhand, offhand, head, chest, legs, feet, body.
         use sunrise_sim::mobs::finalize;
+        let mut equipment: [Option<ItemView>; 7] = Default::default();
         for (view, slot) in equipment[..6].iter_mut().zip([
             finalize::MAINHAND,
             finalize::OFFHAND,
@@ -928,13 +936,9 @@ impl crate::game::ServerGame<'_> {
             finalize::LEGS,
             finalize::FEET,
         ]) {
-            if let Some(view) = view {
-                let data = finalize::item_stack(m, slot)
-                    .and_then(|stack| stack.custom_data().cloned())
-                    .unwrap_or_default();
-                view.custom_data = Some(sunrise_core::nbt::Tag::Compound(data));
-            }
+            *view = finalize::item_stack(m, slot).map(|stack| item_view(&stack));
         }
+        equipment[6] = m.extra.body_stack().map(item_view);
 
         let passengers: Vec<EntityView> = self
             .mob_passengers(lp, id)
@@ -1063,6 +1067,20 @@ impl crate::game::ServerGame<'_> {
         list: &[(usize, usize)],
         mut test: impl FnMut(&adv::Criterion, &dyn adv::World) -> bool,
     ) {
+        self.trigger_criteria_reading(lp, tree, list, |c, view, _| test(c, view));
+    }
+    /// `trigger_criteria_with`, for a test that also reads the acting player's turn.
+    fn trigger_criteria_reading(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tree: &Tree,
+        list: &[(usize, usize)],
+        mut test: impl FnMut(
+            &adv::Criterion,
+            &dyn adv::World,
+            &crate::game::server_side::ServerTurn,
+        ) -> bool,
+    ) {
         if self.server.players.actor_fake() {
             return;
         }
@@ -1077,7 +1095,7 @@ impl crate::game::ServerGame<'_> {
                 {
                     continue;
                 }
-                if test(c, &view) {
+                if test(c, &view, lp) {
                     hits.push((ai, ci));
                 }
             }
@@ -1598,16 +1616,6 @@ impl crate::game::ServerGame<'_> {
             let player = self.native_acting_id(lp);
             self.native_player_inventory_changed(lp, player, &stacks);
         }
-        let stacks: Vec<ItemView> = lp
-            .common
-            .pl
-            .inventory
-            .iter()
-            .chain(lp.common.pl.armor.iter())
-            .chain(std::iter::once(&lp.common.pl.offhand))
-            .flatten()
-            .map(item_view)
-            .collect();
         // InventoryChangeTrigger slots: occupied, full and empty counts.
         let all: Vec<&Option<ItemStack>> = lp
             .common
@@ -1637,12 +1645,21 @@ impl crate::game::ServerGame<'_> {
         self.load_advancements(lp);
         let tree = self.common.adv.tree.clone();
         let index = self.inventory_index();
-        let list = index.candidates(stacks.iter().map(|s| s.id.as_str()));
+        let pl = &lp.common.pl;
+        let held = || {
+            pl.inventory
+                .iter()
+                .chain(pl.armor.iter())
+                .chain(std::iter::once(&pl.offhand))
+                .flatten()
+        };
+        let list = index.candidates(held().map(|s| &*s.item));
         if list.is_empty() {
             return;
         }
         let me = self.player_entity_for(lp, "minecraft:inventory_changed");
-        self.trigger_criteria(lp, &tree, &list, move |c, w| {
+        self.trigger_criteria_reading(lp, &tree, &list, move |c, w, lp| {
+            let c = &c.conditions;
             let slots = &c["slots"];
             let range = |k: &str, v: f64| {
                 let r = &slots[k];
@@ -1655,12 +1672,18 @@ impl crate::game::ServerGame<'_> {
             if !(range("occupied", occupied) && range("full", full) && range("empty", empty)) {
                 return false;
             }
-            let mut wanted: Vec<&Value> = c["items"]
+            let mut wanted: Vec<adv::ItemTest<'_>> = c["items"]
                 .as_array()
-                .map(|a| a.iter().collect())
+                .map(|a| a.iter().map(adv::ItemTest::new).collect())
                 .unwrap_or_default();
-            for s in &stacks {
-                wanted.retain(|p| !adv::item(p, s, w));
+            let pl = &lp.common.pl;
+            let held = pl.inventory.iter().chain(pl.armor.iter());
+            for s in held.chain(std::iter::once(&pl.offhand)).flatten() {
+                let view = std::cell::OnceCell::new();
+                wanted.retain(|test| {
+                    let view = || view.get_or_init(|| item_view(s));
+                    !test.holds(&s.item, s.count, view, w)
+                });
             }
             // `InventoryChangeTrigger.TriggerInstance`'s `player`
             // (`ContextAwarePredicate`), tested by `SimpleCriterionTrigger.trigger`.
@@ -2759,7 +2782,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let me = self.player_entity_for(lp, "minecraft:bee_nest_destroyed");
-        let tool = tool.map(item_view).unwrap_or_default();
+        let tool = tool.map_or_else(ItemView::empty, item_view);
         self.trigger(lp, "minecraft:bee_nest_destroyed", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2880,15 +2903,7 @@ impl crate::game::ServerGame<'_> {
         let me = self.player_entity_for(lp, "minecraft:recipe_crafted");
         let used: Vec<ItemView> = ingredients
             .iter()
-            .map(|s| {
-                s.as_ref().map_or_else(
-                    || ItemView {
-                        id: "minecraft:air".to_owned(),
-                        ..Default::default()
-                    },
-                    item_view,
-                )
-            })
+            .map(|s| s.as_ref().map_or_else(ItemView::empty, item_view))
             .collect();
         let recipe = recipe.to_owned();
         self.trigger(lp, "minecraft:recipe_crafted", move |c, w| {

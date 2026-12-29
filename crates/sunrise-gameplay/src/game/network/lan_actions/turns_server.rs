@@ -1432,7 +1432,7 @@ impl crate::game::ServerGame<'_> {
             self.stat_criteria_changed(&name, stats);
         }
         if let Some(pos) = opened {
-            self.lan_open_container(lp, conn, pos);
+            self.lan_open_used_container(lp, conn, pos, ui.block_open);
         }
         if let Some(station) = station {
             self.lan_station_opened(lp, conn, station);
@@ -1442,6 +1442,7 @@ impl crate::game::ServerGame<'_> {
             lectern,
             command_block,
             mount,
+            block_open: _,
         } = ui;
         if let Some(edit) = sign_editor {
             self.lan_open_sign_editor(lp, conn, edit);
@@ -2287,7 +2288,7 @@ mod tests {
                 let mut seat = None;
                 game.as_player(lp, 12, |game, lp| {
                     let found = game.seat(lp, 850).expect("a stand is a seat");
-                    seat = Some(found.player_seat());
+                    seat = Some(found.player_seat(1.0));
                     game.board_seat(lp, 850, found);
                 })
                 .expect("guest 12 takes a turn");
@@ -2332,6 +2333,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        true,
                     );
                     assert!(hurt);
                     let host = game.server.lan.as_ref().unwrap();

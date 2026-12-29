@@ -1,14 +1,15 @@
 //! Engine trading values and payment operations.
 use crate::items::{ItemStack, Items};
 /// An `ItemCost`: item, count and the required exact component subset,
-/// kept as the stack's component patch.
+/// kept as the stack's component patch and as it is written: a component equal to the item's own is still
+/// asked of the payment. [`MerchantOffer::cost_a`] and [`MerchantOffer::cost_b`] are the stacks to show.
 #[derive(Clone, Debug, PartialEq)]
 // exhaustive: the game builds it with a literal; mods only read it
 pub struct ItemCost {
     pub stack: ItemStack,
 }
 impl ItemCost {
-    pub fn test(&self, s: &ItemStack) -> bool {
+    pub fn test(&self, items: &Items, s: &ItemStack) -> bool {
         if s.item != self.stack.item {
             return false;
         }
@@ -18,9 +19,11 @@ impl ItemCost {
         else {
             return true;
         };
-        let actual = crate::item_data::components_tag(s.damage, s.data());
+        let actual = crate::item_data::effective_components(s, items);
         required.iter().all(|(key, value)| {
-            matches!(&actual, Some(sunrise_core::nbt::Tag::Compound(c)) if c.get(key) == Some(value))
+            actual.get(key).is_some_and(|have| {
+                sunrise_world::loot::component_value_equals(&key.to_string_lossy(), value, have)
+            })
         })
     }
 }
@@ -50,13 +53,15 @@ impl MerchantOffer {
         )
     }
     pub fn cost_a(&self, items: &Items) -> ItemStack {
-        ItemStack {
-            count: self.cost_a_count(items),
-            ..self.base_cost_a.stack.clone()
-        }
+        let mut stack = self.base_cost_a.stack.clone();
+        stack.count = self.cost_a_count(items);
+        stack.settle(items);
+        stack
     }
-    pub fn cost_b(&self) -> Option<ItemStack> {
-        self.cost_b.as_ref().map(|c| c.stack.clone())
+    pub fn cost_b(&self, items: &Items) -> Option<ItemStack> {
+        let mut stack = self.cost_b.as_ref()?.stack.clone();
+        stack.settle(items);
+        Some(stack)
     }
     pub fn out_of_stock(&self) -> bool {
         self.uses >= self.max_uses
@@ -84,12 +89,12 @@ impl MerchantOffer {
         b: Option<&ItemStack>,
     ) -> bool {
         let Some(a) = a else { return false };
-        if !self.base_cost_a.test(a) || a.count < self.cost_a_count(items) {
+        if !self.base_cost_a.test(items, a) || a.count < self.cost_a_count(items) {
             return false;
         }
         match (&self.cost_b, b) {
             (None, b) => b.is_none(),
-            (Some(c), Some(b)) => c.test(b) && b.count >= c.stack.count,
+            (Some(c), Some(b)) => c.test(items, b) && b.count >= c.stack.count,
             (Some(_), None) => false,
         }
     }

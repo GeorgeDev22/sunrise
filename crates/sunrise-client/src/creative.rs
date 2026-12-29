@@ -34,8 +34,7 @@ pub struct Tab {
     /// `CreativeModeTab.Type.HOTBAR`: the saved toolbars, filled when the
     /// tab is selected (`set_saved_hotbars`).
     pub hotbar: bool,
-    /// The page of tabs it is on: vanilla's are 0, mods' after, as NeoForge
-    /// pages them.
+    /// The page of tabs it is on: vanilla's are 0, mods' after, ten to a page.
     pub page: u32,
     /// A Polytone creative tab modifier's `name`: its text (a translation key when
     /// the flag is set) and colour, over the tab's own.
@@ -100,8 +99,6 @@ pub struct Creative {
     headers: Vec<Tab>,
     /// Prepared search presentation only, keyed by item and exact components.
     metadata: FxHashMap<(Arc<str>, Option<sunrise_core::nbt::Tag>), SearchEntry>, // LOOKUP
-    /// Non-tabbed content items still live at the search UI's tail.
-    ungrouped: Vec<ItemStack>,
     /// World item tags, inverted for search and Polytone presentation.
     item_tags: Option<FxHashMap<String, Vec<(String, String)>>>, // LOOKUP
     contents: Option<Arc<[Arc<TabContents>]>>,
@@ -135,7 +132,6 @@ impl Creative {
             catalog: Arc::clone(&self.catalog),
             headers: self.headers.clone(),
             metadata: self.metadata.clone(),
-            ungrouped: self.ungrouped.clone(),
             item_tags: self.item_tags.clone(),
             contents: self.contents.clone(),
             shown: Mutex::new(None),
@@ -146,19 +142,6 @@ impl Creative {
 }
 pub use crate::menu::{DisplayClick, click_display, slot_locked};
 pub use sunrise_sim::item_names::{Names, live_holders};
-
-fn append_unique(items: &mut Vec<ItemStack>, added: &[ItemStack]) {
-    for stack in added {
-        if stack.count > 0
-            && stack.item.as_ref() != "minecraft:air"
-            && !items
-                .iter()
-                .any(|item| item.same_item_same_components(stack))
-        {
-            items.push(stack.clone());
-        }
-    }
-}
 
 /// A text component's text, its colour (a name, or `#rrggbb`) and whether the
 /// text is a `translate` key, to be resolved when drawn.
@@ -298,7 +281,6 @@ impl Creative {
         let catalog = Arc::new(Catalog::parse(raw)?);
         let mut headers = Vec::new();
         let mut metadata = FxHashMap::default(); // LOOKUP
-        let mut ungrouped = Vec::new();
         for (tab, recipe) in raw["tabs"]
             .as_array()
             .into_iter()
@@ -327,9 +309,6 @@ impl Creative {
                             tags: strings("tags").map(|tag| split_id(&tag)).collect(),
                         },
                     );
-                    if row["ungrouped"] == true {
-                        ungrouped.push(stack);
-                    }
                 }
             }
             let icon = tab["icon"]
@@ -373,7 +352,6 @@ impl Creative {
             catalog,
             headers,
             metadata,
-            ungrouped,
             item_tags: None,
             contents: None,
             shown: Mutex::new(None),
@@ -398,7 +376,7 @@ impl Creative {
                 tab.items.clone_from(&contents[i].display);
             }
             if tab.search {
-                search = self.with_ungrouped(&tab.items);
+                search.clone_from(&tab.items);
             }
             self.apply_pack(&mut tab);
             if self.contents.is_none() || recipe.kind != Kind::Category || !tab.items.is_empty() {
@@ -412,17 +390,11 @@ impl Creative {
         self.index_search();
     }
 
-    /// Vanilla's creative order of `contents`, ungrouped items last: a stack's own place in the
+    /// Vanilla's creative order of `contents`: a stack's own place in the
     /// search tab, else its item's first. The built-in sorter ranks by it, and the platform reads it.
     pub fn stock_order(&self, contents: &[Arc<TabContents>]) -> CreativeOrder {
-        let stacks = self.with_ungrouped(self.catalog.search_display(contents));
+        let stacks = self.catalog.search_display(contents);
         CreativeOrder::new(stacks.iter().map(|s| (s.item.as_ref(), s.merge_kind())))
-    }
-
-    fn with_ungrouped(&self, search: &[ItemStack]) -> Vec<ItemStack> {
-        let mut order = search.to_vec();
-        append_unique(&mut order, &self.ungrouped);
-        order
     }
 
     pub fn built_contents(&self) -> Option<&[Arc<TabContents>]> {
@@ -653,7 +625,12 @@ impl Creative {
     pub fn pages(&self) -> u32 {
         self.tabs.iter().map(|t| t.page + 1).max().unwrap_or(1)
     }
-    /// The tabs every page shows (NeoForge's): the right-hand ones, saved
+    /// Whether the screen has page arrows: whenever there is another page to turn to, however few
+    /// tabs a pack left on the first one.
+    pub fn has_page_arrows(&self) -> bool {
+        self.pages() > 1
+    }
+    /// The tabs every page shows: the right-hand ones, saved
     /// hotbars, search, operator blocks and the inventory.
     fn on_every_page(t: &Tab) -> bool {
         t.column >= 5
@@ -662,23 +639,30 @@ impl Creative {
     pub fn on_page(&self, t: &Tab) -> bool {
         t.page == self.page || Self::on_every_page(t)
     }
-    /// Shows page `page` (NeoForge's page buttons) and selects its first tab,
-    /// unless the selected tab is one every page shows.
+    /// Shows page `page`. A selected tab that isn't on it gives way to the page's first tab, a
+    /// left-hand one before one every page shows (Fabric's `updateSelection`).
     pub fn set_page(&mut self, page: u32) {
-        let page = page.min(self.pages() - 1);
-        let kept = self
-            .tabs
-            .get(self.selected_index())
-            .is_some_and(Self::on_every_page);
-        if !kept
-            && let Some(first) = self
-                .tabs
-                .iter()
-                .position(|t| t.page == page && !Self::on_every_page(t))
+        self.page = page.min(self.pages() - 1);
+        let first = (0..self.tabs.len())
+            .filter(|i| self.on_page(&self.tabs[*i]))
+            .min_by_key(|i| Self::on_every_page(&self.tabs[*i]));
+        if let Some(first) = first
+            && !self.on_page(self.tab())
         {
             self.select(first);
         }
-        self.page = page;
+    }
+    /// Turns `step` pages, if there is a page there. Whether it did.
+    pub fn turn_page(&mut self, step: i32) -> bool {
+        let Some(page) = self
+            .page
+            .checked_add_signed(step)
+            .filter(|page| *page < self.pages())
+        else {
+            return false;
+        };
+        self.set_page(page);
+        true
     }
     /// The search tab's stacks.
     pub fn search_items(&self) -> &[ItemStack] {
@@ -704,7 +688,15 @@ impl Creative {
     /// init() makes a fresh search box and a zeroed scrollbar; only the tab
     /// persists (its static selectedTab). selectTab on the reopened screen
     /// takes the oldTab != tab branch, so it empties and refocuses the box.
+    /// The page is the selected tab's.
     pub fn reopen(&mut self) {
+        let tab = self.tab();
+        let page = if Self::on_every_page(tab) {
+            self.page
+        } else {
+            tab.page
+        };
+        self.set_page(page);
         self.search.set_value("");
         self.release();
         self.scroll = 0.0;
@@ -1833,6 +1825,108 @@ mod tests {
         assert_eq!(c.page, 2);
     }
 
+    /// `left` category tabs, ten to a page, and those every page shows: search, inventory and
+    /// saved hotbars, with `operator` the operator blocks too.
+    fn paged(left: u32, operator: bool) -> Creative {
+        let stack = "{count:1,id:\"minecraft:stone\"}";
+        let tab = |id: String, kind: &str, top: bool, column: u32, page: u32| {
+            let build = if kind == "CATEGORY" {
+                vec![row(stack)]
+            } else {
+                Vec::new()
+            };
+            serde_json::json!({"id": id, "type": kind, "row": if top { "TOP" } else { "BOTTOM" },
+                "column": column, "page": page, "title": "", "icon": stack, "build": build})
+        };
+        // The right-hand ones first: a page's first tab is still a left-hand one.
+        let mut tabs = vec![
+            tab("minecraft:hotbar".into(), "HOTBAR", true, 5, 0),
+            tab("minecraft:search".into(), "SEARCH", true, 6, 0),
+            tab("minecraft:inventory".into(), "INVENTORY", false, 6, 0),
+        ];
+        if operator {
+            tabs.push(tab("minecraft:op_blocks".into(), "CATEGORY", false, 5, 0));
+        }
+        tabs.extend(
+            (0..left).map(|i| tab(format!("test:{i}"), "CATEGORY", i % 10 < 5, i % 5, i / 10)),
+        );
+        fixture(serde_json::json!(tabs))
+    }
+
+    #[test]
+    fn page_arrows_need_more_tabs_than_one_page_holds() {
+        for (left, operator, arrows) in [
+            (10, false, false),
+            (11, false, true),
+            // Fourteen tabs again, but the fourth right-hand one is on every page.
+            (10, true, false),
+            (11, true, true),
+            (9, true, false),
+        ] {
+            let c = paged(left, operator);
+            assert_eq!(c.tabs.len() as u32, left + 3 + u32::from(operator));
+            assert_eq!(
+                c.has_page_arrows(),
+                arrows,
+                "{left} tabs, operator {operator}"
+            );
+        }
+        // An empty tab isn't shown, so it doesn't count.
+        let mut c = paged(11, false);
+        c.tabs.pop();
+        assert!(!c.has_page_arrows());
+        // A pack that empties a first-page tab leaves the second page, and the way to it.
+        let mut c = paged(11, false);
+        c.tabs.retain(|t| t.id != "test:0");
+        assert_eq!((c.tabs.len(), c.pages()), (13, 2));
+        assert!(c.has_page_arrows());
+        assert!(c.turn_page(1));
+    }
+
+    #[test]
+    fn turning_the_page_selects_its_first_left_hand_tab_unless_the_tab_stays() {
+        let mut c = paged(21, true);
+        let select = |c: &mut Creative, id: &str| {
+            let tab = c.tabs.iter().position(|t| t.id == id).unwrap();
+            c.select(tab);
+        };
+        select(&mut c, "test:3");
+        assert!(!c.turn_page(-1));
+        assert_eq!((c.page, c.tab().id.as_str()), (0, "test:3"));
+        assert!(c.turn_page(1));
+        assert_eq!((c.page, c.tab().id.as_str()), (1, "test:10"));
+        assert!(c.turn_page(1));
+        assert_eq!((c.page, c.tab().id.as_str()), (2, "test:20"));
+        assert!(!c.turn_page(1));
+        assert_eq!((c.page, c.tab().id.as_str()), (2, "test:20"));
+        for id in [
+            "minecraft:search",
+            "minecraft:inventory",
+            "minecraft:hotbar",
+            "minecraft:op_blocks",
+        ] {
+            select(&mut c, id);
+            assert!(c.turn_page(-1));
+            assert_eq!((c.page, c.tab().id.as_str()), (1, id));
+            assert!(c.turn_page(1));
+            assert_eq!((c.page, c.tab().id.as_str()), (2, id));
+        }
+    }
+
+    #[test]
+    fn the_screen_opens_on_the_selected_tabs_page() {
+        let mut c = paged(21, false);
+        let tab = c.tabs.iter().position(|t| t.id == "test:10").unwrap();
+        c.select(tab);
+        c.page = 0;
+        c.reopen();
+        assert_eq!((c.page, c.tab().id.as_str()), (1, "test:10"));
+        // A tab every page shows keeps the page.
+        c.select(c.search_tab().unwrap());
+        c.reopen();
+        assert_eq!((c.page, c.tab().id.as_str()), (1, "minecraft:search"));
+    }
+
     /// An export built with permissions: the operator tab's stacks, and their
     /// place at the end of the search tab, only with them.
     fn with_operator_tab() -> Creative {
@@ -1855,6 +1949,19 @@ mod tests {
 
     fn tab_ids(c: &Creative) -> Vec<&str> {
         c.tabs.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    fn append_unique(items: &mut Vec<ItemStack>, added: &[ItemStack]) {
+        for stack in added {
+            if stack.count > 0
+                && stack.item.as_ref() != "minecraft:air"
+                && !items
+                    .iter()
+                    .any(|item| item.same_item_same_components(stack))
+            {
+                items.push(stack.clone());
+            }
+        }
     }
 
     fn publish_with(
@@ -2230,10 +2337,10 @@ mod tests {
         let names = Names::load(&overlay);
         assert_eq!(names.item("example:ruby"), "Overridden Ruby");
         let stack = r#"{count:1,id:"example:ruby"}"#;
-        let c = fixture(serde_json::json!([{
-            "id": "minecraft:search", "title": "Search Items", "type": "SEARCH", "build": [],
-            "search_metadata": [{"stack": stack, "lines": [], "ungrouped": true}],
-        }]));
+        let c = fixture(serde_json::json!([
+            {"id": "minecraft:ingredients", "title": "Ingredients", "type": "CATEGORY", "build": [row(stack)]},
+            {"id": "minecraft:search", "title": "Search Items", "type": "SEARCH", "build": []},
+        ]));
         let language = lang::Language::load(&[&overlay], lang::DEFAULT);
         lang::scoped(language, || {
             assert_eq!(c.search_results("overridden", &names), [0]);
@@ -2241,7 +2348,61 @@ mod tests {
         });
     }
 
-    /// Generated mod search rows use a higher-priority pack's English name through `packs::resources`.
+    /// Java's `CreativeModeTabs.SEARCH` holds only the other tabs' stacks, mod items included.
+    #[test]
+    fn mod_item_on_no_creative_tab_is_not_in_search() {
+        use crate::mod_content::test_fixtures::{block_base, build_fixture, folder_mod, manifest};
+        use std::fs;
+
+        let (base, _) = block_base("creative-search-tabless", &[]);
+        let scratch = base.parent().unwrap().to_path_buf();
+        fs::write(
+            base.join("creative-inventory.json"),
+            r#"{"schema":4,"item_features":{},"potion_features":{},"tabs":[{"id":"minecraft:ingredients","title":"Ingredients","type":"CATEGORY","build":[]},{"id":"minecraft:search","title":"Search Items","type":"SEARCH","build":[],"search_metadata":[]}]}"#,
+        )
+        .unwrap();
+        let item = r#"{"template":"minecraft:test"}"#;
+        let m = folder_mod(
+            &scratch.join("example"),
+            &[
+                ("sunrise-mod.toml", &manifest("example", "")),
+                ("data/example/sunrise/item/ruby.json", item),
+                ("data/example/sunrise/item/topaz.json", item),
+                ("data/example/sunrise/item/slag.json", item),
+                (
+                    "data/example/sunrise/creative_tab/gems.json",
+                    r#"{"title":"Gems","icon":"example:ruby","items":["example:ruby"]}"#,
+                ),
+            ],
+        );
+        let out = scratch.join("out");
+        build_fixture(&base, &scratch.join("jars"), &[m], &out).unwrap();
+        let doc: Value =
+            serde_json::from_slice(&fs::read(out.join("creative-inventory.json")).unwrap())
+                .unwrap();
+        let mut c = fixture(doc["tabs"].clone());
+        let names = Names::default();
+        assert_eq!(ids(c.search_items()), ["example:ruby"]);
+
+        // `topaz` joins a vanilla tab the way `build_creative_mode_tab_contents` adds it.
+        publish_with(&mut c, false, &names, |tab, _| {
+            if tab == "minecraft:ingredients" {
+                vec![ItemStack::new("example:topaz", 1)]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(ids(c.search_items()), ["example:topaz", "example:ruby"]);
+        let lists = c.built_contents().unwrap();
+        let slag = ItemStack::new("example:slag", 1);
+        assert_eq!(
+            c.stock_order(lists).of("example:slag", slag.merge_kind()),
+            None
+        );
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// A generated catalog's mod item is found by a higher-priority pack's English name.
     #[test]
     fn pack_overriding_mod_english_name_wins_in_generated_creative_search() {
         use crate::mod_content::test_fixtures::{block_base, build_fixture, folder_mod, manifest};
@@ -2268,6 +2429,10 @@ mod tests {
                 (
                     "assets/example/lang/en_us.json",
                     r#"{"item.example.ruby":"Mod Ruby"}"#,
+                ),
+                (
+                    "data/example/sunrise/creative_tab/gems.json",
+                    r#"{"title":"Gems","icon":"example:ruby","items":["example:ruby"]}"#,
                 ),
             ],
         );
@@ -2500,7 +2665,7 @@ mod tests {
         assert_eq!(at(4.0, 30.0), None);
     }
 
-    /// NeoForge's pages: a tab on another page is not hovered, even where it
+    /// A tab on another page is not hovered, even where it
     /// shares a slot with one on the page shown (#2646).
     #[test]
     fn only_the_shown_pages_tabs_are_hovered() {

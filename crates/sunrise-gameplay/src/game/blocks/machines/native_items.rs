@@ -31,6 +31,8 @@ impl crate::game::ServerGame<'_> {
         pos: Pos,
     ) -> bool {
         use sunrise_level::containers::BlockEntity;
+        let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
+        let name = self.res.facts().get(state).name.as_ref();
         match lp.common.lv.world.block_entities.get(&pos) {
             Some(
                 BlockEntity::Mod(_)
@@ -39,15 +41,8 @@ impl crate::game::ServerGame<'_> {
                 | BlockEntity::Brushable(_)
                 | BlockEntity::EndPortal,
             ) => false,
-            Some(entity) if !entity.slots().is_empty() => true,
-            _ => matches!(
-                self.res
-                    .facts()
-                    .get(lp.common.lv.world.block(pos.0, pos.1, pos.2))
-                    .name
-                    .as_ref(),
-                "minecraft:composter" | "minecraft:decorated_pot"
-            ),
+            Some(entity) if !entity.container_slots(name).is_empty() => true,
+            _ => matches!(name, "minecraft:composter" | "minecraft:decorated_pot"),
         }
     }
     /// `HopperBlockEntity.inventoryFull`: every slot holds exactly a full item stack.
@@ -143,7 +138,9 @@ impl crate::game::ServerGame<'_> {
             let pos = view.first.0;
             let at = [pos.0, pos.1, pos.2];
             let mut tag = saved_entity(&lp.common.lv.world, at)?;
-            let mut item = tag.get("item").and_then(save::item_from_nbt)?;
+            let mut item = tag
+                .get("item")
+                .and_then(|tag| save::item_from_nbt(tag, self.common.res.items()))?;
             let out = item.split_off(count);
             Self::set_pot_slot(
                 self.common.res.items(),
@@ -345,6 +342,7 @@ impl crate::game::ServerGame<'_> {
         slot: usize,
         resource: &ItemStack,
         amount: u32,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Option<ItemStack> {
         let refused = || {
@@ -357,7 +355,7 @@ impl crate::game::ServerGame<'_> {
             return refused();
         }
         self.in_handle_level(lp, at.level, (), (), |game, lp| {
-            Ok(game.insert_entered(lp, at, slot, resource, amount))
+            Ok(game.insert_entered(lp, at, slot, resource, amount, hopper_ticked))
         })
         .unwrap_or_else(|()| refused())
     }
@@ -369,6 +367,7 @@ impl crate::game::ServerGame<'_> {
         slot: usize,
         resource: &ItemStack,
         amount: u32,
+        hopper_ticked: Option<i64>,
     ) -> Option<ItemStack> {
         let stack = ItemStack {
             count: amount,
@@ -394,11 +393,11 @@ impl crate::game::ServerGame<'_> {
         }
         let (rest, result) = self.move_in_item(
             lp,
-            Insertion::Capability,
+            Insertion::Capability(hopper_ticked),
             &view,
             stack,
             slot,
-            &mut PlacementAttempt::default(),
+            &mut PlacementAttempt::new(at.side),
         );
         // A jukebox's disc starts at the root commit (`JukeboxBlockEntity.setTheItem`).
         if result == MoveIn::Moved {
@@ -483,13 +482,14 @@ impl crate::game::ServerGame<'_> {
         at: BlockSide,
         resource: &ItemStack,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64 {
         if !self.transaction_context_is_current(tx) || amount == 0 {
             return 0;
         }
         self.in_handle_level(lp, at.level, (), (), |game, lp| {
-            Ok(game.insert_kind_entered(lp, at, resource, amount))
+            Ok(game.insert_kind_entered(lp, at, resource, amount, hopper_ticked))
         })
         .unwrap_or(0)
     }
@@ -500,6 +500,7 @@ impl crate::game::ServerGame<'_> {
         at: BlockSide,
         resource: &ItemStack,
         amount: u64,
+        hopper_ticked: Option<i64>,
     ) -> u64 {
         let Some(view) = self.capability_view(lp, at) else {
             return 0;
@@ -511,7 +512,7 @@ impl crate::game::ServerGame<'_> {
             );
         }
         let (mut left, mut told) = (amount, false);
-        let mut attempt = PlacementAttempt::default();
+        let mut attempt = PlacementAttempt::new(at.side);
         for holding in [true, false] {
             for slot in view.capability_slots(at.side) {
                 if left == 0 {
@@ -529,8 +530,14 @@ impl crate::game::ServerGame<'_> {
                     ..resource.clone()
                 };
                 let offered = stack.count;
-                let (rest, result) =
-                    self.move_in_item(lp, Insertion::Capability, &view, stack, slot, &mut attempt);
+                let (rest, result) = self.move_in_item(
+                    lp,
+                    Insertion::Capability(hopper_ticked),
+                    &view,
+                    stack,
+                    slot,
+                    &mut attempt,
+                );
                 if result == MoveIn::Moved {
                     left -= u64::from(offered - rest.map_or(0, |stack| stack.count));
                     told = true;
@@ -863,3 +870,7 @@ mod tests {
 #[cfg(test)]
 #[path = "storage_slot_backing_tests.rs"]
 mod storage_slot_backing_tests;
+
+#[cfg(test)]
+#[path = "hopper_cooldown_tests.rs"]
+mod hopper_cooldown_tests;

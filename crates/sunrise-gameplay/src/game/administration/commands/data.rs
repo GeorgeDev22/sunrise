@@ -149,21 +149,17 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
-        spectral: bool,
+        kind: &str,
         tag: &Tag,
     ) -> Option<()> {
         // `Entity.load` cannot change the type, and `/data`'s compound has no `id`.
         let mut tag = tag.clone();
-        let kind = if spectral {
-            "minecraft:spectral_arrow"
-        } else {
-            "minecraft:arrow"
-        };
         set_key(&mut tag, "id", Tag::String(kind.into()));
         let (mut new, in_block) = entity_nbt::arrow_from_nbt(
             &tag,
             self.saved_player_uuid(lp),
             crate::game::dispenser::tipped_effect,
+            self.common.res.items(),
         )?;
         // Projectile.readAdditionalSaveData: `setOwner(EntityReference.read(..))`.
         self.claim_owner(lp, &mut new);
@@ -177,6 +173,7 @@ impl crate::game::ServerGame<'_> {
         self.commit_base(lp, key, &loaded.0);
         let p = lp.common.lv.bodies.projectiles.get_mut(key)?;
         p.kind = new.kind;
+        p.arrow_type = new.arrow_type;
         // Entity.load: setOldPosAndRot.
         p.previous = loaded.0.position();
         (p.yaw, p.pitch) = (new.yaw, new.pitch);
@@ -618,13 +615,24 @@ impl crate::game::ServerGame<'_> {
         let state = lp.common.lv.world.block(key.0, key.1, key.2);
         let name = &self.common.res.facts().get(state).name;
         let previous = lp.common.lv.world.block_entities.get(&key);
-        let Some((_, mut new)) = save::decode_block_entity_replacing(tag, name, previous) else {
+        let Some((_, mut new)) =
+            save::decode_block_entity_replacing(tag, name, previous, self.common.res.items())
+        else {
             return false;
         };
+        sunrise_gameplay_common::game::jukebox_common::settle_loaded_song(
+            &mut new,
+            previous,
+            self.items(),
+        );
+        sunrise_gameplay_common::game::native_hooks::SharedGameExt1::apply_sign_defaults_for_missing_sides(
+            self, lp, state, &mut new, tag,
+        );
         self.take_loot_table(lp, key, tag, &mut new);
         self.common.load_block_name(&mut lp.common, key, &new, tag);
         lp.common.lv.world.block_entities.insert(key, new);
         lp.common.lv.world.set_block_lock(key, tag);
+        lp.common.lv.world.set_block_components(key, tag);
         true
     }
     /// What `BlockDataAccessor.setData` tells the world after a load: `setChanged` and
@@ -881,15 +889,16 @@ impl crate::game::ServerGame<'_> {
             } else {
                 "minecraft:context_float_provider"
             };
-            let (_, provider) = self.provider_arg(ctx, registry)?;
+            let argument = self.provider_arg(ctx, registry)?;
+            let provider = argument.provider();
             if integer {
                 // ContextIntProvider.getInt: an ArithmeticException reads as 0.
-                let value = self.provider_int(lp, &provider, &compute).unwrap_or(0);
+                let value = self.provider_int(lp, provider, &compute).unwrap_or(0);
                 vec![Tag::Int(value)]
             } else {
                 // ContextFloatProvider.getFloat: a failure or a non-finite
                 // value reads as 0.
-                let value = self.provider_float(lp, &provider, &compute).unwrap_or(0.0);
+                let value = self.provider_float(lp, provider, &compute).unwrap_or(0.0);
                 let value = if value.is_finite() { value } else { 0.0 };
                 vec![Tag::Float(value.to_bits())]
             }
@@ -1123,8 +1132,7 @@ impl crate::game::ServerGame<'_> {
         if matches!(kind, "minecraft:player" | "minecraft:fishing_bobber") {
             return Err(err("entity.not_summonable", &[&kind]));
         }
-        let peaceful = self.difficulty_id(lp) == 0;
-        if peaceful
+        if self.difficulty_id(lp) == 0
             && self
                 .common
                 .res
@@ -1151,14 +1159,11 @@ impl crate::game::ServerGame<'_> {
             });
             set_key(&mut tag, "home_pos", Tag::IntArray(home.to_vec()));
         }
-        if peaceful {
-            self.prune_peaceful_summon_passengers(&mut tag);
-        }
         place_summoned(&mut tag, pos);
         let Some(tree) = self.stage_entity_tree(tag) else {
             return Ok(None);
         };
-        // Check UUIDs only for the feature-eligible tree that will be published.
+        // Check UUIDs only for the spawnable tree that will be published.
         if self.summon_tree_uuids(tree.tag()).into_iter().any(|u| {
             lp.common
                 .lv
@@ -1177,29 +1182,6 @@ impl crate::game::ServerGame<'_> {
             return Err(err("commands.summon.failed.uuid", &[]));
         }
         Ok(target)
-    }
-
-    /// Checked `EntityType.loadEntityRecursive` drops an ineligible passenger
-    /// and its entire subtree before UUID admission. Filter only the summon
-    /// input; the shared loader must still restore those entities from saves.
-    pub(in crate::game::server_side) fn prune_peaceful_summon_passengers(&self, tag: &mut Tag) {
-        let Tag::Compound(compound) = tag else { return };
-        if let Some(Tag::List(riders)) = compound.get_str_mut("Passengers") {
-            riders.retain_mut(|rider| {
-                if let Some(kind) = entity_nbt::kind(rider)
-                    && self
-                        .common
-                        .res
-                        .mob_types()
-                        .get(&kind)
-                        .is_some_and(|t| !t.allowed_in_peaceful())
-                {
-                    return false;
-                }
-                self.prune_peaceful_summon_passengers(rider);
-                true
-            });
-        }
     }
 }
 
@@ -1223,3 +1205,9 @@ use sunrise_gameplay_common::game::native_hooks::block_entity_save_additional::B
 
 #[cfg(test)]
 pub(in crate::game) mod modern_literal_tests {}
+#[cfg(test)]
+#[path = "player_data_tests.rs"]
+mod player_data_tests;
+#[cfg(test)]
+#[path = "summoned_base_tests.rs"]
+mod summoned_base_tests;

@@ -1680,6 +1680,14 @@ mod tests {
             block_entity_type("minecraft:red_shulker_box"),
             Some("minecraft:shulker_box")
         );
+        assert_eq!(
+            block_entity_type("minecraft:copper_chest"),
+            Some("minecraft:chest")
+        );
+        assert_eq!(
+            block_entity_type("minecraft:waxed_oxidized_copper_chest"),
+            Some("minecraft:chest")
+        );
         assert_eq!(block_entity_type("minecraft:stone"), None);
     }
 
@@ -2170,7 +2178,8 @@ mod tests {
         {
             nbt.insert(axis.into(), Tag::Int(value));
         }
-        let (_, loaded) = crate::save::decode_block_entity(&Tag::Compound(nbt)).unwrap();
+        let (_, loaded) =
+            crate::save::decode_block_entity(&Tag::Compound(nbt), &Default::default()).unwrap();
         assert!(
             matches!((&loaded, &entity), (BlockEntity::Sign(a), BlockEntity::Sign(b)) if a == b)
         );
@@ -2975,7 +2984,7 @@ mod tests {
             for k in ["x", "y", "z"] {
                 tag.insert(k.into(), Tag::Int(0));
             }
-            crate::save::decode_block_entity(&Tag::Compound(tag))
+            crate::save::decode_block_entity(&Tag::Compound(tag), &Default::default())
                 .expect("loads")
                 .1
         };

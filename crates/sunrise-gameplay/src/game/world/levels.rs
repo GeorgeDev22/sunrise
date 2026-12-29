@@ -22,6 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use sunrise_core::random::RandomSource as _;
 use sunrise_game_data::Result;
 use sunrise_gameplay_common::game::CommonLevel;
 use sunrise_gameplay_common::game::commands_common::Target;
@@ -2628,12 +2629,13 @@ fn new_level_record(
     streaming: ChunkStreamer,
     locator: Option<Arc<VanillaTerrain>>,
     save: Arc<SaveDir>,
-    seed: i64,
     border: sunrise_level::worldborder::WorldBorder,
 ) -> LevelRecord {
     // Keep this order: the defaults draw thread-local RandomStates.
     let end = EndLevelState::new(locator);
-    let block_ticks = Ticks::new(seed as i32);
+    // `Level.randValue` is a thread-local random's first int: neither the world seed nor a unique seed.
+    let block_ticks =
+        Ticks::new(sunrise_level::random_source::create_thread_local_instance().next_int());
     let tick_chunks = Default::default();
     let chunk_ticking = Default::default();
     let portal_states = Default::default();
@@ -2843,6 +2845,7 @@ impl crate::game::ServerGame<'_> {
             .map_err(|_| "the world is closed")?;
         let (streaming, save, locator, generator_type) = super::world_loading::make_streaming(
             &self.common.res,
+            self.shared_items(),
             &self.common.pack,
             &self.common.options,
             &self.server.settings,
@@ -2864,9 +2867,13 @@ impl crate::game::ServerGame<'_> {
         if let Some(terrain) = &locator {
             terrain.set_mob_maps(self.mob_map_snapshot());
             terrain.set_biome_keys(&self.biome_key_snapshot());
+            terrain.set_worldgen_session(self.server.worldgen_publisher.id());
         }
-        let mut world =
-            sunrise_gameplay_common::game::authoritative_world_for_mods(&self.common.res, seed);
+        // `Level.random` is `RandomSource.create()`; `seed` is the terrain's alone.
+        let mut world = sunrise_gameplay_common::game::authoritative_world_for_mods(
+            &self.common.res,
+            sunrise_level::random_source::unique_seed(),
+        );
         world.attachments = save.load_attachments();
         world.shape = shape;
         let parameters = self.common.level_data.weather;
@@ -2880,9 +2887,9 @@ impl crate::game::ServerGame<'_> {
         world.fast_lava = self.common.dimension_type_of(dim).fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(self.common.dimension_type_of(dim)));
         world.golem_heads = Some(self.resolve_golem_heads());
+        world.item_catalog = self.common.res.shared_items();
         let border = self.load_border(dim);
-        let mut record =
-            new_level_record(dim, clock, world, streaming, locator, save, seed, border);
+        let mut record = new_level_record(dim, clock, world, streaming, locator, save, border);
         record.common.world_flat = self.world_is_flat();
         Ok(record)
     }
@@ -3895,6 +3902,15 @@ impl crate::game::ServerGame<'_> {
         next: &mut Instant,
         paused: bool,
     ) -> (Option<Duration>, Duration) {
+        self.wait_for_next_server_tick_with::<false>(lp, next, paused)
+    }
+
+    pub(in crate::game::server_side) fn wait_for_next_server_tick_with<const CAPTURE_PUMP: bool>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: &mut Instant,
+        paused: bool,
+    ) -> (Option<Duration>, Duration) {
         let now = Instant::now();
         let mut idle = Duration::ZERO;
         if !paused && self.common.clock.sprinting() {
@@ -3903,62 +3919,68 @@ impl crate::game::ServerGame<'_> {
         }
         *next += self.common.clock.tick_duration();
         if *next > now {
-            // The chunks loading (the players', force-loaded ones, a
-            // `/pregen` task) keep the workers fed until the next tick.
-            idle = self.pump_chunks(lp, *next, paused);
-            // Integrated servers also service window `OwnerRequest`s while idle
-            // between ticks (`MinecraftServer.waitUntilNextTick`), so synchronous
-            // queries (`StatusExtras`, publish/unpublish, control ops) do not
-            // stall the client frame for up to a full 50 ms server tick.
-            loop {
-                let now = Instant::now();
-                if now >= *next {
-                    break;
-                }
-                let remaining = *next - now;
-                let received = match &self.server.serving {
-                    Some(serving) => {
-                        if serving
-                            .flags
-                            .stop
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        serving.tasks.recv_timeout(remaining)
-                    }
-                    None => {
-                        std::thread::sleep(remaining);
-                        idle += now.elapsed();
-                        break;
-                    }
-                };
-                match received {
-                    Ok(request) => {
-                        idle += now.elapsed();
-                        self.serve_owner_request(lp, request);
-                        self.apply_publish(lp);
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        idle += now.elapsed();
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        let now2 = Instant::now();
-                        if *next > now2 {
-                            std::thread::sleep(*next - now2);
-                        }
-                        idle += now.elapsed();
-                        break;
-                    }
-                }
-            }
+            // The chunks loading (the players', force-loaded ones, a `/pregen` task) keep the workers fed until the next tick.
+            idle = self.pump_chunks::<CAPTURE_PUMP>(lp, *next, paused)
+                + self.wait_until_next_tick_idle(lp, *next);
         } else if now - *next > Duration::from_secs(2) {
             let behind = now - *next;
             *next = now;
             return (Some(behind), idle);
         }
         (None, idle)
+    }
+
+    fn wait_until_next_tick_idle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: Instant,
+    ) -> Duration {
+        let mut idle = Duration::ZERO;
+        // Integrated servers also service window `OwnerRequest`s while idle between ticks.
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            let remaining = next - now;
+            let received = match &self.server.serving {
+                Some(serving) => {
+                    if serving
+                        .flags
+                        .stop
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    serving.tasks.recv_timeout(remaining)
+                }
+                None => {
+                    std::thread::sleep(remaining);
+                    idle += now.elapsed();
+                    break;
+                }
+            };
+            match received {
+                Ok(request) => {
+                    idle += now.elapsed();
+                    self.serve_owner_request(lp, request);
+                    self.apply_publish(lp);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    idle += now.elapsed();
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let now2 = Instant::now();
+                    if next > now2 {
+                        std::thread::sleep(next - now2);
+                    }
+                    idle += now.elapsed();
+                    break;
+                }
+            }
+        }
+        idle
     }
 
     /// The levels this server tick runs, in `MinecraftServer.levels` order

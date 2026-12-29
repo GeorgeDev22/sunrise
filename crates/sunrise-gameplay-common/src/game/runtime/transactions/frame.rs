@@ -717,6 +717,7 @@ pub enum After {
     BulkBlocks(
         sunrise_level::block_edit::BulkPublication,
         Vec<super::super::block_edits_common::Tracked>,
+        Vec<sunrise_level::world::WatchedWrite>,
         Vec<[i32; 3]>,
         StrictBlockSteps,
     ),
@@ -724,6 +725,8 @@ pub enum After {
     ConnectionCell(Pos, CellEdit),
     /// A validated level write host effect; never published on abort.
     LevelWrite(Box<super::super::journal_level_effects::PendingWrite>),
+    /// A block hook's teleport; never run on abort.
+    EntityTeleport(Box<super::super::spill_common::EntityTeleport>),
     PlacementEffect(Box<sunrise_world::level::ticks::PlacementEffect>),
     WitherPattern(sunrise_sim::block_pattern::PatternMatch, Vec<[i32; 3]>),
     UpdatePlacedBlockEntity(Pos, u64),
@@ -750,7 +753,7 @@ pub enum After {
     Trade(Box<super::super::lan_menu_data::Effect>),
     /// `Block.popResource`.
     Drop([i32; 3], ItemStack),
-    /// `Player.drop(stack, false)` by `player`: what no longer fits, thrown from `eye` in `level` even if the record is gone.
+    /// `Player.drop(stack, false)` by `player`: what no longer fits, thrown from `eye` in `level` as an ordinary drop even if they died since.
     PlayerDrop {
         player: PlayerKey,
         body: BodyGuard,
@@ -771,6 +774,11 @@ pub enum After {
         prototype: ItemStack,
     },
     InventoryTrigger(PlayerKey),
+    /// `Inventory.createInventoryUpdatePacket` for each slot, holding what it holds when published.
+    InventorySlots {
+        player: PlayerKey,
+        slots: Vec<usize>,
+    },
     /// A player-only criterion deferred while its exact record is suspended beneath another actor.
     TriggerPlayer {
         player: PlayerKey,
@@ -864,6 +872,7 @@ impl After {
             | Self::BulkBlocks(..)
             | Self::ConnectionCell(..)
             | Self::LevelWrite(_)
+            | Self::EntityTeleport(_)
             | Self::PlacementEffect(_)
             | Self::WitherPattern(..)
             | Self::UpdatePlacedBlockEntity(..)
@@ -901,6 +910,7 @@ impl After {
             | Self::PlayerRespawn { .. }
             | Self::GivePickup { .. }
             | Self::InventoryTrigger(_)
+            | Self::InventorySlots { .. }
             | Self::TriggerPlayer { .. }
             | Self::GiveRest { .. }
             | Self::PlayerEquip { .. }

@@ -18,10 +18,12 @@ use mod_api::{
     LivingRef, ModifierLifetime,
 };
 use mod_api::{EntityId, Incarnation};
+use std::sync::atomic::Ordering;
 use sunrise_gameplay_common::game::native_equipment_read::hand_slot;
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::native_living_body::{
     mob_attribute_modifiers, visit_attribute_modifiers,
 };
+use sunrise_gameplay_common::game::{irrevocable_gate::SharedResources, transactions::LevelKey};
 use sunrise_items::items::{EntityTypeTags, ItemStack};
 use sunrise_sim::health::{Attack, DamageLevel, HitEffects, Hurting, Knock, NO_ATTACK};
 use sunrise_sim::mobs::Who;
@@ -56,6 +58,19 @@ pub(in crate::game::server_side) fn armor_index(slot: EquipmentSlot) -> Option<u
         EquipmentSlot::Feet => Some(3),
         _ => None,
     }
+}
+
+/// The distinct armor indexes of `slots` in call order, and how many there are.
+fn armor_indexes(slots: &[EquipmentSlot]) -> ([usize; 4], usize) {
+    let mut worn = [0; 4];
+    let mut count = 0;
+    for index in slots.iter().copied().filter_map(armor_index) {
+        if !worn[..count].contains(&index) {
+            worn[count] = index;
+            count += 1;
+        }
+    }
+    (worn, count)
 }
 
 /// A player's stack in `slot`, from its inventory, armour and off hand.
@@ -113,6 +128,27 @@ pub(in crate::game::server_side) fn alive_at(health: f32) -> bool {
 
 pub(in crate::game::server_side) fn equipment_stack(stack: Option<ItemStack>) -> Option<ItemStack> {
     stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air")
+}
+
+/// What a wear did to a slot.
+pub(in crate::game) enum Worn {
+    /// The slot is gone, a hook rewrote it, or the target takes no wear: nothing was written.
+    Skipped,
+    /// The wear left the stack as it was.
+    Unchanged,
+    /// The worn stack is written; the stack that broke, if it did.
+    Written(Option<ItemStack>),
+}
+
+/// How many writes a mob's hands and armour have taken; none for another target.
+pub(in crate::game) fn equipment_writes(
+    lp: &crate::game::server_side::ServerTurn,
+    target: Target,
+) -> Option<u64> {
+    match target {
+        Target::Mob(id) => mob_body(lp, id).map(Mob::equipment_writes),
+        _ => None,
+    }
 }
 
 impl ServerGame<'_> {
@@ -422,9 +458,10 @@ impl ServerGame<'_> {
         living: LivingRef,
         id: &str,
     ) -> Option<f64> {
-        self.native_living_attribute(
+        let target = self.native_living_read_target(lp, living)?;
+        self.native_target_attribute(
             lp,
-            living,
+            target,
             id,
             sunrise_world::attribute_map::ValueKind::Computed,
         )
@@ -1091,40 +1128,65 @@ impl ServerGame<'_> {
                 })
                 .flatten();
         }
-        let stack = self
-            .equipment_stack_for(lp, target, slot)?
-            .project()
-            .into_owned();
+        match self.worn_equipment(lp, living, target, slot, amount) {
+            Worn::Written(broken) => broken,
+            Worn::Unchanged | Worn::Skipped => None,
+        }
+    }
+
+    /// The wear of a mob's, stand's or dragon's `slot`, and what became of it: the wear is not
+    /// written when a hook it asked has written the slot meanwhile, whatever value it left.
+    pub(in crate::game) fn worn_equipment(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        living: LivingRef,
+        target: Target,
+        slot: EquipmentSlot,
+        amount: i32,
+    ) -> Worn {
+        let Some(stack) = self
+            .equipment_stack_for(lp, target, slot)
+            .map(|stack| stack.project().into_owned())
+        else {
+            return Worn::Skipped;
+        };
+        let writes = equipment_writes(lp, target);
         let wearer = super::durability::Wearer::Living(living.id().get());
         let (updated, broken) = self.damage_stack_worn(lp, &stack, amount, wearer);
+        if equipment_writes(lp, target) != writes {
+            return Worn::Skipped;
+        }
         if updated.as_ref() == Some(&stack) {
-            return None;
+            return Worn::Unchanged;
         }
         if self
-            .living_equipment_stack(lp, living, slot)?
-            .project()
-            .as_ref()
-            != &stack
+            .living_equipment_stack(lp, living, slot)
+            .is_none_or(|now| now.project().as_ref() != &stack)
         {
-            return None;
+            return Worn::Skipped;
         }
         match target {
             Target::Mob(id) => {
-                mob_body_mut(lp, id)?.set_equipment_stack(slot as usize, updated);
+                let Some(mob) = mob_body_mut(lp, id) else {
+                    return Worn::Skipped;
+                };
+                mob.set_equipment_stack(slot as usize, updated);
             }
             Target::Stand(id) => {
                 let lv = &mut lp.common.lv;
-                body_by_id_mut(&lv.store, &mut lv.bodies.armor_stands, id)?
-                    .equipment
-                    .set(slot as usize, updated);
+                let Some(stand) = body_by_id_mut(&lv.store, &mut lv.bodies.armor_stands, id) else {
+                    return Worn::Skipped;
+                };
+                stand.equipment.set(slot as usize, updated);
             }
             Target::Dragon(id) => {
                 let lv = &mut lp.common.lv;
-                body_by_id_mut(&lv.store, &mut lv.bodies.dragons, id)?
-                    .equipment
-                    .set(slot as usize, updated);
+                let Some(dragon) = body_by_id_mut(&lv.store, &mut lv.bodies.dragons, id) else {
+                    return Worn::Skipped;
+                };
+                dragon.equipment.set(slot as usize, updated);
             }
-            _ => return None,
+            _ => return Worn::Skipped,
         }
         if broken.is_some() {
             let event =
@@ -1133,7 +1195,63 @@ impl ServerGame<'_> {
             // the coupled break event on the same immediate side of the rollback boundary.
             self.broadcast_entity_event_immediate(lp, living.entity(), event as u8);
         }
-        broken
+        Worn::Written(broken)
+    }
+
+    /// The wear half of `getDamageAfterArmorAbsorb`: `doHurtEquipment` of `slots`,
+    /// unless `damage_type` is in `#bypasses_armor`.
+    pub fn living_hurt_armor(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        living: LivingRef,
+        damage_type: &str,
+        damage: f32,
+        slots: &[EquipmentSlot],
+    ) -> bool {
+        // Wear is irrevocable and an `armor_hurt` listener must not nest another wear.
+        if !self.common.is_logical_server()
+            || !damage.is_finite()
+            || self.server.armor_hurt_dispatching.load(Ordering::Acquire)
+            || self.common.transactions.has_open_frames()
+            || self
+                .admit_irrevocable_strict(
+                    lp,
+                    Some(LevelKey::of(&lp.common.lv)),
+                    SharedResources::NONE,
+                )
+                .is_err()
+        {
+            return false;
+        }
+        let damage_types = &self.common.health_resources.damage;
+        let Some(type_id) = damage_types.id(damage_type) else {
+            return false;
+        };
+        let bypasses = damage_types.in_tag(type_id, "minecraft:bypasses_armor");
+        let source = sunrise_sim::health::HurtSource {
+            damage_type,
+            causing: 0,
+            direct: 0,
+            direct_type: None,
+            position: None,
+        };
+        match self.native_living_target(lp, living) {
+            Some(target @ (Target::Player | Target::Guest(_))) => self
+                .for_player_in_own_level(lp, target, |game, lp| {
+                    if !bypasses {
+                        let (worn, count) = armor_indexes(slots);
+                        game.hurt_equipment(lp, &source, damage, &worn[..count]);
+                    }
+                })
+                .is_some(),
+            Some(Target::Mob(id)) => {
+                if !bypasses {
+                    self.hurt_mob_equipment(lp, id, damage, &source, slots);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn damage_player_equipment(
@@ -1602,12 +1720,11 @@ pub mod tests {
         }
     }
 
-    /// A pig hurt by a zombie of [`ZOMBIE_UUID`] in the Overworld, with the
-    /// Nether's spawn chunk forced loaded so it stays parked beside it.
-    pub fn hurt_pig(
+    /// Force the Nether's spawn chunk loaded, back in the Overworld, so it stays parked beside it.
+    pub fn force_load_the_nether(
         game: &mut crate::game::ServerGame<'_>,
         lp: &mut crate::game::server_side::ServerTurn,
-    ) -> (u32, u32) {
+    ) {
         use std::sync::Arc;
         use sunrise_gameplay_common::game::Dim;
         use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
@@ -1631,6 +1748,15 @@ pub mod tests {
         assert!(game.as_console(lp, |game, lp| game.run_command(lp, "forceload add 0 0")));
         game.set_root_dim(lp, Dim::Overworld).unwrap();
         fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+    }
+
+    /// A pig hurt by a zombie of [`ZOMBIE_UUID`] in the Overworld, with the
+    /// Nether's spawn chunk forced loaded so it stays parked beside it.
+    pub fn hurt_pig(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> (u32, u32) {
+        force_load_the_nether(game, lp);
         let pig = summon_mob(game, lp, "minecraft:pig", "{NoAI:1b}");
         let zombie = summon_mob(game, lp, "minecraft:zombie", ZOMBIE_NBT);
         let hit = sunrise_sim::mobs::Damage::mob(zombie, [0.5, 70.0, 0.5]);

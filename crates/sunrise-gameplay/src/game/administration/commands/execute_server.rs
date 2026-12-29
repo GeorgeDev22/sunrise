@@ -8,6 +8,10 @@ use sunrise_command::CommandError;
 use sunrise_game_data::{nbt_path::NbtPath, text::Text};
 use sunrise_gameplay_common::game::side_ops::world::SideOps as _;
 
+#[cfg(test)]
+#[path = "selector_box_tests.rs"]
+mod selector_box_tests;
+
 impl crate::game::ServerGame<'_> {
     /// `ExecuteCommand.isChunkLoaded`: an entity-ticking loading status and
     /// completed entity loading, rather than merely a retained lit column.
@@ -408,6 +412,16 @@ impl crate::game::ServerGame<'_> {
                                 Who::Mob(i) if attacker => Some(Target::Mob(i)),
                                 Who::Mob(i) => self.level_entity(lp, i as i32),
                             }
+                        })
+                        // `Mob.getTarget` answers with none while its target can't be attacked.
+                        .filter(|&found| {
+                            attacker
+                                || !matches!(
+                                    found,
+                                    Target::Mob(_) | Target::Player | Target::Guest(_)
+                                )
+                                || mob_read_row(lp, id)
+                                    .is_some_and(|m| self.native_mob_valid_target(lp, m, found))
                         })
                         .into_iter()
                         .collect(),

@@ -140,6 +140,7 @@ pub mod signal_access;
 mod signals;
 mod speleothem;
 mod survive;
+mod switches;
 mod tick;
 mod timeline;
 mod update;
@@ -161,6 +162,8 @@ mod infiniburn_tests;
 mod piston_carry_tests;
 #[cfg(test)]
 mod sculk_vein_water_tests;
+#[cfg(test)]
+mod soil_survival_bench;
 #[cfg(test)]
 #[path = "tests/state_change.rs"]
 mod state_change_tests;
@@ -380,12 +383,23 @@ pub enum LevelEvent {
         volume: f32,
         pitch: f32,
     },
-    /// A placed template's container whose data has a `LootTable`
-    /// (`RandomizableContainer.tryLoadLootTable`): the caller keeps the table
-    /// and rolls it, as for a container a command gives one.
-    ContainerLootTable {
+    /// A placed template's hopper, or its container whose data has a `LootTable`
+    /// (`RandomizableContainer.tryLoadLootTable`): the caller keeps the hopper's cooldown, and
+    /// the table, which it rolls as for a container a command gives one.
+    ContainerLoaded {
         pos: BlockPos,
         tag: sunrise_core::nbt::Tag,
+    },
+    /// A retiring creaking heart whose protector must be torn down.
+    CreakingHeartRemoved {
+        pos: BlockPos,
+        creaking: (Option<u32>, [i32; 4]),
+    },
+    /// A shrieking sculk shrieker was removed with side effects.
+    SculkShriekerRemoved {
+        pos: BlockPos,
+        old: BlockStateId,
+        warning_level: i32,
     },
     /// `Block.dropResources(state, level, pos)`: the caller evaluates the
     /// block's loot table (no tool, no breaker) and pops the items.
@@ -456,6 +470,19 @@ pub enum LevelEvent {
         event: &'static str,
         state: Option<BlockStateId>,
     },
+    /// `Level.gameEvent(event, at, context)` raised by a mod from the level's write host: the
+    /// server posts it through the mod path, validating the source entity then.
+    ContextualGameEvent {
+        at: [f64; 3],
+        event: &'static str,
+        context: mod_api::GameEventContext,
+    },
+    /// A mod's `Block.pushEntitiesUp`, both states kept from the call: the cell may change again first.
+    PushEntitiesUp {
+        pos: BlockPos,
+        old: BlockStateId,
+        new: BlockStateId,
+    },
 }
 
 /// What spreads from one block to another (`LevelAccess::allow_spread`).
@@ -474,6 +501,22 @@ pub use block_entity_neighbors::BlockEntityNeighbors;
 /// The blocks a preview standing in for a level changed (a client's guess at a click), which a
 /// placement or survival hook asked from inside it reads over that level.
 pub type PreviewBlocks = HashMap<BlockPos, BlockStateId>;
+
+/// `IBlockExtension.canSustainPlant`'s question: whether the soil `ground` at `ground_pos`
+/// holds the plant `plant` on its `facing` side. `facing` is the soil's face the plant is
+/// on: `Up` for a plant standing on it, the side of the log for a cocoa pod, `Down` for a
+/// hanging mangrove propagule. `plant_pos` is where the plant itself is, which a chorus
+/// plant's shape update, a crop's growth probes and a chorus flower's stalk probe don't pass
+/// to the soil; only the engine's re-entry guard reads it.
+// exhaustive: NeoForge's four inputs and the plant's position; a new one is a new question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoilQuery {
+    pub plant: BlockStateId,
+    pub plant_pos: BlockPos,
+    pub ground: BlockStateId,
+    pub ground_pos: BlockPos,
+    pub facing: Direction,
+}
 
 /// The world as seen by block behaviour. Implemented by the game and tests.
 pub trait LevelAccess: BlockEntityNeighbors {
@@ -860,9 +903,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// `BonemealableBlock.performBonemeal` for the block `state` at `pos`:
     /// the growth itself, after `is_bonemeal_success` said yes. The meal is
     /// used up either way, as vanilla uses it up. `ticks` schedules the ticks
-    /// the growth schedules, as `before_update_shape` hands them. The default
-    /// does nothing.
-    fn perform_bonemeal(&mut self, _ticks: &mut Ticks, _pos: BlockPos, _state: BlockStateId) {}
+    /// the growth schedules, as `before_update_shape` hands them. `None` (the
+    /// default) when no mod performs for this block; `Some` says whether one ran.
+    fn perform_bonemeal(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: BlockStateId,
+    ) -> Option<bool> {
+        None
+    }
     /// `Block.affectNeighborsAfterRemoval` of a mod's part for the block `state` that stood
     /// at `pos` (`moved`: pushed by a piston), after the block's own class ran: the updates it
     /// asks for go in `updates` in order, and the level runs them. It is inside the level's
@@ -944,20 +994,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn fence_gate_in_wall(&self, _state: BlockStateId) -> Option<bool> {
         None
     }
-    /// `IBlockExtension.canSustainPlant` for the soil `ground` at `ground_pos`
-    /// and the plant `state` above it, before the plant answers `mayPlaceOn`.
-    /// An answer put in `sustains` is the result. `ticks` and `preview` are as for
-    /// `before_state_for_placement`. Returns the same inert signal as
-    /// `before_can_survive` (false by default).
+    /// `IBlockExtension.canSustainPlant` for `query`, before the plant's own rule
+    /// reads its ground. An answer put in `sustains` is the result. `ticks` and
+    /// `preview` are as for `before_state_for_placement`. Returns the same inert
+    /// signal as `before_can_survive` (false by default).
     fn before_can_sustain_plant(
         &self,
         _ticks: &Ticks,
         _preview: Option<&PreviewBlocks>,
-        _state: BlockStateId,
-        _ground: BlockStateId,
-        _ground_pos: BlockPos,
+        _query: SoilQuery,
         _sustains: &mut Option<bool>,
     ) -> bool {
+        false
+    }
+    /// Whether a part may answer `IBlockExtension.canSustainPlant`, read once per block
+    /// operation before its first soil question: with none, `before_can_sustain_plant` is not
+    /// called and the reads only the soil needs (a crop's own survival rule) are skipped. A
+    /// level that answers `before_can_sustain_plant` must return true here. The default is
+    /// false.
+    fn asks_can_sustain_plant(&self) -> bool {
         false
     }
     /// Whether a part may answer `IBlockExtension.isFertile`: asked once per
@@ -1220,6 +1275,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> Option<(bool, bool)> {
         None
     }
+    /// `CrafterBlockEntity.setTriggered` for the crafter block entity at `pos`,
+    /// written with the block state (`CrafterBlock.neighborChanged`).
+    fn set_crafter_triggered(&mut self, _pos: BlockPos, _triggered: bool) {}
     /// `PotentSulfurBlockEntity.resetCountdown` for the potent sulfur block
     /// entity at `pos` (`PotentSulfurBlock.validBlockState`).
     fn reset_potent_sulfur_countdown(&mut self, _pos: BlockPos) {}
@@ -1514,6 +1572,8 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// placed at `pos` (`BlockEntity.loadWithComponents`): a bee nest a grown
     /// tree placed gets its bees. Levels without block entities drop it.
     fn load_block_entity(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
+    /// Ensure a template-placed block with no NBT gets its default block entity.
+    fn ensure_default_block_entity(&mut self, _pos: BlockPos) {}
     fn create_feature_spawner(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
     /// Biome identifier at `pos` (`minecraft:plains`), for features placed by
     /// block behaviour (bone meal flowers). None when unknown.
@@ -2170,6 +2230,17 @@ impl Behaviours {
     ) {
         self.sim(level, ticks).entity_inside_state(pos, state);
     }
+    /// Like [`Self::entity_inside`] for one entity whose move passes through
+    /// `pos` and that doesn't ignore block triggers: it presses a tripwire
+    /// (`TripWireBlock.entityInside`) even when it has already left.
+    pub fn entity_passes<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) {
+        self.sim(level, ticks).entity_passes(pos);
+    }
     /// Whether [`Self::entity_inside`] may do anything at a block of `state`:
     /// the entity-sensing blocks' classes it looks for. At any other block it
     /// only reads the state.
@@ -2313,6 +2384,8 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `LevelAccess::asks_can_sustain_plant`, read once on the first soil question.
+    soil_listens: std::cell::Cell<Option<bool>>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2414,6 +2487,7 @@ impl Behaviours {
             landing_block: None,
             placement_refusal: None,
             wire_signal_off: std::cell::Cell::new(false),
+            soil_listens: std::cell::Cell::new(None),
         }
     }
 }

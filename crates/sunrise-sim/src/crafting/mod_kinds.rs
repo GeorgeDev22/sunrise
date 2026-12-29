@@ -15,6 +15,17 @@ impl std::fmt::Debug for ModRecipe {
             .finish_non_exhaustive()
     }
 }
+impl ModRecipe {
+    /// `Recipe.isSpecial` as the registered kind answered it at decode.
+    pub fn is_special(&self) -> bool {
+        self.loaded.is_special()
+    }
+}
+/// Whether the registered kind decodes `json` as special; None when it does not decode.
+pub(crate) fn special(json: &Value) -> Option<bool> {
+    decode_reported("", json, &mut |_| {}).map(|recipe| recipe.is_special())
+}
+use sunrise_items::items::StackDefaults;
 use sunrise_items::recipe_sources::source_path;
 /// Resolve the file's serializer before parsing, after source conditions have run.
 pub fn recipe_type(file: &str, serializer: &str) -> Result<String, String> {
@@ -109,9 +120,9 @@ fn to_api(stack: &ItemStack) -> Option<mod_api::ItemStack> {
     }
     Some(out)
 }
-fn from_api(stack: mod_api::ItemStack) -> Option<ItemStack> {
+fn from_api(stack: mod_api::ItemStack, defaults: &StackDefaults) -> Option<ItemStack> {
     let item = mod_api::__private::item_key_id(stack.item())?;
-    if stack.count() > 99 {
+    if !sunrise_world::item_defaults::stack_count_in_range(item, stack.count().into()) {
         return None;
     }
     let mut patch = stack.components().map(|p| p.as_nbt().clone());
@@ -122,12 +133,14 @@ fn from_api(stack: mod_api::ItemStack) -> Option<ItemStack> {
     }
     let patch = patch.map(Tag::Compound);
     let (_, extra) = crate::item_data::decode_components(patch.as_ref());
-    Some(ItemStack {
+    let mut out = ItemStack {
         item: item.into(),
         count: stack.count(),
         damage: stack.damage(),
         extra,
-    })
+    };
+    defaults.settle(&mut out);
+    Some(out)
 }
 /// Borrows the pre-take grid and its owning default rule for this one callback.
 struct CraftingRemainderView<'a> {
@@ -189,20 +202,24 @@ impl ModRecipe {
         context: &LoopContext,
         grid: &[Option<ItemStack>],
         size: usize,
+        defaults: &StackDefaults,
     ) -> Option<Option<ItemStack>> {
-        self.assemble_owned(context, snapshot(grid, size)?)
+        self.assemble_owned(context, snapshot(grid, size)?, defaults)
     }
     fn assemble_owned(
         &self,
         context: &LoopContext,
         input: CraftingGrid,
+        defaults: &StackDefaults,
     ) -> Option<Option<ItemStack>> {
         let reader = sunrise_level::api_context::LoopReader(context);
         let context = reader.context();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.loaded
-                .matches(&context, input.clone())
-                .then(|| self.loaded.assemble(&context, input).and_then(from_api))
+            self.loaded.matches(&context, input.clone()).then(|| {
+                self.loaded
+                    .assemble(&context, input)
+                    .and_then(|stack| from_api(stack, defaults))
+            })
         }))
         .ok()
         .flatten()
@@ -242,9 +259,9 @@ impl Recipes {
         };
         for (id, recipe) in &self.crafting {
             let result = match recipe {
-                Recipe::Mod(recipe) => input
-                    .as_ref()
-                    .and_then(|input| recipe.assemble_owned(context, input.clone())),
+                Recipe::Mod(recipe) => input.as_ref().and_then(|input| {
+                    recipe.assemble_owned(context, input.clone(), &self.stack_defaults)
+                }),
                 _ => vanilla
                     .as_ref()
                     .and_then(|input| Self::assemble_if_matches(&ctx, input, recipe)),
@@ -300,7 +317,7 @@ impl Recipes {
         let mut placed = vec![None; grid.len()];
         for (i, cell) in result.into_iter().enumerate() {
             placed[i / width * size + i % width] = match cell {
-                Some(stack) => match from_api(stack) {
+                Some(stack) => match from_api(stack, &self.stack_defaults) {
                     Some(stack) => Some(stack),
                     None => return fallback(),
                 },

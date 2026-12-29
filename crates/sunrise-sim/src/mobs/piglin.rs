@@ -135,16 +135,23 @@ pub struct Memories {
     /// until they scan again. Only a brain tick counts it down, so a skipped
     /// `Mob.serverAiStep` leaves it alone.
     pub sensor_wait: i32,
+    /// `NEAREST_VISIBLE_LIVING_ENTITIES` and the player sensor's memories exist: a piglin's
+    /// sensors have scanned. One that never ran its brain (`NoAI`) sees nobody.
+    pub scanned: bool,
     /// A hit stopped the admiring (`wasHurtBy`): the `FinishAdmiring` it raised
     /// doesn't barter.
     pub hit_stop: bool,
 }
-/// Existing guarded-block anger, with the causal player's authoritative UUID.
-/// This adds identity only; targeting and countdown keep their existing policy.
-pub fn set_guarded_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
+/// `PiglinAi.setAngerTarget`'s `ANGRY_AT` memory: `player`'s UUID for 600 ticks.
+pub fn set_guarded_anger(m: &mut Mob, player: Option<[i32; 4]>) {
     set_angry_at(m, 600);
-    m.ai.target = Some(Who::Player);
     m.extra.piglin.guarded_angry_at = Some(player);
+}
+/// [`set_guarded_anger`] with the attack target `StartAttacking` takes from it.
+#[cfg(test)]
+pub(crate) fn set_guarded_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
+    set_guarded_anger(m, player);
+    m.ai.target = Some(Who::Player);
 }
 
 /// `AbstractPiglin.canHunt`: false when the saved `CannotHunt` flag is set.
@@ -155,6 +162,43 @@ pub(crate) fn can_hunt(m: &Mob) -> bool {
 /// `PiglinAi.isIdle`: whether the active activity is `Activity::Idle`.
 pub fn is_idle(m: &Mob) -> bool {
     activity(m) == Activity::Idle
+}
+
+/// Whether `PiglinAi.angerNearbyPiglins` picks this piglin, adult or baby, for the selected
+/// player: an idle one whose box reaches the player's grown by 16 blocks and, with
+/// `only_if_seen`, that sees them (`BehaviorUtils.canSee`).
+pub fn is_nearby_idle(m: &Mob, base: &EntityBase, w: &MobWorld, only_if_seen: bool) -> bool {
+    let Some(p) = w.selected_player() else {
+        return false;
+    };
+    is_idle(m)
+        && m.bounds(base)
+            .intersects(p.bounds.inflate(Vec3::new(16.0, 16.0, 16.0)))
+        && (!only_if_seen || remembers_seeing_player(m, base, w))
+}
+
+/// `NearestVisibleLivingEntities.contains` of the selected player. Sight is asked now; vanilla
+/// keeps the first answer until the next scan, up to 20 ticks.
+fn remembers_seeing_player(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    m.extra.piglin.scanned
+        && m.player_in_reach(base, w, m.attrs.follow_range, true)
+        && m.sight_line(base, w, Who::Player) == Some(true)
+}
+
+/// The squared distance to the selected player when `PlayerSensor` would list them in
+/// `NEAREST_VISIBLE_ATTACKABLE_PLAYERS`: in follow range, seen and attackable.
+pub fn sees_attackable_player(
+    m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+) -> Option<f64> {
+    let range = m.attrs.follow_range;
+    let distance = m.distance_sqr(base, w.selected_player()?.position);
+    (distance < range * range
+        && m.can_target_player_through_walls(base, synced, w, range)
+        && remembers_seeing_player(m, base, w))
+    .then_some(distance)
 }
 
 /// `PiglinAi.eat`: sets `ATE_RECENTLY` memory for 200 ticks.
@@ -953,7 +997,7 @@ fn attackable(
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
             s.alive
-                && !s.playing_dead
+                && s.seen_as_enemy()
                 && m.distance_sqr(base, s.position) <= range * range
                 && (!check_sight || m.sees(base, w, who))
         }
@@ -2154,6 +2198,7 @@ pub(crate) fn brain_start(
         if m.extra.piglin.sensor_wait <= 0 {
             m.extra.piglin.sensor_wait = SENSOR_RATE;
             if m.species() == Species::Piglin {
+                m.extra.piglin.scanned = true;
                 // PiglinSpecificSensor: the nearest repelling block, and what it sees.
                 m.extra.repellent = find_piglin_repellent(base, w);
                 piglin_sense(m, base, w);
@@ -3241,7 +3286,7 @@ mod conversion_tests {
                     extra: None,
                 },
             ];
-            m.extra.inventory = stacks.clone();
+            m.extra.inventory = stacks.iter().cloned().collect();
             m.extra.set_slot_id(
                 sunrise_items::equipment::OFFHAND,
                 Some("minecraft:gold_ingot".into()),
@@ -3276,7 +3321,7 @@ mod conversion_tests {
             assert_eq!(after, super::super::conversion::After::Nausea);
             // The game drains the inventory as it handles `DropInventory`, after the brain's
             // `FinishAdmiring` (`game::piglin_conversion_tests`).
-            assert_eq!(m.extra.inventory, stacks);
+            assert_eq!(m.extra.inventory, stacks.into_iter().collect());
         });
         // Without the vanilla data there is nothing to check.
         assert!(ran, "vanilla data is missing");

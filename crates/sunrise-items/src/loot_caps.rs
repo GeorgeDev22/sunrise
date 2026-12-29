@@ -1,4 +1,5 @@
 //! Items-owned K-P1 capabilities: the item side of a loot roll, its registry rows and the sequence pool.
+use crate::bundle::{Contents, vanilla_fits_inside_container_items};
 use crate::equipment::SLOT_NAMES;
 use crate::item_data::raw_template_tag;
 use crate::items::{ItemStack, Items, TagRegistry};
@@ -130,8 +131,11 @@ fn namespaced(id: &str) -> Cow<'_, str> {
 }
 
 /// Each stack of a list component with its position.
-fn positions(list: &[ItemStack]) -> Vec<(i32, ItemStack)> {
-    list.iter().cloned().zip(0..).map(|(s, i)| (i, s)).collect()
+fn positions(items: &Items, list: &[ItemStack]) -> Vec<(i32, ItemStack)> {
+    list.iter()
+        .zip(0..)
+        .map(|(s, i)| (i, s.clone().created(items)))
+        .collect()
 }
 
 /// `Identifier.compareTo`'s key: path, then namespace.
@@ -222,19 +226,26 @@ impl<'a> ItemCaps<'a> {
     }
 
     /// The candidate's stack with its pending removal markers resolved against the prototype.
-    fn resolved(&self, c: &LootCandidate) -> ItemStack {
-        c.clone().into_item_stack(self.items)
+    fn resolved<'c>(&self, c: &'c LootCandidate) -> Cow<'c, ItemStack> {
+        c.resolved(self.items)
     }
 
-    /// The enchantments a holder set names, or `default` when the function leaves it out.
+    /// `Registry.listElements` of the enchantments: `RegistryDataLoader` registers them in `Identifier` order.
+    fn enchantment_elements(&self) -> Vec<Arc<str>> {
+        let list = &self.items.enchantments.list;
+        let mut ids: Vec<Arc<str>> = list.iter().map(|e| Arc::clone(&e.id)).collect();
+        ids.sort_by(|a, b| identifier_order(a).cmp(&identifier_order(b)));
+        ids
+    }
+
+    /// The enchantments a holder set names, or the whole registry when the function leaves it out.
     fn enchantment_pool(
         &self,
         options: Option<&HolderSetNode>,
-        default: impl FnOnce(&crate::enchant::Enchantments) -> Vec<Arc<str>>,
     ) -> Result<Vec<Arc<str>>, LootError> {
         let enchantments = &self.items.enchantments;
         let Some(node) = options else {
-            return Ok(default(enchantments));
+            return Ok(self.enchantment_elements());
         };
         if node.registry != RegistryKind::Enchantment {
             return Err(LootError::Effect(format!(
@@ -259,10 +270,10 @@ impl<'a> ItemCaps<'a> {
             ContainerComponent::Container => data
                 .container
                 .iter()
-                .map(|(slot, s)| (i32::from(*slot), s.clone()))
+                .map(|(slot, s)| (i32::from(*slot), s.clone().created(self.items)))
                 .collect(),
-            ContainerComponent::BundleContents => positions(&data.bundle_contents),
-            ContainerComponent::ChargedProjectiles => positions(&data.charged),
+            ContainerComponent::BundleContents => positions(self.items, &data.bundle_contents),
+            ContainerComponent::ChargedProjectiles => positions(self.items, &data.charged),
         })
     }
 
@@ -290,7 +301,16 @@ impl<'a> ItemCaps<'a> {
                     })
                     .collect::<Result<_, _>>()?,
             ),
-            ContainerComponent::BundleContents | ContainerComponent::ChargedProjectiles => {
+            ContainerComponent::BundleContents => {
+                let mut bundle = Contents::from_items(self.items, Vec::new())
+                    .ok_or_else(|| LootError::Effect("a bundle has no weight".into()))?;
+                for (_, mut stack) in filled {
+                    let fits = vanilla_fits_inside_container_items(&stack);
+                    bundle.try_insert(self.items, &mut stack, fits);
+                }
+                Tag::List(bundle.items().iter().map(raw_template_tag).collect())
+            }
+            ContainerComponent::ChargedProjectiles => {
                 Tag::List(filled.map(|(_, stack)| raw_template_tag(&stack)).collect())
             }
         };
@@ -329,6 +349,18 @@ impl<'a> LootItems for ItemCaps<'a> {
 
     fn edit<'c>(&self, c: &'c mut LootCandidate) -> &'c mut dyn LootStackEditAccess {
         c
+    }
+
+    fn edit_whole(
+        &self,
+        c: &mut LootCandidate,
+        edit: &mut dyn FnMut(&mut dyn LootStackEditAccess) -> Result<(), LootError>,
+    ) -> Result<Option<String>, LootError> {
+        let before = c.clone();
+        edit(c)?;
+        let whole =
+            crate::bundle::validate_whole(self.items, &self.resolved(c), i64::from(c.count()));
+        Ok(whole.err().inspect(|_| *c = before))
     }
 
     fn max_stack(&self, c: &LootCandidate) -> i32 {
@@ -423,11 +455,9 @@ impl<'a> LootItems for ItemCaps<'a> {
                     .collect(),
             ),
             "enchantment" => Some(
-                self.items
-                    .enchantments
-                    .list
+                self.enchantment_elements()
                     .iter()
-                    .map(|e| e.id.to_string())
+                    .map(|id| id.to_string())
                     .collect(),
             ),
             "potion" => Some(
@@ -457,11 +487,16 @@ impl<'a> LootItems for ItemCaps<'a> {
             "item" => Some(self.items.item_in_tag(&tag, &id)),
             "enchantment" => Some(self.items.enchantments.in_tag(&tag, &id)),
             bare @ ("block" | "fluid" | "entity_type" | "worldgen/biome" | "worldgen/structure"
-            | "potion" | "damage_type" | "world_clock") => {
+            | "potion" | "damage_type" | "world_clock" | "instrument" | "attribute"
+            | "jukebox_song" | "trim_material" | "trim_pattern" | "villager_type") => {
                 Some(LootTags::contains(self.items, bare, &tag, &id))
             }
             _ => None,
         }
+    }
+
+    fn potion_effects(&self, potion: &str) -> Vec<(String, i32, i32)> {
+        sunrise_game_data::potions::effects_of(potion)
     }
 
     /// `MobEffect.isInstantenous` for a registered effect.
@@ -469,7 +504,7 @@ impl<'a> LootItems for ItemCaps<'a> {
         sunrise_game_data::potions::effect(id.as_str()).map(|effect| effect.instant)
     }
 
-    /// `EnchantmentHelper.selectEnchantment` over the options, `#minecraft:in_enchanting_table` by default.
+    /// `EnchantmentHelper.selectEnchantment` over the options, every enchantment by default (`EnchantmentHelper.enchantItem`).
     fn select_enchantments(
         &self,
         c: &LootCandidate,
@@ -478,8 +513,7 @@ impl<'a> LootItems for ItemCaps<'a> {
         random: &mut dyn RollRandom,
     ) -> Result<Vec<(String, i32)>, LootError> {
         let enchantments = &self.items.enchantments;
-        let pool =
-            self.enchantment_pool(options, |e| e.tag("minecraft:in_enchanting_table").to_vec())?;
+        let pool = self.enchantment_pool(options)?;
         let stack = self.resolved(c);
         let Ok(value) = i32::try_from(enchantments.enchantable_of(&stack)) else {
             return Ok(Vec::new());
@@ -512,11 +546,9 @@ impl<'a> LootItems for ItemCaps<'a> {
         c: &LootCandidate,
         options: Option<&HolderSetNode>,
         only_compatible: bool,
-    ) -> Result<Vec<(String, i32, i32)>, LootError> {
+    ) -> Result<Vec<(Arc<str>, i32, i32)>, LootError> {
         let enchantments = &self.items.enchantments;
-        let pool = self.enchantment_pool(options, |e| {
-            e.list.iter().map(|e| Arc::clone(&e.id)).collect()
-        })?;
+        let pool = self.enchantment_pool(options)?;
         let item = c.item();
         let check_support = only_compatible && item != BOOK;
         let mut out = Vec::with_capacity(pool.len());
@@ -528,7 +560,7 @@ impl<'a> LootItems for ItemCaps<'a> {
                 continue;
             }
             let max = i32::try_from(definition.max_level).unwrap_or(i32::MAX);
-            out.push((id.to_string(), 1, max));
+            out.push((id, 1, max));
         }
         Ok(out)
     }
@@ -536,10 +568,26 @@ impl<'a> LootItems for ItemCaps<'a> {
     /// `ItemStack.getComponents`: the prototype with the stack's patch over it.
     fn stack_components(&self, s: &dyn LootStackAccess) -> Result<Compound, LootError> {
         let stack = self.from_view(s)?.into_item_stack(self.items);
-        Ok(sunrise_world::loot::copy::components_with_patch(
-            self.items.component_defaults.get(stack.item.as_ref()),
-            crate::item_data::component_snapshot(&stack).as_ref(),
-        ))
+        Ok(crate::item_data::effective_components(&stack, self.items))
+    }
+
+    fn stack_components_named(
+        &self,
+        s: &dyn LootStackAccess,
+        names: &[Box<str>],
+    ) -> Result<Compound, LootError> {
+        let named = |stack: &ItemStack| {
+            crate::item_data::effective_components_named(stack, self.items, names)
+        };
+        let own = s.as_any().and_then(|own| own.downcast_ref());
+        Ok(match own {
+            Some(candidate) => named(&self.resolved(candidate)),
+            None => named(&self.from_view(s)?.into_item_stack(self.items)),
+        })
+    }
+
+    fn item_prototype(&self, item: &str) -> Option<&Compound> {
+        self.items.component_defaults.get(item)
     }
 
     /// The tool's components: its prototype, its enchantments and, for a resident stack, its own patch.
@@ -674,5 +722,55 @@ impl<'a> SequencePool<'a> {
 impl LootSequences for SequencePool<'_> {
     fn sequence(&mut self, id: &Identifier) -> &mut dyn RollRandom {
         self.sequences.get(id.as_str(), self.world_seed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_core::random::LegacyRandom;
+    use sunrise_game_data::tags::TagSources;
+
+    /// Without `options` the enchant functions draw from the whole registry in `Identifier` order,
+    /// a pack's entries sorted in by path and those outside `#in_enchanting_table` included.
+    #[test]
+    fn enchanting_without_options_draws_from_the_whole_registry_in_order() {
+        let mut items = crate::enchant::tests::sample_items();
+        items.enchantments = Arc::new(crate::enchant::tests::sample());
+        let generation = TagGeneration::bind_with_rows([], &TagSources::default());
+        let registries = ItemRegistries::bind(&generation);
+        let caps = ItemCaps::new(&items, &registries);
+        let book = LootCandidate::from_item(BOOK, 1);
+        let order = [
+            "minecraft:binding_curse",
+            "test:clinging",
+            "minecraft:feather_falling",
+            "minecraft:mending",
+            "minecraft:sharpness",
+            "minecraft:smite",
+            "minecraft:unbreaking",
+        ];
+
+        let options = caps.random_enchant_options(&book, None, true).unwrap();
+        let ids: Vec<&str> = options.iter().map(|(id, _, _)| &**id).collect();
+        assert_eq!(ids, order);
+
+        let every = HolderSetNode {
+            registry: RegistryKind::Enchantment,
+            tag: None,
+            ids: order.map(|id| Identifier::parse(id).unwrap()).into(),
+            rows: Box::new([]),
+        };
+        let mut mended = false;
+        for seed in 0..64 {
+            let select = |options| {
+                caps.select_enchantments(&book, 30, options, &mut LegacyRandom::new(seed))
+                    .unwrap()
+            };
+            let chosen = select(None);
+            assert_eq!(chosen, select(Some(&every)), "seed {seed}");
+            mended |= chosen.iter().any(|(id, _)| id == "minecraft:mending");
+        }
+        assert!(mended, "an enchantment outside the table's tag is offered");
     }
 }

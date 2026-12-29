@@ -12,6 +12,7 @@ use mod_api::{
     PlayerRef, RespawnData, TicketController, TicketOwner,
 };
 use sunrise_core::{geometry::Direction, position::BlockPos};
+use sunrise_gameplay_common::game::irrevocable_gate::SharedResources;
 use sunrise_gameplay_common::game::native_level_refs_common::{block_pos, horizontal_in_bounds};
 use sunrise_gameplay_common::game::native_level_signals::ReadLevel;
 use sunrise_gameplay_common::game::native_state_shapes::NativeStateShapesGameExt1 as _;
@@ -304,25 +305,50 @@ impl<'g> ServerGame<'g> {
     }
 
     /// The border of a resident server level, through the handle's lifetime check.
+    fn level_border<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<&'a sunrise_level::worldborder::WorldBorder> {
+        self.native_level_world(lp, level)?;
+        if level.dimension() == lp.common.lv.dim().key() {
+            Some(&lp.common.lv.border)
+        } else {
+            Some(
+                &self
+                    .server
+                    .levels
+                    .0
+                    .home_of(level.dimension_id())?
+                    .common
+                    .border,
+            )
+        }
+    }
     pub(in crate::game) fn level_world_border(
         &self,
         lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
     ) -> Option<[f64; 4]> {
-        self.native_level_world(lp, level)?;
-        if level.dimension() == lp.common.lv.dim().key() {
-            Some(lp.common.lv.border.bounds())
-        } else {
-            Some(
-                self.server
-                    .levels
-                    .0
-                    .home_of(level.dimension_id())?
-                    .common
-                    .border
-                    .bounds(),
-            )
-        }
+        Some(self.level_border(lp, level)?.bounds())
+    }
+    /// `WorldBorder.getDamagePerBlock` and `getSafeZone` of a resident server level.
+    pub(in crate::game) fn level_world_border_damage(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<(f64, f64)> {
+        let border = self.level_border(lp, level)?;
+        Some((border.damage_per_block, border.safe_zone))
+    }
+    /// `WorldBorder.getWarningBlocks` and `getWarningTime` of a resident server level.
+    pub(in crate::game) fn level_world_border_warning(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<(i32, i32)> {
+        let border = self.level_border(lp, level)?;
+        Some((border.warning_distance, border.warning_time))
     }
     /// Whether this chunk is loaded; false on a client or for a stale handle.
     pub fn chunk_loaded(&self, lp: &crate::game::server_side::ServerTurn, chunk: ChunkRef) -> bool {
@@ -1099,6 +1125,145 @@ impl<'g> ServerGame<'g> {
         self.native_irrevocable_tick(lp, level, pos, |b, level, ticks| {
             b.scheduled_fluid_tick(level, ticks, at)
         })
+    }
+    /// `LevelRef::press_button`; see `Behaviours::press_button`.
+    pub(in crate::game) fn level_press_button(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.native_use_switch(
+            lp,
+            level,
+            pos,
+            actor,
+            sunrise_world::level::Behaviours::is_unpressed_button,
+            |b, level, ticks, at, by| b.press_button(level, ticks, at, by),
+        )
+    }
+    /// `LevelRef::pull_lever`; see `Behaviours::pull_lever`.
+    pub(in crate::game) fn level_pull_lever(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.native_use_switch(
+            lp,
+            level,
+            pos,
+            actor,
+            sunrise_world::level::Behaviours::is_lever,
+            |b, level, ticks, at, by| b.pull_lever(level, ticks, at, by),
+        )
+    }
+    /// Runs a button or lever use in the handle's level with `actor` as its game event source.
+    fn native_use_switch(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+        usable: fn(&sunrise_world::level::Behaviours, BlockStateId) -> bool,
+        use_switch: fn(
+            &sunrise_world::level::Behaviours,
+            &mut sunrise_gameplay_common::game::GameLevel<'_>,
+            &mut sunrise_world::level::Ticks,
+            sunrise_core::position::BlockPos,
+            mod_api::GameEventContext,
+        ) -> bool,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.in_handle_level(
+            lp,
+            level,
+            mod_api::LevelWriteError::Unavailable,
+            mod_api::LevelWriteError::Stale,
+            |game, lp| {
+                if !game.native_level_write_position(lp, level, pos)? {
+                    return Ok(false);
+                }
+                let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+                if !usable(game.common.res.behaviours(), state)
+                    || actor.is_some_and(|actor| game.game_event_actor_target(lp, actor).is_none())
+                {
+                    return Ok(false);
+                }
+                // The strict gate misses frames moved aside by a suspension, so look at those too.
+                if game.common.transactions.open_frames().next().is_some() {
+                    return Err(mod_api::LevelWriteError::Unsettled);
+                }
+                // The game event runs arbitrary listeners with the whole server, so no frame or commit may be open anywhere.
+                game.admit_irrevocable_strict(
+                    lp,
+                    Some(LevelKey::of(&lp.common.lv)),
+                    SharedResources::RAND_SEQUENCES.union(SharedResources::SNAPSHOT_JOURNALS),
+                )
+                .map_err(|_| mod_api::LevelWriteError::Unsettled)?;
+                // Freeze the source now: a listener may discard it before its own event is delivered.
+                let cause = match actor {
+                    Some(actor) => match game.capture_game_event_cause(lp, actor) {
+                        Some(cause) => Some(cause),
+                        None => return Ok(false),
+                    },
+                    None => None,
+                };
+                let by = mod_api::GameEventContext {
+                    source_entity: actor,
+                    affected_state: None,
+                };
+                let mut used = false;
+                game.while_suspended(lp, |game, lp| {
+                    // Take the use's events inside the level access: the flush after it runs listeners that may drain the shared queue.
+                    let (switched, events) = game.with_level(lp, |b, level, ticks| {
+                        let queued = level.events.len();
+                        let switched = use_switch(b, level, ticks, block_pos(pos), by);
+                        let events = if switched {
+                            level.events.split_off(queued)
+                        } else {
+                            Vec::new()
+                        };
+                        (switched, events)
+                    });
+                    used = switched;
+                    if switched {
+                        let _ = game.server_process_events(lp, events, cause);
+                    }
+                });
+                Ok(used)
+            },
+        )
+    }
+    /// `LevelRef::switch_would_power`; see `Behaviours::powered_after_use`.
+    pub(in crate::game) fn level_switch_would_power(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        switch: [i32; 3],
+        target: [i32; 3],
+    ) -> Result<bool, LevelReadError> {
+        let parts = self.handle_parts(lp, level)?;
+        let world = &parts.common.world;
+        if [switch, target]
+            .iter()
+            .any(|&[x, y, z]| !world.loaded(x, z) || !world.shape.contains_y(y))
+        {
+            return Err(LevelReadError::Unavailable);
+        }
+        let view = ReadLevel::new(lp, self, level, world);
+        Ok(self
+            .common
+            .res
+            .behaviours()
+            .powered_after_use(
+                &view,
+                &parts.common.block_ticks,
+                block_pos(switch),
+                block_pos(target),
+            )
+            .unwrap_or(false))
     }
     /// Runs `tick` in the handle's level, entered when it is parked, with every open frame suspended; false when a frame overlaps it.
     fn native_irrevocable_tick<R>(

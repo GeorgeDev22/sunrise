@@ -13,6 +13,7 @@ use sunrise_gameplay_common::game::creatures::NativeSound;
 use sunrise_gameplay_common::game::journal_level_effects::PendingWrite;
 use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
 use sunrise_gameplay_common::game::native_level_signals::ReadLevel;
+use sunrise_gameplay_common::game::spill_common::EntityTeleport;
 use sunrise_gameplay_common::game::transactions::{After, LevelKey};
 use sunrise_sim::lan::server_effects::ServerQueuedParticle;
 use sunrise_world::{
@@ -260,6 +261,23 @@ impl<'g, 'a> JournalLevelWrite<'g, 'a> {
         collected
     }
 
+    fn queue_teleport(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: Option<&str>,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        let epoch = Some(self.level.epoch());
+        let Some(teleport) = EntityTeleport::accept(epoch, entity, dimension, pos, rotation) else {
+            return false;
+        };
+        self.at
+            .g
+            .queue_hook_teleports(&mut *self.at.lp, vec![teleport]);
+        true
+    }
+
     fn queue(&mut self, write: PendingWrite) -> bool {
         self.at
             .g
@@ -482,6 +500,56 @@ impl JournalLevelWrite<'_, '_> {
 
 impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     #[inline]
+    fn game_event(
+        &mut self,
+        event: &str,
+        at: [f64; 3],
+        context: mod_api::GameEventContext,
+    ) -> bool {
+        self.at
+            .g
+            .level_game_event(&mut *self.at.lp, self.level, event, at, context)
+    }
+
+    #[inline]
+    fn destroy_block(&mut self, pos: [i32; 3], drop: bool) -> bool {
+        JournalLevelWrite::destroy_block(self, pos, drop, None, None, false).is_some()
+    }
+
+    #[inline]
+    fn visit_entities_in(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut dyn FnMut(mod_api::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, mod_api::LevelReadError> {
+        self.at
+            .g
+            .server_level_visit_entities_in(&*self.at.lp, self.level, min, max, visit)
+    }
+
+    #[inline]
+    fn entity_teleport_to(
+        &mut self,
+        entity: mod_api::EntityRef,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.queue_teleport(entity, None, pos, rotation)
+    }
+
+    #[inline]
+    fn entity_teleport_to_level(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: &str,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.queue_teleport(entity, Some(dimension), pos, rotation)
+    }
+
+    #[inline]
     fn set_block(&mut self, pos: [i32; 3], state: BlockState, flags: BlockUpdateFlags) -> bool {
         state
             .try_into_engine(&())
@@ -604,6 +672,51 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
             pos,
             data,
         })
+    }
+    /// Reads the live block, which already holds this transaction's earlier writes.
+    #[inline]
+    fn is_valid_bonemeal_target(&mut self, pos: [i32; 3]) -> bool {
+        self.is_loaded(pos)
+            && self
+                .at
+                .g
+                .with_level_access(&mut *self.at.lp, false, |b, level, _| {
+                    let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+                    b.is_valid_bonemeal_target(level, at, false).is_valid()
+                })
+    }
+    /// Refused inside a transaction, as `LevelRef::bone_meal` is: the growth writes the level directly, outside the journal.
+    #[inline]
+    fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
+        false
+    }
+    /// Queues `Block.pushEntitiesUp` for the root commit: it runs there, after the block write
+    /// that follows has been journalled and applied to the level, and an abort discards it.
+    #[inline]
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: BlockState,
+        new_state: BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)): (Result<BlockStateId, _>, Result<BlockStateId, _>) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        let Some(level) = super::Dim::try_from_id(self.level.dimension_id()) else {
+            return false;
+        };
+        self.is_loaded(pos)
+            && self.at.g.pack.assets.registry.state(old).is_some()
+            && self.at.g.pack.assets.registry.state(new).is_some()
+            && self.queue(PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            })
     }
 }
 
@@ -765,6 +878,24 @@ impl ServerGame<'_> {
                 if let Some(level_id) = LevelId::loaded(lp, self, level) {
                     let _ = self.run_in_level(lp, level_id, |_game, lp| {
                         lp.common.lv.block_ticks.queue_block_event(event);
+                    });
+                }
+            }
+            PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            } => {
+                if let Some(level_id) = LevelId::loaded(lp, self, level) {
+                    let _ = self.run_in_level(lp, level_id, |game, lp| {
+                        game.push_entities_up(
+                            lp,
+                            sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+                            old,
+                            new,
+                            |_, _| true,
+                        );
                     });
                 }
             }

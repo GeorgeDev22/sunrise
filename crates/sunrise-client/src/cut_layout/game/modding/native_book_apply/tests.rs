@@ -1149,6 +1149,122 @@ fn router_display(ingredient: &str, result: &str, experience: f32) -> mod_api::R
     }
 }
 
+const DECLARED_TABS: [&str; 3] = ["review:z_first", "review:m_second", "review:a_third"];
+
+struct TabOrderMod(std::sync::Mutex<Option<mod_api::RecipeBookTypeKey>>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for TabOrderMod {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        r.register_recipe_type("review:furnace");
+        r.register_raw_recipe_serializer("review:furnace", "review:furnace");
+        let key = r.recipe_book_type("review:book").unwrap();
+        *self.0.lock().unwrap() = Some(key.clone());
+        r.menu_recipe_book(
+            "review:menu",
+            &key,
+            "review:furnace",
+            mod_api::RecipeBookLayout::Mod,
+        )
+        .unwrap();
+    }
+    fn recipe_book_categories(
+        &self,
+        _: mod_api::HostSide,
+        event: &mut mod_api::RecipeBookCategoriesEvent<'_>,
+    ) {
+        for id in DECLARED_TABS {
+            event.categories.push(mod_api::RecipeBookCategory {
+                id: id.into(),
+                recipe_type: "review:furnace".into(),
+                icon: "minecraft:furnace".into(),
+                secondary_icon: None,
+                target_menu: "review:menu".into(),
+                book: self.0.lock().unwrap().clone().unwrap(),
+                search_group: "review:search".into(),
+                displays: Vec::new(),
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn remote_catalogue_keeps_declared_tab_order() {
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "review",
+        Box::new(TabOrderMod(Default::default())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        sunrise_level::containers::with_mod_menu_types(
+            [(
+                "review:menu".into(),
+                "review".into(),
+                3,
+                0,
+                vec![2],
+                vec![],
+                None,
+                None,
+                true,
+                None,
+            )],
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.with_turn(|game, lp| {
+                        mod_api::__private::resolve_menus(["review:menu"]).unwrap();
+                        let recipes = sunrise_sim::crafting::Recipes::from_sources(
+                            &game.options.resources,
+                            game.items(),
+                            &sunrise_world::loot::PackOverlay::NONE,
+                            vec![(
+                                "review:recipe".into(),
+                                serde_json::json!({"type": "review:furnace"}),
+                            )],
+                            game.res.core.item_data.context(),
+                        )
+                        .unwrap();
+                        game.server.world_tables.0.as_mut().unwrap().recipes = recipes;
+                        game.recipe_tables.books = None;
+
+                        let (_, catalog, _) = open_mod_menu(game, lp);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                            g.sender = sunrise_sim::lan::PlayerSender::new(tx, Default::default());
+                        });
+                        game.guest_mod_book_placement(
+                            lp,
+                            12,
+                            sync::Frame::Catalog {
+                                epoch: catalog.epoch,
+                                number: catalog.number + 1,
+                                window: catalog.window,
+                                nonce: catalog.nonce,
+                                menu: catalog.menu.clone(),
+                                book: catalog.book.clone(),
+                            },
+                        );
+                        let bytes: Vec<u8> = drain_placement_frames(&rx)
+                            .into_iter()
+                            .filter_map(|frame| match frame {
+                                sync::Frame::Part { bytes, .. } => Some(bytes),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
+                        let ids: Vec<_> = sync::decode_catalogue(&bytes)
+                            .unwrap()
+                            .into_iter()
+                            .map(|category| category.id)
+                            .collect();
+                        assert_eq!(ids, DECLARED_TABS);
+                    });
+                });
+            },
+        );
+    });
+}
+
 struct RouterMod(std::sync::Mutex<Option<mod_api::RecipeBookTypeKey>>);
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for RouterMod {
@@ -1434,6 +1550,181 @@ fn mod_book_router_places_without_ack_and_ghosts_selected_variant() {
                                 .is_none()
                         );
                         assert_eq!(guest_common(game).inventory[9].as_ref().unwrap().count, 1);
+                    });
+                });
+            },
+        );
+    });
+}
+
+/// A spectator's book gets the catalogue a survival player's gets, which its button waits for;
+/// their recipe and slot clicks still move nothing.
+#[test]
+#[ignore = "daily"]
+fn a_spectator_gets_the_catalogue_but_moves_nothing() {
+    use sunrise_core::game_mode::GameMode;
+    use sunrise_protocol::packets::play::{ContainerClick, Serverbound};
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "review",
+        Box::new(RouterMod(Default::default())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        sunrise_level::containers::with_mod_menu_types(
+            [(
+                "review:menu".into(),
+                "review".into(),
+                3,
+                0,
+                vec![2],
+                vec![],
+                None,
+                None,
+                true,
+                None,
+            )],
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.with_turn(|game, lp| {
+                        mod_api::__private::resolve_menus(["review:menu"]).unwrap();
+                        let recipes = sunrise_sim::crafting::Recipes::from_sources(
+                            &game.options.resources,
+                            game.items(),
+                            &sunrise_world::loot::PackOverlay::NONE,
+                            vec![(
+                                "review:recipe".into(),
+                                serde_json::json!({"type": "review:furnace"}),
+                            )],
+                            game.res.core.item_data.context(),
+                        )
+                        .unwrap();
+                        game.server.world_tables.0.as_mut().unwrap().recipes = recipes;
+                        game.recipe_tables.books = None;
+
+                        let (pos, opened, display) = open_mod_menu(game, lp);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                            g.sender = sunrise_sim::lan::PlayerSender::new(tx, Default::default());
+                        });
+                        guest_data_mut(game)
+                            .recipe_book
+                            .recipes
+                            .insert("review:recipe".into());
+                        guest_common_mut(game).inventory[9] = Some(
+                            sunrise_items::items::ItemStack::new("minecraft:iron_ore", 2),
+                        );
+                        let set_mode = |game: &mut sunrise_gameplay::game::ServerGame<'_>, mode| {
+                            let key = guest_key(game);
+                            game.server
+                                .players
+                                .get_mut(key)
+                                .unwrap()
+                                .mode_parts()
+                                .set_mode(mode);
+                        };
+                        let mut number = opened.number;
+                        let mut catalogue =
+                            |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                             lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                                number += 1;
+                                game.guest_mod_book_placement(
+                                    lp,
+                                    12,
+                                    sync::Frame::Catalog {
+                                        epoch: opened.epoch,
+                                        number,
+                                        window: opened.window,
+                                        nonce: opened.nonce,
+                                        menu: opened.menu.clone(),
+                                        book: opened.book.clone(),
+                                    },
+                                );
+                                let frames = drain_placement_frames(&rx);
+                                let Some(sync::Frame::Start { identity, .. }) = frames.first()
+                                else {
+                                    panic!("no catalogue: {frames:?}");
+                                };
+                                let bytes: Vec<u8> = frames
+                                    .iter()
+                                    .filter_map(|frame| match frame {
+                                        sync::Frame::Part { bytes, .. } => Some(bytes.as_slice()),
+                                        _ => None,
+                                    })
+                                    .flatten()
+                                    .copied()
+                                    .collect();
+                                (identity.clone(), bytes)
+                            };
+                        // The menu's three slots, the ore in the inventory and the cursor.
+                        let held = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                                    lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                            let guest = guest_common(game);
+                            let block = lp.common.lv.world.block_entities.get(&pos).unwrap();
+                            (
+                                block.slots().to_vec(),
+                                guest.inventory[9].clone(),
+                                guest.carried.clone(),
+                            )
+                        };
+                        let place = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                                     catalog| {
+                            game.guest_mod_book_placement(
+                                lp,
+                                12,
+                                sync::Frame::Place {
+                                    catalog,
+                                    display: display.clone(),
+                                    use_max: false,
+                                },
+                            );
+                        };
+                        let click = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                            let open = game.server.lan.as_ref().unwrap().hub.guests[0].menu.as_ref();
+                            let (container, state) = open.map(|m| (m.window, m.state)).unwrap();
+                            game.lan_guest_packet(
+                                lp,
+                                12,
+                                Serverbound::ContainerClick(ContainerClick {
+                                    container,
+                                    state,
+                                    slot: 0,
+                                    button: 0,
+                                    input: 0,
+                                    changed: Vec::new(),
+                                    carried: None,
+                                }),
+                            );
+                        };
+
+                        let (_, survival) = catalogue(game, lp);
+                        set_mode(game, GameMode::Spectator);
+                        let (catalog, spectator) = catalogue(game, lp);
+                        assert_eq!(spectator, survival);
+                        let recipes: Vec<_> = sync::decode_catalogue(&spectator)
+                            .unwrap()
+                            .into_iter()
+                            .flat_map(|category| category.displays)
+                            .map(|entry| entry.recipe)
+                            .collect();
+                        assert_eq!(recipes, ["review:recipe"]);
+
+                        let before = held(game, lp);
+                        place(game, lp, catalog.clone());
+                        assert!(drain_placement_frames(&rx).is_empty(), "no ghost either");
+                        click(game, lp);
+                        assert_eq!(held(game, lp), before);
+
+                        // The same clicks from the same screen move items in survival.
+                        set_mode(game, GameMode::Survival);
+                        place(game, lp, catalog);
+                        let ore = |count| {
+                            Some(sunrise_items::items::ItemStack::new("minecraft:iron_ore", count))
+                        };
+                        assert_eq!(held(game, lp).0[0], ore(1));
+                        click(game, lp);
+                        assert_eq!((held(game, lp).0[0].clone(), held(game, lp).2), (None, ore(1)));
                     });
                 });
             },

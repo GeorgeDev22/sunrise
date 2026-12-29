@@ -501,6 +501,7 @@ impl crate::game::ClientGame<'_> {
         dimension: &str,
     ) {
         self.fire_client_level_unload(lp, dimension);
+        crate::game::client_side::gui_entity::clear_world_entity_previews();
     }
     /// Render-thread notification after a resource-pack reload has applied successfully.
     /// Atlas, models, renderer and client caches already refer to the new resources.
@@ -886,6 +887,10 @@ impl crate::game::ClientGame<'_> {
         recipe_types: &[String],
     ) {
         self.fire_recipes_received(lp, recipe_types);
+    }
+    /// Fires after an applied recipe book update once the player exists; re-query `known_recipes` and `recipe_book_ids`.
+    pub(in crate::game) fn native_recipe_book_changed(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.fire_recipe_book_changed(lp);
     }
     /// The client's own commands (`RegisterClientCommandsEvent`), which
     /// `native_command` runs: push a `mod_api::Command` per usage. Asked when a

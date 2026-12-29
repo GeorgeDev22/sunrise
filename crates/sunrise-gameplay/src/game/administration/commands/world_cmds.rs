@@ -54,20 +54,18 @@ pub(in crate::game) fn java_double_text(v: f64) -> Text {
 impl crate::game::ServerGame<'_> {
     // ---- /recipe -----------------------------------------------------------
 
-    /// Learnable recipes and registered hidden crafting kinds for `/recipe` resolution.
+    /// Non-special recipes, as resolved by `ResourceKeyArgument.getRecipe` and `/recipe *`.
     pub(in crate::game::server_side) fn learnable_recipes(&self) -> Vec<String> {
         let index = &self.stations().recipe_index;
         index
             .ids()
-            .filter(|id| {
-                !index.special(id)
-                    || matches!(
-                        self.recipes().recipe(id),
-                        Some(sunrise_sim::crafting::Recipe::Mod(_))
-                    )
-            })
+            .filter(|id| !index.special(id))
             .cloned()
             .collect()
+    }
+    fn recipe_learnable(&self, id: &str) -> bool {
+        let index = &self.stations().recipe_index;
+        index.contains(id) && !index.special(id)
     }
     pub(in crate::game::server_side) fn cmd_recipe(
         &mut self,
@@ -79,7 +77,7 @@ impl crate::game::ServerGame<'_> {
         let give = id == "recipe.give";
         let recipes: Vec<String> = match ctx.get("recipe") {
             Some(Arg::Resource(r)) => {
-                if !self.learnable_recipes().contains(r) {
+                if !self.recipe_learnable(r) {
                     return Err(err("recipe.notFound", &[r]));
                 }
                 vec![r.clone()]
@@ -170,7 +168,10 @@ impl crate::game::ServerGame<'_> {
         // Destruction can remove the target before its success message is built.
         let discarded_name = matches!(target, Target::Item(_) | Target::Boat(_) | Target::Cart(_))
             .then(|| self.target_name(lp, target));
-        let hurt = self.hurt_target(lp, target, amount, &ty, by, cause.or(by), from);
+        // `DamageCommand` hurts in the source's level, whose `broadcastDamageEvent` tracks no player elsewhere.
+        let tracked = self.target_level(lp, target) == lp.common.lv.dim();
+        let hurt =
+            self.hurt_target_tracked(lp, target, amount, &ty, by, cause.or(by), from, tracked);
         if !hurt {
             return Err(err("commands.damage.invulnerable", &[]));
         }
@@ -204,6 +205,21 @@ impl crate::game::ServerGame<'_> {
         cause: Option<Target>,
         from: Option<[f64; 3]>,
     ) -> bool {
+        self.hurt_target_tracked(lp, target, amount, ty, by, cause, from, true)
+    }
+
+    /// `hurt_target` for a hit whose level may not track the player it hurts (`tracked`).
+    fn hurt_target_tracked(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: Target,
+        amount: f32,
+        ty: &str,
+        by: Option<Target>,
+        cause: Option<Target>,
+        from: Option<[f64; 3]>,
+        tracked: bool,
+    ) -> bool {
         // Resolve the damage registry at the shared command/API boundary before
         // any target-specific path can mutate state or map it to a DamageKind.
         if !amount.is_finite()
@@ -215,7 +231,7 @@ impl crate::game::ServerGame<'_> {
         let attacker = cause.and_then(|t| self.network_entity_id(lp, t));
         let attack = self.command_attack(lp, attacker.unwrap_or(0), by);
         self.with_attack(lp, attack, |g, lp| {
-            g.hurt_target_from_source(lp, target, amount, ty, by, cause, from)
+            g.hurt_target_from_source(lp, target, amount, ty, by, cause, from, tracked)
         })
     }
 
@@ -1353,10 +1369,9 @@ impl crate::game::ServerGame<'_> {
                 y,
             ));
         }
-        let (width, yaw) = (f64::from(mob.width()), mob_base.yaw);
         if let Some(key) = super::entity_key_of(store, v).filter(|&key| bodies.boats.contains(key))
         {
-            return Some(self.boat_dismount_target(lp, key, width, yaw));
+            return Some(self.boat_mob_dismount_target(lp, key, mob, mob_base.yaw));
         }
         self.horse_dismount_point(lp, v, rider)
             .or_else(|| self.cart_dismount_point(lp, v, rider))

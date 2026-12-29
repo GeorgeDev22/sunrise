@@ -26,12 +26,23 @@ pub(in crate::game) struct PendingSignEditor {
 
 /// Authoritative UI open requests recorded during one server guest turn,
 /// drained to clientbound packets on turn exit (`turns_server.rs:876-890`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct BlockOpenClearance {
+    pub pos: (i32, i32, i32),
+    pub menu: &'static str,
+    pub state: sunrise_world::registry::BlockStateId,
+    pub generation: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::game) struct ServerPendingGuestUi {
     pub sign_editor: Option<PendingSignEditor>,
     pub lectern: Option<(i32, i32, i32)>,
     pub command_block: Option<(i32, i32, i32)>,
     pub mount: Option<u32>,
+    /// The block and menu type the turn's use already had authorized
+    /// (`authorize_block_use`), for the menu install that ends the turn.
+    pub block_open: Option<BlockOpenClearance>,
 }
 
 impl ServerGame<'_> {
@@ -148,6 +159,20 @@ impl ServerGame<'_> {
         lp.pl.action.input = ServerActingInput::default();
     }
 
+    pub(in crate::game) fn server_record_block_open(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+        menu: &'static str,
+    ) {
+        lp.pl.out.pending_ui.block_open = Some(BlockOpenClearance {
+            pos,
+            menu,
+            state: lp.common.lv.world.block(pos.0, pos.1, pos.2),
+            generation: lp.common.lv.world.block_entities.generation(&pos),
+        });
+    }
+
     #[allow(dead_code)]
     #[inline(always)]
     pub(in crate::game) fn server_take_pending_guest_ui(
@@ -197,7 +222,7 @@ impl ServerGame<'_> {
     }
 
     /// `LecternBlock.openScreen` on a server-role game: validates lectern has a book,
-    /// awards `interact_with_lectern`, records pending open, and clears turn input.
+    /// records pending open, clears turn input, and awards `interact_with_lectern`.
     pub(in crate::game) fn server_request_lectern(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -207,6 +232,19 @@ impl ServerGame<'_> {
             self.is_logical_server(),
             "server_request_lectern called on Client role"
         );
+        let opens = self.request_lectern_menu(lp, pos);
+        if opens {
+            self.award_custom_stat(lp, "interact_with_lectern", 1);
+        }
+        opens
+    }
+
+    /// The menu of a lectern that has a book, without the block's use.
+    pub(in crate::game) fn request_lectern_menu(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> bool {
         let key = (pos[0], pos[1], pos[2]);
         let has_book = matches!(
             lp.common.lv.world.block_entities.get(&key),
@@ -215,7 +253,6 @@ impl ServerGame<'_> {
         if !has_book {
             return false;
         }
-        self.award_custom_stat(lp, "interact_with_lectern", 1);
         lp.pl.out.pending_ui.lectern = Some(key);
         lp.pl.action.input = ServerActingInput::default();
         true
